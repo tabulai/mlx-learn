@@ -81,6 +81,58 @@ def _kernel(name):
             uint slot = atomic_fetch_add_explicit(&cursor[cell], 1u, memory_order_relaxed);
             atomic_store_explicit(&pairs[pair_offsets[cell] + slot], i, memory_order_relaxed);
             """)
+    if name == "reroute":
+        # One SIMD group per closing row, read in place through its position.
+        # A row with a twin takes the nearer of its centroid and the twin, the
+        # distances formed as e-means' ``twin_route`` forms them. A row whose
+        # final centroid is not the one it was counted under moves: its
+        # weighted offset from the final centroid is added to that centroid's
+        # entry, and its weighted offset from the counted centroid is taken
+        # from that one's. Offsets from the centroids are sums of small terms
+        # of either sign, which one float32 accumulator per coordinate keeps
+        # well however many rows move; sums of the coordinates themselves, or
+        # of the weights, would not be. Every other row costs its labels.
+        # Every output of an atomic kernel is atomic, so the labels use atomic
+        # stores.
+        return mx.fast.metal_kernel(
+            name="omeans_reroute",
+            input_names=["data", "order", "counted", "labels", "twins", "weights", "centers", "shape"],
+            output_names=["moved", "routed"], atomic_outputs=True, source=r"""
+            const uint row = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            if (row >= uint(shape[0])) return;
+            const uint before = uint(counted[row]);
+            const uint own = uint(labels[row]);
+            const int twin = int(twins[row]);
+            const ulong base = ulong(order[row]) * D;
+            uint winner = own;
+            if (twin >= 0) {
+                const uint other = uint(twin);
+                float near = 0, far = 0;
+                for (uint f = lane; f < D; f += 32) {
+                    const float value = HALF ? float(bfloat16_t(data[base + f])) : float(data[base + f]);
+                    const float a = value - centers[own * D + f];
+                    const float b = value - centers[other * D + f];
+                    near += a * a;
+                    far += b * b;
+                }
+                near = metal::simd_sum(near);
+                far = metal::simd_sum(far);
+                if (far < near || (far == near && other < own)) winner = other;
+            }
+            if (lane == 0) atomic_store_explicit(&routed[row], winner, memory_order_relaxed);
+            if (winner == before) return;
+            const float weight = WEIGHTED ? weights[row] : 1.0f;
+            const bool counted_before = before != 0xffffffffu;
+            for (uint f = lane; f < D; f += 32) {
+                const float value = HALF ? float(bfloat16_t(data[base + f])) : float(data[base + f]);
+                atomic_fetch_add_explicit(&moved[winner * D + f],
+                                          weight * (value - centers[winner * D + f]), memory_order_relaxed);
+                if (counted_before)
+                    atomic_fetch_add_explicit(&moved[before * D + f],
+                                              -(weight * (value - centers[before * D + f])), memory_order_relaxed);
+            }
+            """)
     if name == "scalar_scan":
         # One SIMD group per (row, probe) pair. Lanes stride over the centroids
         # of the probed cell. This is the reference fine scan: it needs no
@@ -109,6 +161,38 @@ def _kernel(name):
             float value = metal::simd_min(best);
             uint winner = metal::simd_min(best == value ? index : 0xffffffffu);
             if (lane == 0) {scores[pair] = value; positions[pair] = winner;}
+            """)
+    if name == "scalar_scan_second":
+        # ``scalar_scan`` that also keeps the smallest score among the other
+        # centroids of the cell: equal to the best one on a tie, infinite
+        # where the cell holds fewer than two centroids.
+        return mx.fast.metal_kernel(
+            name="omeans_scalar_scan_second",
+            input_names=["x", "centers", "norms", "probes", "offsets", "shape"],
+            output_names=["scores", "positions", "seconds"], source=r"""
+            const uint pair = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const uint R = uint(shape[0]), K = uint(shape[1]);
+            if (pair >= R * P) return;
+            const uint row = pair / P;
+            const uint cell = uint(probes[pair]);
+            const uint lo = uint(offsets[cell]), hi = uint(offsets[cell + 1]);
+            float best = INFINITY, second = INFINITY;
+            uint index = metal::min(lo, K - 1u);
+            for (uint c = lo + lane; c < hi; c += 32) {
+                float dot = 0;
+                for (uint f = 0; f < D; ++f)
+                    dot += float(x[row * D + f]) * float(centers[c * D + f]);
+                float value = norms[c] - 2.0f * dot;
+                bool wins = value < best;
+                second = metal::min(second, wins ? best : value);
+                if (wins) {best = value; index = c;}
+            }
+            float value = metal::simd_min(best);
+            uint winner = metal::simd_min(best == value ? index : 0xffffffffu);
+            // The winner's lane offers its second score, every other lane its best.
+            float other = metal::simd_min(best == value && index == winner ? second : best);
+            if (lane == 0) {scores[pair] = value; positions[pair] = winner; seconds[pair] = other;}
             """)
     if name == "reduce":
         # Merge each row's probes, then follow the winner's split links: a
@@ -152,6 +236,64 @@ def _kernel(name):
                 if (c2 >= 0 && s2 < value) {value = s2; winner = uint(c2);}
             }
             if (lane == 0) {labels[row] = winner; best_scores[row] = value;}
+            """)
+    if name == "reduce_second":
+        # ``reduce`` that also returns the smallest score among the other
+        # centroids the row was compared with. The winner is chosen by the
+        # comparisons of ``reduce``. A probe offers its cell's best and second
+        # scores, which belong to two centroids. A linked centroid is another
+        # candidate only if it is not the winner, not the best match of the
+        # probes (which is one already) and not the other link: links can
+        # point at their own centroid or back at the best match. A linked
+        # centroid that also lies in a probed cell scores no lower there than
+        # the best match, so counting it again changes rounding at most.
+        return mx.fast.metal_kernel(
+            name="omeans_reduce_links_second",
+            input_names=["x", "centers", "norms", "scores", "seconds", "positions",
+                         "order", "rank", "child", "shape"],
+            output_names=["labels", "best_scores", "second_scores"], source=r"""
+            const uint row = thread_position_in_grid.x / 32;
+            const uint lane = thread_index_in_simdgroup;
+            if (row >= uint(shape[0])) return;
+            float best = INFINITY, second = INFINITY;
+            uint slot = 0xffffffffu;
+            for (uint p = lane; p < P; p += 32) {
+                float value = scores[row * P + p];
+                bool wins = value < best;
+                second = metal::min(metal::min(second, seconds[row * P + p]), wins ? best : value);
+                if (wins) {best = value; slot = p;}
+            }
+            float value = metal::simd_min(best);
+            uint first = metal::simd_min(best == value ? slot : 0xffffffffu);
+            // The winning probe's lane offers its second score, every other lane its best.
+            float other = metal::simd_min(best == value && slot == first ? second : best);
+            if (first == 0xffffffffu) first = 0;
+            uint winner = uint(order[positions[row * P + first]]);
+            const uint probed = winner;
+            const float probed_score = value;
+            const int c1 = child[winner];
+            const int c2 = c1 >= 0 ? child[uint(c1)] : -1;
+            if (c1 >= 0) {
+                const uint p1 = uint(rank[uint(c1)]);
+                const uint p2 = c2 >= 0 ? uint(rank[uint(c2)]) : p1;
+                float d1 = 0, d2 = 0;
+                for (uint f = lane; f < D; f += 32) {
+                    float a = float(x[row * D + f]);
+                    d1 += a * float(centers[p1 * D + f]);
+                    d2 += a * float(centers[p2 * D + f]);
+                }
+                float s1 = norms[p1] - 2.0f * metal::simd_sum(d1);
+                float s2 = norms[p2] - 2.0f * metal::simd_sum(d2);
+                if (s1 < value) {value = s1; winner = uint(c1);}
+                if (c2 >= 0 && s2 < value) {value = s2; winner = uint(c2);}
+                if (winner != probed) other = metal::min(other, probed_score);
+                if (uint(c1) != winner && uint(c1) != probed) other = metal::min(other, s1);
+                if (c2 >= 0 && c2 != c1 && uint(c2) != winner && uint(c2) != probed)
+                    other = metal::min(other, s2);
+            }
+            if (lane == 0) {
+                labels[row] = winner; best_scores[row] = value; second_scores[row] = other;
+            }
             """)
     raise ValueError(name)
 
@@ -337,14 +479,104 @@ _TILED_SCAN = r"""
     }
 """
 
+# The variant below also keeps, per (row, probe) pair, the second-smallest
+# score of the cell: the smallest among the cell's other centroids, equal to
+# the best one on a tie and infinite where the cell holds fewer than two. It
+# replaces the running minimum of ``_TILED_SCAN``, declared from the first
+# marker to the second, and everything from the reduction of a centroid block,
+# which starts at the third. The best score and its position are selected by
+# the same comparisons as above.
+_SCAN_RUNNING = "    // Each SIMD group keeps the running minimum of its rows over its share\n"
+_SCAN_BLOCKS = "    #pragma clang loop unroll(disable)\n    for (uint c0 = k_lo; c0 < k_hi; c0 += BN) {\n"
+_SCAN_REDUCTION = ("        #pragma clang loop unroll(full)\n        for (uint m = 0; m < TM; ++m) {\n"
+                   "            float best = INFINITY;\n")
+_SCAN_SECOND_RUNNING = r"""    // Each SIMD group keeps the running minimum and second-smallest score of
+    // its rows over its share of the columns in registers; the groups are
+    // merged once at the end.
+    float run_best[TM];
+    float run_second[TM];
+    uint run_index[TM];
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < TM; ++m) {
+        run_best[m] = INFINITY;
+        run_second[m] = INFINITY;
+        // An empty cell reports an infinite score at a valid position.
+        run_index[m] = metal::min(k_lo, K - 1u);
+    }
+"""
+_SCAN_SECOND_REDUCTION = r"""        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m) {
+            float best = INFINITY, second = INFINITY;
+            uint index = c0;
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < TN; ++n) {
+                const uint col = c0 + (n * WN + wn) * 8 + fn;
+                const auto values = reinterpret_cast<thread float2&>(acc[m][n].thread_elements());
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 2; ++q) {
+                    float value = col + q < k_hi ? norms[col + q] - 2.0f * values[q] : INFINITY;
+                    bool wins = value < best || (value == best && col + q < index);
+                    second = metal::min(second, wins ? best : value);
+                    if (wins) {best = value; index = col + q;}
+                }
+            }
+            // The four lanes with the same row differ only in lane bits 0 and 3.
+            // They hold disjoint centroids: the loser of two winners is a
+            // candidate for the second score, next to both seconds.
+            float other = metal::simd_shuffle_xor(best, 1);
+            float other_second = metal::simd_shuffle_xor(second, 1);
+            uint other_index = metal::simd_shuffle_xor(index, 1);
+            bool wins = other < best || (other == best && other_index < index);
+            second = metal::min(metal::min(second, other_second), wins ? best : other);
+            if (wins) {best = other; index = other_index;}
+            other = metal::simd_shuffle_xor(best, 8);
+            other_second = metal::simd_shuffle_xor(second, 8);
+            other_index = metal::simd_shuffle_xor(index, 8);
+            wins = other < best || (other == best && other_index < index);
+            second = metal::min(metal::min(second, other_second), wins ? best : other);
+            if (wins) {best = other; index = other_index;}
+            // Centroid blocks are disjoint as well.
+            wins = best < run_best[m] || (best == run_best[m] && index < run_index[m]);
+            run_second[m] = metal::min(metal::min(run_second[m], second), wins ? run_best[m] : best);
+            if (wins) {run_best[m] = best; run_index[m] = index;}
+        }
+    }
+    threadgroup float row_scores[WN * BM];
+    threadgroup float row_seconds[WN * BM];
+    threadgroup uint row_indices[WN * BM];
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < TM; ++m) {
+        if (fn == 0) {
+            uint row = (m * WM + wm) * 8 + fm;
+            row_scores[wn * BM + row] = run_best[m];
+            row_seconds[wn * BM + row] = run_second[m];
+            row_indices[wn * BM + row] = run_index[m];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = tid; row < BM; row += THREADS) {
+        const uint pair = slot_pair[row];
+        if (pair == 0xffffffffu) continue;
+        float best = row_scores[row], second = row_seconds[row];
+        uint index = row_indices[row];
+        #pragma clang loop unroll(full)
+        for (uint j = 1; j < WN; ++j) {
+            float value = row_scores[j * BM + row];
+            uint candidate = row_indices[j * BM + row];
+            bool wins = value < best || (value == best && candidate < index);
+            second = metal::min(metal::min(second, row_seconds[j * BM + row]), wins ? best : value);
+            if (wins) {best = value; index = candidate;}
+        }
+        scores[pair] = best;
+        positions[pair] = index;
+        seconds[pair] = second;
+    }
+"""
+_TILED_SCAN_SECOND = (_TILED_SCAN[:_TILED_SCAN.index(_SCAN_RUNNING)] + _SCAN_SECOND_RUNNING
+                      + _TILED_SCAN[_TILED_SCAN.index(_SCAN_BLOCKS):_TILED_SCAN.index(_SCAN_REDUCTION)]
+                      + _SCAN_SECOND_REDUCTION)
 
-@lru_cache(None)
-def _tiled_scan_kernel():
-    return mx.fast.metal_kernel(
-        name="omeans_tiled_scan",
-        input_names=["x", "centers", "norms", "pairs", "plan", "shape"],
-        output_names=["scores", "positions"], source=_TILED_SCAN,
-        header=r"""
+_SCAN_HEADER = r"""
         #include <metal_simdgroup_matrix>
         template <typename V, typename U>
         V omeans_load_vector(const device U* pointer) {
@@ -355,7 +587,27 @@ def _tiled_scan_kernel():
         V omeans_load_vector(const constant U* pointer) {
             return *reinterpret_cast<const constant V*>(pointer);
         }
-        """,
+        """
+
+
+@lru_cache(None)
+def _tiled_scan_kernel():
+    return mx.fast.metal_kernel(
+        name="omeans_tiled_scan",
+        input_names=["x", "centers", "norms", "pairs", "plan", "shape"],
+        output_names=["scores", "positions"], source=_TILED_SCAN,
+        header=_SCAN_HEADER,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@lru_cache(None)
+def _tiled_scan_second_kernel():
+    return mx.fast.metal_kernel(
+        name="omeans_tiled_scan_second",
+        input_names=["x", "centers", "norms", "pairs", "plan", "shape"],
+        output_names=["scores", "positions", "seconds"], source=_TILED_SCAN_SECOND,
+        header=_SCAN_HEADER,
         compile_options={"math_mode": "safe"},
     )
 
@@ -435,29 +687,44 @@ def probe_cells(batch, cells, n_probe):
     return select_topk(scores, n_probe)[1]
 
 
-def scalar_scan(batch, mirror, norms, probes, cells):
-    """Best centroid of every probed cell: one score and table position per pair."""
+def scalar_scan(batch, mirror, norms, probes, cells, *, second=False):
+    """Best centroid of every probed cell: one score and table position per pair.
+
+    ``second`` adds a third result, the cell's second-smallest score per pair:
+    the smallest among its other centroids, infinite where it holds fewer
+    than two. Scores and positions are those of the plain call.
+    """
     rows, d = batch.shape
     k = mirror.shape[0]
     n_probe = probes.shape[1]
-    return tuple(_kernel("scalar_scan")(
+    pair_shape = (rows, n_probe)
+    return tuple(_kernel("scalar_scan_second" if second else "scalar_scan")(
         inputs=[batch, mirror, norms, probes, cells.offsets, _shape(rows, k)],
         template=[("D", d), ("P", n_probe)],
         grid=(rows * n_probe * 32, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(rows, n_probe), (rows, n_probe)],
-        output_dtypes=[mx.float32, mx.uint32], stream=mx.gpu))
+        output_shapes=[pair_shape] * (3 if second else 2),
+        output_dtypes=[mx.float32, mx.uint32] + ([mx.float32] if second else []),
+        stream=mx.gpu))
 
 
-def reduce_links(batch, mirror, norms, scores, positions, cells, child):
-    """Merge probe results into centroid ids, following split links."""
+def reduce_links(batch, mirror, norms, scores, positions, cells, child, *, seconds=None):
+    """Merge probe results into centroid ids, following split links.
+
+    With the scans' ``seconds`` a third result is each row's second score:
+    the smallest score among the other centroids the row was compared with,
+    those of its probed cells and the linked ones, each counted once. It is
+    infinite where the row met a single centroid. Labels and winning scores
+    are those of the plain call.
+    """
     rows, d = batch.shape
     n_probe = scores.shape[1]
-    return tuple(_kernel("reduce")(
-        inputs=[batch, mirror, norms, scores, positions, cells.order, cells.rank, child,
-                _shape(rows)],
+    found = [scores, positions] if seconds is None else [scores, seconds, positions]
+    return tuple(_kernel("reduce" if seconds is None else "reduce_second")(
+        inputs=[batch, mirror, norms, *found, cells.order, cells.rank, child, _shape(rows)],
         template=[("D", d), ("P", n_probe)],
         grid=(rows * 32, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(rows,), (rows,)], output_dtypes=[mx.uint32, mx.float32],
+        output_shapes=[(rows,)] * (2 if seconds is None else 3),
+        output_dtypes=[mx.uint32, mx.float32] + ([] if seconds is None else [mx.float32]),
         stream=mx.gpu))
 
 
@@ -492,12 +759,14 @@ def tile_shape(dtype, d):
     return (64, 16, 4, 64)
 
 
-def tiled_scan(batch, mirror, norms, probes, cells, *, tile=None):
+def tiled_scan(batch, mirror, norms, probes, cells, *, tile=None, second=False):
     """Best centroid of every probed cell, by matrix tiles over bucketed rows.
 
     One threadgroup scores up to ``BM`` rows that probe the same cell against
     that cell's contiguous centroid block, ``BN`` centroids at a time, and
-    keeps one score and table position per (row, probe) pair.
+    keeps one score and table position per (row, probe) pair. ``second`` adds
+    a third result as in :func:`scalar_scan`, kept in registers next to the
+    running minimum; scores and positions are those of the plain call.
     """
     rows, d = batch.shape
     k = mirror.shape[0]
@@ -508,16 +777,19 @@ def tiled_scan(batch, mirror, norms, probes, cells, *, tile=None):
     pairs, plan = bucket_pairs(probes, cells, bm)
     # Every cell rounds its pairs up to whole tiles: at most one extra each.
     tiles = (rows * n_probe + bm - 1) // bm + cell_count
-    return tuple(_tiled_scan_kernel()(
+    pair_shape = (rows, n_probe)
+    return tuple((_tiled_scan_second_kernel() if second else _tiled_scan_kernel())(
         inputs=[batch, mirror, norms, pairs, plan, _shape(rows, k, cell_count)],
         template=[("T", batch.dtype), ("D", d), ("P", n_probe), ("BM", bm), ("BN", bn),
                   ("BK", bk), ("WM", 2), ("WN", 2), ("PAD", pad)],
         grid=(tiles * threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, n_probe), (rows, n_probe)],
-        output_dtypes=[mx.float32, mx.uint32], stream=mx.gpu))
+        output_shapes=[pair_shape] * (3 if second else 2),
+        output_dtypes=[mx.float32, mx.uint32] + ([mx.float32] if second else []),
+        stream=mx.gpu))
 
 
-def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto", tile=None):
+def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto", tile=None,
+                     second=False):
     """Assign rows to centroid ids by searching their nearest cells only.
 
     ``batch`` and ``mirror`` share a dtype (float32 or bfloat16) and
@@ -527,6 +799,18 @@ def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto"
     ``auto`` uses the tiled scan wherever this MLX release can build it.
     Returns ``labels`` (uint32 centroid ids), the winning scores
     ``||c||² - 2 x·c`` and the number of distances evaluated (float32).
+
+    ``second`` adds a fourth result: each row's margin, the squared distance
+    to the second-nearest centroid it was compared with minus that to its
+    nearest one. The comparison covers the centroids of the probed cells and
+    the split links of the best match among them, each centroid once. Where
+    the row's nearest centroid is among them the margin is at least that of a
+    full search; a row that missed it has the margin of the two best it met.
+    It is zero on a tie between two centroids of the probed cells, within
+    rounding of zero when one of them is met through a link, whose score is
+    formed again in another order, and infinite where the row met a single
+    centroid. Labels and winning scores are those of the plain call, and no
+    distance of the probed cells is computed twice.
     """
     rows, d = batch.shape
     k = mirror.shape[0]
@@ -543,12 +827,79 @@ def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto"
         scan = "tiled" if tiled_scan_available() else "scalar"
     probes = probe_cells(batch, cells, n_probe)
     if scan == "tiled":
-        scores, positions = tiled_scan(batch, mirror, norms, probes, cells, tile=tile)
+        found = tiled_scan(batch, mirror, norms, probes, cells, tile=tile, second=second)
     else:
-        scores, positions = scalar_scan(batch, mirror, norms, probes, cells)
-    labels, best = reduce_links(batch, mirror, norms, scores, positions, cells, child)
+        found = scalar_scan(batch, mirror, norms, probes, cells, second=second)
     evaluated = rows * cell_count + mx.sum(cells.sizes[probes].astype(mx.float32))
-    return labels, best, evaluated
+    if not second:
+        labels, best = reduce_links(batch, mirror, norms, *found, cells, child)
+        return labels, best, evaluated
+    scores, positions, seconds = found
+    labels, best, other = reduce_links(batch, mirror, norms, scores, positions, cells, child,
+                                       seconds=seconds)
+    # A row that met a single centroid, or none in empty cells, has no margin.
+    margins = mx.where(other < mx.inf, other - best, mx.inf)
+    return labels, best, evaluated, margins
+
+
+# Rows of one ``reroute_stats`` call. Its grid has 32 threads per row and MLX
+# takes grid sizes below 2**31.
+_REROUTE_ROWS = 2**25
+# The ``counted`` entry of a closing row that is part of no centroid's sums.
+UNCOUNTED = 2**32 - 1
+
+
+def reroute_stats(data, order, counted, labels, twins, centers, weights=None, *, half=False):
+    """Route closing rows to their final centroids and move those that changed centroid.
+
+    ``data[order]`` are the closing rows in the order of assignment.
+    ``counted`` holds the centroid whose closing sums each row is part of, or
+    ``UNCOUNTED`` for a row that is part of none, and ``labels`` the centroid
+    that holds it now. A row with a non-negative entry in ``twins`` first
+    takes the nearer of ``labels`` and that twin, as
+    :func:`mlxlearn._kernels.e_means.twin_route` decides it. With ``half`` the
+    coordinates are those of the BF16 batch the row was trained in. Rows that
+    stay where they were counted are not read.
+
+    Returns ``moved`` and the final uint32 labels. For every row whose final
+    centroid differs from ``counted``, ``moved`` (float32, ``(k, d)``) gains
+    the row's offset from its final centroid, times its entry of ``weights``
+    (one where None), in that centroid's entry, and loses its weighted offset
+    from the counted centroid in that one's. With ``held`` the weight of the
+    rows a centroid holds in the end and ``before`` the weight it was counted
+    with, its closing sums change by ``moved + centers * (held - before)``.
+    The offsets are accumulated with float32 atomics; the weights are left to
+    the caller, who can count the final labels exactly.
+    """
+    n, d = data.shape
+    k, rows = centers.shape[0], order.shape[0]
+    if data.dtype != mx.float32 or centers.dtype != mx.float32 or centers.shape != (k, d):
+        raise ValueError("data and centers must be float32 matrices with the same number of columns")
+    if order.dtype not in (mx.int32, mx.uint32) or counted.dtype != mx.uint32 or labels.dtype != mx.uint32 \
+            or twins.dtype != mx.int32:
+        raise ValueError("order must be a 32-bit integer vector, counted and labels uint32 and twins int32")
+    if counted.shape != (rows,) or labels.shape != (rows,) or twins.shape != (rows,) \
+            or (weights is not None and (weights.shape != (rows,) or weights.dtype != mx.float32)):
+        raise ValueError("counted, labels, twins and float32 weights must have one entry per closing row")
+    if k * max(d, 32) > 2**32 - 1:
+        raise ValueError("centroid matrix exceeds Metal kernel indexing capacity")
+    moved = mx.zeros((k, d), mx.float32)
+    if rows == 0:
+        return moved, mx.zeros((0,), mx.uint32)
+    kernel, routed = _kernel("reroute"), []
+    for start in range(0, rows, _REROUTE_ROWS):
+        part = slice(start, min(start + _REROUTE_ROWS, rows))
+        size = part.stop - part.start
+        part_moved, part_routed = kernel(
+            inputs=[data, order[part], counted[part], labels[part], twins[part],
+                    mx.zeros((1,), mx.float32) if weights is None else weights[part], centers, _shape(size)],
+            template=[("D", d), ("HALF", bool(half)), ("WEIGHTED", weights is not None)],
+            grid=(size * 32, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(k, d), (size,)],
+            output_dtypes=[mx.float32, mx.uint32], init_value=0, stream=mx.gpu)
+        moved = moved + part_moved
+        routed.append(part_routed)
+    return moved, routed[0] if len(routed) == 1 else mx.concatenate(routed)
 
 
 def record_splits(child, plan):

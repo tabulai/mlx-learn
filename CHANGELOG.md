@@ -24,7 +24,7 @@ All notable changes to this project are documented here. The format follows
   1–6% at two (M4 Max, M5 Ultra). With more centroids than well-separated
   clusters the rule can end worse than the mass rule; the guide gives the
   measurements. It works with every precision, assignment route and finalizer
-  and with spherical clustering; `OMeans` keeps the mass rule. See the
+  and with spherical clustering. See the
   [guide](docs/e-means.md#cost-based-revival) and the
   [measurements](benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md).
 - The dense assignment kernels can return each row's margin, the distance to
@@ -33,6 +33,36 @@ All notable changes to this project are documented here. The format follows
   argmin, the fused tile, and the streaming float32 and BF16 tiles keep the
   second-smallest score next to the smallest. Labels and distances are
   bit-identical to the plain call.
+- **Cost-based revival for `OMeans`** (`revival="cost"`, opt-in; the default
+  `revival="mass"` is unchanged). The rule is `EMeans`', with each row's
+  removal margin taken among the centroids its two-level search compared it
+  with, as the reference's IVF training takes it within the probed lists.
+  Moved centroids are linked from their donors like split children. The
+  closing rows are sorted out as in `EMeans` when training ends, for the
+  recency-weighted mean of a fit below two epochs as for the mean of the last
+  pass: the rows of a moved centroid are assigned again, with the search of
+  the fit, and the earlier rows of a split centroid go to the nearer half.
+  On five embedding datasets at 16,384 centroids, held-out error fell in 55
+  of 60 seed-level comparisons: by 0.5–0.9% at one epoch on four of them,
+  with no gain on FB-SSNPP below two epochs, and by 0.2–0.6% at two and three
+  epochs on all five. On those four the mass rule needs 1.2–1.8 epochs to
+  match one epoch. Fits take 14–18% longer at one epoch and 8–16% longer at
+  two (M5 Ultra), more at higher dimension. With more centroids than
+  well-separated clusters the outcome depends on the mixture and on the
+  search; the guide gives the measurements. See the
+  [guide](docs/o-means.md#cost-based-revival) and the
+  [measurements](benchmarks/experiments/omeans-cost-revival-2026-11-24/README.md).
+- The two-level search can return each row's margin
+  (`two_level_assign(..., second=True)`): the tiled scan and the scalar scan
+  keep the second-smallest score of every probed cell next to the smallest,
+  and the reduce step merges both over a row's probes and split links,
+  counting every centroid once. Labels and winning scores are bit-identical
+  to the plain call.
+- `reroute_stats` sorts out closing rows in one kernel pass over rows read in
+  place: a row with a twin goes to the nearer centroid, as `twin_route`
+  decides it, and a row whose centroid changed is moved from one centroid's
+  closing sums to the other's, as its offsets from the two centroids. Rows
+  that stay where they were counted are not read.
 
 ## [0.1.7] — 2026-11-23
 

@@ -74,6 +74,7 @@ the full search's distances that were evaluated.
 | `n_cells` | `n_clusters // 128`, rounded up to a multiple of 16, at least 16 | Coarse cells |
 | `n_probe` | 16; 12 from 512 features; 24 above 16,384 centroids | Cells each row searches, at most 128 |
 | `assignment` | `"auto"` | `"two_level"`, `"dense"`, or `"auto"` |
+| `revival` | `"mass"` | `"mass"` or `"cost"`: the rule that reuses poorly placed centroids; see [Cost-based revival](#cost-based-revival) |
 | `precision` | `"float32"` | `"float32"` or `"bfloat16"` assignment operands; state and sums stay float32 |
 | `batch_size`, `alpha0`, `unused_threshold`, `init`, `random_state`, `assignment_batch_size`, `compute_labels`, `verbose` | as `EMeans` | |
 
@@ -231,6 +232,282 @@ Ultra, same epochs at 16,384 centroids: 2.8–4.1× on SPACEV 1M and
 ImageNet-CLIP. Per-dataset tables, the comparison at equal time, the sweep
 over the centroid count and the method are in the
 [benchmark report](o-means-benchmarks-2026-11-18.md).
+
+## Cost-based revival
+
+`revival="cost"` replaces the mass rule with e-means'
+[cost-based revival](e-means.md#cost-based-revival): every five mini-batches
+the centroids that are cheapest to remove move onto the clusters with the
+longest axes, which split along the axis. It is opt-in. The default
+`revival="mass"` behaves as before.
+
+```python
+model = OMeans(n_clusters=16384, max_iter=1, revival="cost").fit(X)
+```
+
+The statistics, the selection, the split and its clipping to the data's range
+are those of `EMeans(revival="cost")` and are described in its guide. Three
+things are o-means' own.
+
+**The margin comes from the probed cells.** A centroid's removal cost sums,
+over its rows, the distance to their second-nearest centroid minus the
+distance to their nearest one. The two-level search takes both among the
+centroids a row was compared with: those of its probed cells and the split
+links of its best match. Where a row's nearest centroid is among them, the
+margin is at least a full search's; a row that missed it has the margin
+between the two best it met. With the default cells and probes, 98–99% of
+rows received the full search's margin on SPACEV 1M and ImageNet-CLIP and the
+summed margins were 0.1–0.3% higher; on FB-SSNPP, where the two-level search
+misses more, 88% did and the sum was 2.7% lower (32,768 rows against the
+centroids of a one-epoch fit). The reference's IVF training takes the margin
+within the probed lists in the same way. A row that met a single centroid
+adds nothing to a cost.
+
+The scan keeps the second-smallest score of each (row, probe) pair in
+registers next to the running minimum, so the margin needs no further
+distances. The reduce step merges the best and second scores over a row's
+probes and links.
+Every centroid counts once: a linked centroid can also lie in a probed cell,
+and after two moves between cell builds a link can point at its own centroid
+or back at the best match. Labels are those of the search without the margin.
+
+**Moved centroids are linked like split children.** A centroid that moves
+stays filed in its old cell until the cells are next built. Its donor links to
+it, so rows whose best match is the donor also test it. During the first pass
+the cells are filed again after every revival check, as before; in later
+passes a moved centroid waits up to half a pass. A move displaces both
+centroids further than a mass-based split does, so more rows miss their
+nearest centroid in those passes than under the mass rule: 1.24% against
+1.07% in the second pass of a two-epoch fit on SPACEV 1M, and 0.45% against
+0.33% on ImageNet-CLIP. Filing the centroids again after every check of the
+later passes removed that difference (0.97% and 0.26%) and changed held-out
+error by −0.01% to +0.04% per dataset on the embedding datasets, so the
+cadence is unchanged. Where far more centroids move it does matter; see
+[Limits](#limits).
+
+**Closing.** Centroids keep moving to the end of a fit, so the rows behind a
+closing mean were partly assigned to centroids that moved later. When
+training ends they are sorted out as in
+[e-means](e-means.md#cost-based-revival):
+
+- a row whose centroid was moved onto a donor afterwards (a stale row) is
+  assigned again to the final centroids;
+- a row whose centroid was split afterwards goes to the nearer of that
+  centroid and the one that took the other half at the first such split,
+  unless that one moved again.
+
+This holds for both closing means: for the mean of the last pass from two
+epochs up, and below two epochs for the recency-weighted mean, whose rows are
+those of the whole fit with their weights. The stale rows are assigned again
+with the search of the fit. Under the two-level search the final centroids
+are first filed in the cells again, because a moved centroid is still filed
+where it came from, and the search then needs no split links. Under the full
+search (`assignment="dense"`, or after `auto` returns to it) the stale rows
+get a full search, the margins come from that search too, and from two epochs
+up the fit is `EMeans(recipe="faiss", revival="cost")`.
+
+Few rows are read again for this. The closing sums are built during training,
+every row under the centroid it was assigned to, and a move drops the sums of
+the moved centroid, whose rows are exactly the stale ones. At the end one
+kernel visits the closing rows in place: a row that stays where it was
+counted costs its labels, a row with a twin two distances, and a row that
+ends at another centroid is moved from one centroid's sums to the other's,
+as its offsets from the two centroids. The rows each centroid holds in the
+end are then counted batch by batch with integer atomics, as training counts
+them, so a centroid with a million closing rows closes as exactly as one with
+a hundred. The labels and the order of the closing rows stay on the GPU
+while training, 8–10 bytes per row, and sorting them out takes 60–75 bytes
+per row for a moment at the end (measured on eight million rows); one mask of
+the rows is read back to the host to find the stale ones. With
+`train_device(..., capture_assignments=True)` the captured labels are those
+the closing means were taken over. `recipe_["closing_moves"]` is
+`"rerouted_rows"`, and `unused_threshold` belongs to the mass rule and must
+stay `None`.
+
+A first version adjusted the closing sums at every move instead and kept
+nothing per row: below two epochs the donor and the moved centroid received
+half of the donor's closing sums each, displaced with the two positions, and
+from two epochs up a centroid of a last-pass move returned its EMA position.
+It was replaced after e-means' closing was. Every rule was scored on the same
+centroid trajectories, on five embedding datasets and on synthetic mixtures
+with more centroids than separated clusters; held-out error of the cost rule
+against the mass rule with its own closing mean:
+
+| Closing rule | Embeddings, 1 epoch | 1.5 | 2 | 3 | Mixture, 1 epoch | 1.5 | 2 | 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Nothing done at a move; the closing mean | −0.09% | −0.17% | −0.33% | −0.40% | +44.7% | +45.1% | +2.8% | +5.4% |
+| Every centroid's EMA position, without a closing mean | −0.46% | −0.40% | −0.36% | −0.42% | +12.1% | +15.6% | +3.3% | +7.3% |
+| Half of the donor's sums each, displaced with the two centroids (first version below two epochs) | −0.62% | −0.50% | −0.38% | −0.41% | +7.8% | +11.6% | +2.2% | +3.9% |
+| The EMA position for the centroids of a move of the closing rows (first version from two epochs) | −0.47% | −0.40% | −0.38% | −0.42% | +12.1% | +15.6% | +3.1% | +5.7% |
+| Stale rows assigned again with a full search, twin rows to the nearer half | −0.62% | −0.47% | −0.39% | −0.41% | −1.5% | +0.4% | −4.3% | −1.9% |
+| **The same with the two-level search over the centroids filed again (implemented)** | −0.62% | −0.47% | −0.38% | −0.41% | −1.4% | +0.7% | −4.2% | −1.8% |
+| The same, a row following every later split of its centroid (not implemented) | −0.72% | −0.50% | −0.39% | −0.41% | −2.2% | −0.2% | −4.5% | −2.1% |
+| Every closing row assigned again to the final centroids (one more pass) | −0.96% | −0.52% | −0.46% | −0.43% | −3.1% | −1.9% | −5.6% | −3.3% |
+
+The embeddings are five datasets at 16,384 centroids with two seeds, and the
+mixture has 12,000 separated Gaussian modes and 16,384 centroids, eight
+seeds, under the default two-level search.
+
+- On the embedding datasets the displaced halves and the sorted-out rows are
+  level on average. The rows are 0.05–0.09% better on DEEP, SPACEV and
+  ImageNet-CLIP at one epoch and 0.20% worse on FB-SSNPP, where a fit makes
+  more moves than it has centroids: 70% of its closing rows have a twin, a
+  centroid is split several times, and a row follows only the first of those
+  splits. Following every one of them in turn was better still, by 0.10% on
+  average at one epoch; that is not implemented, in either estimator.
+- With more centroids than separated clusters the first version fails, in
+  every mixture measured. A split places the two halves by a Gaussian
+  estimate along the donor's long axis, which is short of the mark for a
+  donor that covers two separated clusters; the running positions recover
+  within a few batches, and closing sums displaced by it do not. The EMA
+  positions are poor for the same reason wherever many centroids moved
+  shortly before the end.
+- The sorted-out rows were at least as good as the first version in all 64
+  combinations of mixture, search and budget, so one rule applies at every
+  budget.
+- For the stale rows the two-level search gave the same error as a full
+  search on the embedding datasets, to 0.01%, and within 0.5 points on the
+  mixtures once the final centroids are filed again. Through the cells as
+  training left them it was up to 3.2 points worse there.
+
+### What it costs
+
+The margin itself is nearly free: the two-level assignment takes 0.3–3%
+longer. The rest is the statistics and the closing. Every batch runs e-means'
+two kernels for the removal costs and axis sums and for their EMA, and every
+fifth batch a revival check that rewrites whole centroid tables in about
+twenty array operations, where the mass rule needs a few. One batch of 32,768
+rows against 16,384 centroids in float32, mass rule → cost rule, the two
+taking turns (`stage_bench.py`, M5 Ultra):
+
+| | SPACEV 1M (d=100) | FB-SSNPP (d=256) | ImageNet-CLIP (d=512) |
+|---|---:|---:|---:|
+| Training batch | 1.76 → 1.90 ms | 2.94 → 3.13 ms | 3.81 → 4.25 ms |
+| Two-level assignment alone | 1.59 → 1.64 ms | 2.72 → 2.73 ms | 3.42 → 3.47 ms |
+| Revival check, every fifth batch | 0.60 → 0.83 ms | 0.64 → 1.19 ms | 0.76 → 1.96 ms |
+| The same with its part in the closing mean | 0.63 → 0.90 ms | 0.76 → 1.33 ms | 1.34 → 2.11 ms |
+
+The closing runs once per fit. At 16,384 centroids on one million rows it
+took 4.2–7.4 ms after one epoch, 5–8% of the fit, and 2.4–3.1 ms after two,
+1–2%: about half of it is the second search of the stale rows, 2.4–3.5% of
+the rows after one epoch and 0.1–0.3% after two (`closing_profile.py`, M5
+Ultra).
+
+Whole fits from resident inputs at 16,384 centroids, the two rules taking
+turns at nominal thermal pressure (`fit_time.py`, M5 Ultra). The ranges cover
+float32 and BF16 operands:
+
+| Dataset | One epoch, float32 | Cost rule / mass rule, one epoch | Two epochs |
+|---|---:|---:|---:|
+| DEEP 1M (d=96) | 0.049 → 0.056 s | 1.14 | 1.09 |
+| SPACEV 1M (d=100) | 0.056 → 0.064 s | 1.14–1.15 | 1.08–1.09 |
+| FB-SSNPP 1M (d=256) | 0.094 → 0.110 s | 1.15–1.16 | 1.09–1.11 |
+| ImageNet-CLIP (d=512) | 0.136 → 0.160 s | 1.16–1.18 | 1.14–1.16 |
+
+The cost grows with the dimension: the statistics and the check work on whole
+tables of `n_clusters × n_features` values, and the two-level search leaves
+them a larger share of a batch than e-means' full search does, where the same
+rule costs 6–11% at one epoch and 1–6% at two. The M4 Max could not be timed
+at rest with this closing: under another project's load its ratios were
+1.10–1.18 at one epoch and scattered between 1.10 and 1.33 at two.
+
+### What it gains
+
+Held-out error against `revival="mass"` with the same seed, starting
+centroids and epoch budget: 16,384 centroids, three seeds, float32, default
+search. "Mass rule needs" is the smallest epoch budget at which the mass rule
+reaches the same error, interpolated between its results at 1, 1.5, 2, 2.5, 3
+and 4 epochs.
+
+| Dataset | 1 epoch | Mass rule needs | 2 epochs | Mass rule needs | 3 epochs | Mass rule needs |
+|---|---:|---:|---:|---:|---:|---:|
+| DEEP 1M (d=96) | −0.64% | 1.58 | −0.22% | 2.98 | −0.30% | more than 4 |
+| SPACEV 1M (d=100) | −0.88% | 1.48 | −0.61% | 3.47 | −0.55% | more than 4 |
+| FB-SSNPP 1M (d=256) | +0.05% | 1 | −0.18% | 1.47 | −0.25% | more than 4 |
+| ImageNet-CLIP (d=512) | −0.88% | 1.75 | −0.53% | more than 4 | −0.54% | more than 4 |
+| GloVe-200 | −0.54% | 1.22 | −0.39% | 2.65 | −0.39% | more than 4 |
+| Mean | −0.58% | | −0.38% | | −0.41% | |
+
+The cost rule had the lower error in 55 of the 60 seed-level comparisons at
+1, 1.5, 2 and 3 epochs; the five exceptions are FB-SSNPP below two epochs
+(+0.02% to +0.08%). With BF16 operands the changes were −0.66% to −0.96% at
+one epoch and −0.31% to −0.65% at two (DEEP, SPACEV, ImageNet-CLIP). On
+SPACEV 10M with 65,536 centroids, one seed, error was 1.09% lower at one
+epoch and 0.57% lower at two, and the two-epoch fit was below the mass rule's
+three-epoch error. An M5 Ultra reproduced the 1M results: −0.63% to −0.90% at
+one epoch, −0.24% to −0.58% at two and −0.31% to −0.61% at three on DEEP,
+SPACEV and ImageNet-CLIP, and +0.04%, −0.18% and −0.23% on FB-SSNPP.
+
+The one-epoch gain is smaller than in `EMeans` (−0.4% to −1.4%), because
+o-means' mass rule already closes a one-epoch fit with the recency-weighted
+mean. On FB-SSNPP there is no gain below two epochs and a small one above.
+Two things meet there: the two-level search misses 7–20% of the nearest
+centroids with the default cells and probes, under either rule, and the
+closing follows one split per row where centroids are split several times.
+The mass rule's error is also not monotonic in the budget on that dataset: it
+is lower at 1.5 epochs, with the recency-weighted mean, than at 2 or 2.5
+epochs with the mean of the last pass, which is why 1.5 epochs of the mass
+rule match two epochs of the cost rule.
+
+Taken together: on four of the five datasets the mass rule needs 1.2 to 1.8
+epochs to reach the error of one epoch with the cost rule, and 2.6 to more
+than 4 epochs to reach that of two, against fits that take 14–18% longer at
+one epoch and 8–16% longer at two on the M5 Ultra. On FB-SSNPP one epoch with
+the cost rule is no better than one with the mass rule and costs 15–16% more.
+
+### Limits
+
+- **Approximate margins.** The margin, and with it the removal cost, is
+  approximate where a row's nearest or second-nearest centroid lies in a cell
+  it did not probe. Fewer probes, or data whose cells separate poorly, make
+  it coarser.
+- **At least two probes.** A row that searches one cell can meet a single
+  centroid; that centroid's cost is then not measured, it counts as free to
+  remove and it moves at every check. With one probe and 1,024 centroids in
+  512 cells of a synthetic mixture, the cost rule was 1.0% worse than the mass
+  rule, and with two probes 0.9% better. With `n_probe=1` and more than one
+  cell, `assignment="two_level"` therefore raises an error and `auto` uses the
+  full search.
+- **More centroids than well-separated clusters.** Surplus centroids pair up
+  inside clusters, a paired centroid is cheap to remove, and many centroids
+  move at every check, to the end of training. Eight seeds per case, against
+  the mass rule:
+  - On mixtures of 2,048 to 16,384 centroids with 1.37 centroids per mode,
+    the cost rule ended 3.0–11.3% lower under the full search at one, 1.5,
+    two and three epochs, on every seed.
+  - Under the two-level search it gained less: on the mixture of 16,384
+    centroids, where `auto` selects that search, −1.4%, +0.7%, −4.2% and
+    −1.8% at one, 1.5, two and three epochs. A fit makes about 1.6 times as
+    many moves as it has centroids there, and after the first
+    pass a moved centroid waits up to half a pass to be filed in its own
+    cell. Filing the centroids again after every check of the later passes
+    lowered the error there by 1.4% at 1.5 epochs and 1.0% at two; that is
+    not implemented.
+  - On three smaller mixtures (205 to 410 centroids) the outcome is erratic:
+    between 9.7% lower and 13.2% higher on average, single seeds up to 58%
+    higher. One more assignment of every closing row does not remove that.
+    It is the limit of the rule that the
+    [e-means guide](e-means.md#limits) describes: both centroids of a pair
+    can move at the same check, and a check on the last step of training has
+    no batch after it to recover in.
+  - With overlapping modes, or more modes than centroids, the cost rule was
+    0.3–3.3% lower on every seed.
+- **Corrected sums.** The closing corrects the float32 sums built during
+  training where `EMeans` forms them again. With over a million closing rows
+  on one centroid, every closing mean was within 6·10⁻⁵ of the float64 mean
+  of its rows at coordinates near 100. A centroid that ends with a small
+  share of the rows it was counted with keeps the rounding of the sums they
+  were part of: one row kept of ten thousand with unit spread around 100, and
+  its mean was off by up to 0.4; one in a hundred kept, by 0.004.
+- **Size.** Fewer than 2²¹ centroids, as in `EMeans`; the two-level search
+  itself stops at 65,536.
+- **Coverage.** Measured on an M4 Max and an M5 Ultra with MLX 0.32.4 on dense
+  embeddings at 16,384 and 65,536 centroids and on synthetic mixtures. On an
+  M1 Ultra with MLX 0.31.1, where the search uses the scalar scan, the float32
+  tests pass; fits were not timed there.
+
+Scripts and raw results are in the
+[experiment folder](../benchmarks/experiments/omeans-cost-revival-2026-11-24/README.md).
 
 ## Limitations
 

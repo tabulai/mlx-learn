@@ -148,8 +148,9 @@ close by; the mass rule never moves it. The cost rule measures that directly.
 `unused_threshold` belongs to the mass rule and must stay `None`. `recipe_`
 records `revival`, the removal threshold and the closing rule; `n_splits_`
 counts the moves. The option works with every `precision`, `assignment`,
-`finalization` and with `spherical=True`. [`OMeans`](o-means.md) keeps the
-mass rule.
+`finalization` and with `spherical=True`. [`OMeans`](o-means.md#cost-based-revival)
+takes the same option, with margins from its two-level search and the same
+closing, applied to its recency-weighted mean as well.
 
 ### What it costs
 

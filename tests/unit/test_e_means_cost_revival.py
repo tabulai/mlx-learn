@@ -802,8 +802,8 @@ def test_revival_parameter_is_validated_and_cloned():
         EMeans(2, revival="cost", unused_threshold=0.1).fit(x)
     assert EMeans().get_params()["revival"] == "mass"
     assert clone(EMeans(3, revival="cost")).get_params()["revival"] == "cost"
-    # o-means keeps mass-based revival and does not expose the option.
-    assert "revival" not in OMeans().get_params() and OMeans.revival == "mass"
+    # o-means takes the same option, with the mass rule as its default.
+    assert OMeans().get_params()["revival"] == "mass"
 
 
 @pytest.mark.gpu

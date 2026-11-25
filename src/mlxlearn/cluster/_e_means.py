@@ -648,6 +648,10 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                           removal_threshold=REMOVAL_THRESHOLD)
         return recipe
 
+    def _cost_closing(self):
+        """Recipe entries naming how a fit with cost-based revival closes."""
+        return {"closing": "last_epoch_mean_of_rerouted_rows"}
+
     def _configuration_signature(self):
         primitive = (str, int, float, bool, type(None))
         return tuple((key, value if isinstance(value, primitive) else id(value))
@@ -722,8 +726,8 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                     lower = mx.minimum(lower, lower.astype(mx.bfloat16).astype(mx.float32))
                     upper = mx.maximum(upper, upper.astype(mx.bfloat16).astype(mx.float32))
                 bounds = (lower, upper)
-                self.recipe_.update(closing="last_epoch_mean_of_rerouted_rows",
-                                    epoch_seed="distinct_from_initialization")
+                self.recipe_.update(epoch_seed="distinct_from_initialization",
+                                    **self._cost_closing())
                 mx.eval(lower, upper)
             mx.eval(data, centers, self._offset_mx)
             return PreparedEMeansFit(data, centers, self._offset_mx, dict(self.recipe_), seed,
