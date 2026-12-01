@@ -608,8 +608,11 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             gram, rhs = moments
         else:
             a = design()
-            gram = a @ a.T if dual else a.T @ a
-            rhs = yw if dual else a.T @ yw
+            # Accelerate GEMM can set floating-point flags even when every
+            # returned moment is finite. Inspect the actual arrays in _factor.
+            with np.errstate(all="ignore"):
+                gram = a @ a.T if dual else a.T @ a
+                rhs = yw if dual else a.T @ yw
         try:
             z, _ = _factor(gram, rhs, alpha, allow_iterative)
             return result(adjoint(z) if dual else z, "cpu", host_method())

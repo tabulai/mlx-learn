@@ -78,9 +78,20 @@ def test_stream_crossover_preserves_small_translated_fit():
     pytest.importorskip("mlxlearn._kernels._ridge_cpu_native")
     x = np.tile(hadamard(32)[:, 1:17], (64, 1)).astype(np.float32)
     y = x[:, 0].copy()
-    x[:, 0] += 4_200_963
+    translation = 1_000_000
+    alpha = 22.0
+    x[:, 0] += translation
     with config_context(device="cpu"):
-        model = Ridge().fit(x, y)
-    # The stored float32 slope needs its own compensating intercept at this
-    # translation. The existing small solver computes that pair together.
-    assert abs(float(model.predict(x).mean()) - float(y.mean())) < 0.01
+        model = Ridge(alpha=alpha).fit(x, y)
+
+    # Orthogonality gives the unrounded Ridge slope exactly as n/(n+alpha).
+    # At this translation its intercept rounds one float32 step away from
+    # the optimal intercept for the stored slopes that define predict().
+    exact_slope = len(x) / (len(x) + alpha)
+    expected_slopes = np.zeros(x.shape[1], dtype=np.float32)
+    expected_slopes[0] = exact_slope
+    np.testing.assert_array_equal(model.coef_, expected_slopes)
+    intercept = y.mean(dtype=np.float64) - x.mean(axis=0, dtype=np.float64) @ model.coef_.astype(np.float64)
+    expected_intercept = np.float32(intercept)
+    assert expected_intercept != np.float32(-translation * exact_slope)
+    assert model.intercept_ == expected_intercept

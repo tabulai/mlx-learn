@@ -1,6 +1,7 @@
 """Matched old/new/stock Ridge.fit timings in separate Python processes."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -70,9 +71,10 @@ class Worker:
         return self.read()
 
 
-def measure(workers, key, dtype, seed, pairs, cold, rng):
-    names = list(workers)
-    rng.shuffle(names)
+def measure(workers, key, dtype, seed, pairs, cold, rng, names=None):
+    if names is None:
+        names = list(workers)
+        rng.shuffle(names)
     for name in names:
         workers[name].call("load", key, dtype, seed)
     if not cold:
@@ -96,14 +98,31 @@ def measure(workers, key, dtype, seed, pairs, cold, rng):
     return row
 
 
-def start_workers(stack, sources, rng):
-    names = list(PROVIDERS)
-    rng.shuffle(names)
+def start_workers(stack, sources, rng, names=None):
+    if names is None:
+        names = list(PROVIDERS)
+        rng.shuffle(names)
     workers = {}
     for name in names:
         workers[name] = Worker(name, sources[name])
         stack.callback(workers[name].close)
     return workers
+
+
+def cold_orders(content, reverse):
+    panel = json.loads(content)
+    if panel.get("cold") is not True:
+        raise ValueError("Expected a cold first-fit timing panel.")
+    orders = {}
+    for row in panel["runs"]:
+        key = (row["case"], row["dtype"], row["seed"])
+        if key in orders or len(row["samples_ms"]) != 1:
+            raise ValueError(f"Expected one first-fit sample per case, dtype and seed: {key}")
+        creation, fit = list(row["setup_ms"]), list(row["samples_ms"][0])
+        if set(creation) != set(PROVIDERS) or set(fit) != set(PROVIDERS):
+            raise ValueError(f"Incomplete provider order for {key}")
+        orders[key] = (creation[::-1], fit[::-1]) if reverse else (creation, fit)
+    return orders
 
 
 def main():
@@ -116,6 +135,8 @@ def main():
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--pairs", type=int, default=3)
     cli.add_argument("--cold", action="store_true", help="Use fresh workers and their first public fit for every case.")
+    cli.add_argument("--cold-order-from", type=Path, help="Replay worker creation and load/fit order from a saved cold panel.")
+    cli.add_argument("--reverse-order", action="store_true", help="Reverse both orders from --cold-order-from.")
     cli.add_argument("--output", type=Path, default=Path("ridge-comparison.json"))
     cli.add_argument("--worker", choices=PROVIDERS, help=argparse.SUPPRESS)
     args = cli.parse_args()
@@ -124,6 +145,8 @@ def main():
         return
     if not args.previous_src or args.rounds < 1 or args.pairs < 1:
         cli.error("Provide --previous-src and positive --rounds and --pairs.")
+    if args.reverse_order and not args.cold_order_from:
+        cli.error("--reverse-order requires --cold-order-from.")
     previous, current = args.previous_src.resolve(), args.source.resolve()
     if previous == current or not all((p/"mlxlearn").is_dir() for p in (previous, current)):
         cli.error("Source roots must be distinct and each must contain the mlxlearn package.")
@@ -131,6 +154,22 @@ def main():
     rows = []
     data = {"platform": platform.platform(), "python": sys.version.split()[0], "cold": args.cold,
                 "versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": rows}
+    orders = {}
+    if args.cold_order_from is not None:
+        if not args.cold or args.cold_order_from.resolve() == args.output.resolve():
+            cli.error("Cold order replay requires --cold and an output distinct from the source panel.")
+        try:
+            content = args.cold_order_from.read_bytes()
+            orders = cold_orders(content, args.reverse_order)
+            for seed in range(args.seed, args.seed + args.rounds):
+                for key in args.cases:
+                    for dtype in args.dtypes:
+                        if (key, dtype, seed) not in orders:
+                            raise ValueError(f"Missing cold order for {key}/{dtype}/seed {seed}")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            cli.error(str(exc))
+        data["cold_order_from"] = {"file": args.cold_order_from.name, "sha256": hashlib.sha256(content).hexdigest(),
+                                   "reversed": args.reverse_order}
     for seed in range(args.seed, args.seed + args.rounds):
         rng = random.Random(seed)
         cases = [(k, dt) for k in args.cases for dt in args.dtypes]
@@ -139,8 +178,9 @@ def main():
             warm = None if args.cold else start_workers(stack, sources, rng)
             for key, dtype in cases:
                 with ExitStack() as first:
-                    workers = warm if warm is not None else start_workers(first, sources, rng)
-                    rows.append(measure(workers, key, dtype, seed, args.pairs, args.cold, rng))
+                    creation, fit = orders.get((key, dtype, seed), (None, None))
+                    workers = warm if warm is not None else start_workers(first, sources, rng, creation)
+                    rows.append(measure(workers, key, dtype, seed, args.pairs, args.cold, rng, fit))
         args.output.write_text(json.dumps(data, allow_nan=False))
         print(f"Finished seed {seed}", flush=True)
     for key in args.cases:
