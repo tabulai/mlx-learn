@@ -558,6 +558,11 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         self.compute_labels = compute_labels
         self.verbose = verbose
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Estimators saved before 0.1.8 used mass-based revival.
+        self.__dict__.setdefault("revival", "mass")
+
     def _validate_parameters(self):
         if self.finalization not in {"last_epoch", "ema", "slow_ema"}:
             raise ValueError("finalization must be 'last_epoch', 'ema', or 'slow_ema'")

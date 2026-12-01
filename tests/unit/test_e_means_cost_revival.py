@@ -9,6 +9,7 @@ selection oracle is a port of the reference ``_choose_removal_splits``
 from __future__ import annotations
 
 import math
+import pickle
 
 import numpy as np
 import pytest
@@ -804,6 +805,22 @@ def test_revival_parameter_is_validated_and_cloned():
     assert clone(EMeans(3, revival="cost")).get_params()["revival"] == "cost"
     # o-means takes the same option, with the mass rule as its default.
     assert OMeans().get_params()["revival"] == "mass"
+
+
+def test_estimators_pickled_before_revival_can_be_cloned_with_the_mass_rule():
+    from sklearn.base import clone
+
+    from mlxlearn.cluster import EMeans, OMeans
+
+    for estimator in (EMeans, OMeans):
+        model = estimator(7, unused_threshold=0.1)
+        expected = model.get_params()
+        del model.revival  # 0.1.7 pickle layout
+        restored = pickle.loads(pickle.dumps(model))
+        assert clone(restored).get_params() == expected
+
+        cost = estimator(7, revival="cost")
+        assert pickle.loads(pickle.dumps(cost)).revival == "cost"
 
 
 @pytest.mark.gpu

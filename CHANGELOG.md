@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.8] — 2026-12-01
+
 ### Added
 
 - **Cost-based revival for `EMeans`** (`revival="cost"`, opt-in; the default
@@ -63,6 +65,9 @@ All notable changes to this project are documented here. The format follows
   decides it, and a row whose centroid changed is moved from one centroid's
   closing sums to the other's, as its offsets from the two centroids. Rows
   that stay where they were counted are not read.
+
+- Loading an `EMeans` or `OMeans` estimator saved with 0.1.7 restores
+  `revival="mass"`, so the estimator can be cloned and fitted again.
 
 ## [0.1.7] — 2026-11-23
 
@@ -881,7 +886,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/tabulai/mlx-learn/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/tabulai/mlx-learn/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/tabulai/mlx-learn/compare/v0.1.4...v0.1.5
