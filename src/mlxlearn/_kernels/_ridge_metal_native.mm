@@ -123,6 +123,7 @@ Borrowed input_buffer(id<MTLDevice> dev,const View &input) {
 struct SubmittedInput {
     Py_buffer exported{};
     id<MTLCommandBuffer> cmd=nil;
+    bool commit_returned=false;
     PyInterpreterState *interpreter=PyInterpreterState_Get();
     SubmittedInput *next=nullptr;
 };
@@ -130,13 +131,18 @@ struct SubmittedInput {
 // Such a submission keeps its Python export until Metal reports completion.
 // No Python C API is used from a driver completion callback.
 SubmittedInput *outstanding=nullptr;
+bool can_release_input(id<MTLCommandBuffer> cmd,bool committed) noexcept {
+    @try {
+        auto status=cmd.status;
+        return status>=MTLCommandBufferStatusCompleted ||
+               (!committed && status==MTLCommandBufferStatusNotEnqueued);
+    } @catch(NSException*) { return false; }
+}
 void reap_inputs() {
     auto **slot=&outstanding;
     SubmittedInput *finished=nullptr;
     while(auto *node=*slot) {
-        bool done=false;
-        @try { done=node->cmd.status>=MTLCommandBufferStatusCompleted; }
-        @catch(NSException*) { }
+        bool done=can_release_input(node->cmd,node->commit_returned);
         if(done && PyInterpreterState_Get()==node->interpreter) {
             *slot=node->next;
             node->next=finished;
@@ -156,13 +162,14 @@ void finish(id<MTLCommandBuffer> cmd, View *borrow=nullptr) {
     auto pin=borrow?std::make_unique<SubmittedInput>():nullptr;
     @try {
         [cmd commit];
+        if(pin) pin->commit_returned=true;
         ReleaseGIL released;
         [cmd waitUntilCompleted];
         if (cmd.status<MTLCommandBufferStatusCompleted) {
             [NSException raise:NSInternalInconsistencyException format:@"Ridge command ended before terminal status"];
         }
     } @catch(NSException *exception) {
-        if(pin) {
+        if(pin && !can_release_input(cmd,pin->commit_returned)) {
             pin->exported=borrow->b;
             borrow->b.obj=nullptr;
             pin->cmd=cmd;
@@ -399,6 +406,7 @@ PyObject *cg_solve(PyObject*,PyObject *args) {
         if(rhs.b.itemsize!=4) throw Unsupported{};
         std::unique_lock<std::mutex> owner(s->lock,std::defer_lock);
         {ReleaseGIL released;owner.lock();}
+        if(!s->finished) throw std::runtime_error("Ridge session is unusable after a failed command");
         auto dev=s->lib->dev;
         Buf src=[dev newBufferWithBytes:rhs.b.buf length:s->side*4 options:MTLResourceStorageModeShared];
         if(!src) throw std::bad_alloc();
