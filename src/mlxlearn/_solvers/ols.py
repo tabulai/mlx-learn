@@ -698,10 +698,10 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_pool_after_fork)
 
 
-def _check_process() -> None:
+def _check_process(estimator: str = "LinearRegression") -> None:
     if _FORKED_MACOS_CHILD:
         raise RuntimeError(
-            "LinearRegression inherited the macOS numerical runtime after fork. "
+            f"{estimator} inherited the macOS numerical runtime after fork. "
             "Use multiprocessing's 'spawn' start method for this operation."
         )
 

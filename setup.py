@@ -72,6 +72,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         )
     )
     for module, source in (
+        ("mlxlearn._kernels._ridge_cpu_native", "src/mlxlearn/_kernels/_ridge_cpu_native.cpp"),
         ("mlxlearn._solvers._smo_native", "src/mlxlearn/_solvers/_smo_native.cpp"),
         ("mlxlearn._solvers._smo_block_native", "src/mlxlearn/_solvers/_smo_block_native.cpp"),
         ("mlxlearn._kernels._svc_cpu_native", "src/mlxlearn/_kernels/_svc_cpu_native.cpp"),
@@ -80,10 +81,12 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             Extension(
                 module,
                 [source],
+                depends=["src/mlxlearn/_kernels/_ridge_small.h"]
+                if module == "mlxlearn._kernels._ridge_cpu_native" else [],
                 language="c++",
                 extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],
                 extra_link_args=["-framework", "Accelerate"]
-                if module == "mlxlearn._kernels._svc_cpu_native" else [],
+                if module in ("mlxlearn._kernels._svc_cpu_native", "mlxlearn._kernels._ridge_cpu_native") else [],
                 optional=True,
             )
         )

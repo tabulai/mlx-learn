@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Added dense `mlxlearn.linear_model.Ridge` and support for `patch_sklearn(["Ridge"])`.
+  Large fits can use Metal matrix products and iterative corrections. The solver
+  checks the result against the weighted training data in double precision.
+  It supports an unpenalized intercept, sample weights and a penalty per target.
+
 ## [0.1.7] — 2026-11-23
 
 ### Added

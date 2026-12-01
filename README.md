@@ -54,7 +54,8 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
-| `Ridge`, `DBSCAN`, `TSNE` | planned, 0.2.x |
+| `mlxlearn.linear_model.Ridge` | unreleased, dense CPU and Metal solvers |
+| `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
 | tree ensembles | out of scope |
 

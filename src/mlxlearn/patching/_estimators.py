@@ -34,6 +34,7 @@ from sklearn.neighbors import RadiusNeighborsRegressor as _StockRadiusNeighborsR
 from ..decomposition import PCA as _PCA
 from ..linear_model import LinearRegression as _LinearRegression
 from ..linear_model import LogisticRegression as _LogisticRegression
+from ..linear_model import Ridge as _Ridge
 from ..neighbors import KNeighborsClassifier as _KNeighborsClassifier
 from ..neighbors import KNeighborsRegressor as _KNeighborsRegressor
 from ..neighbors import NearestNeighbors as _NearestNeighbors
@@ -50,6 +51,7 @@ __all__ = [
     "RadiusNeighborsRegressor",
     "LinearRegression",
     "LogisticRegression",
+    "Ridge",
     "PCA",
     "SVC",
 ]
@@ -120,6 +122,10 @@ class LogisticRegression(_LogisticRegression):
     _mlxlearn_allow_fallback = True
 
 
+class Ridge(_Ridge):
+    _mlxlearn_allow_fallback = True
+
+
 class PCA(_PCA):
     _mlxlearn_allow_fallback = True
 
@@ -136,6 +142,7 @@ for _cls, _name in (
     (RadiusNeighborsRegressor, "RadiusNeighborsRegressor"),
     (LinearRegression, "LinearRegression"),
     (LogisticRegression, "LogisticRegression"),
+    (Ridge, "Ridge"),
     (PCA, "PCA"),
     (SVC, "SVC"),
 ):
