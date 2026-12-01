@@ -12,6 +12,7 @@ import numpy as np
 from scipy import linalg
 from scipy.linalg import lapack
 
+from .._common.config import get_tuning
 from .._kernels.ridge_host import (
     adjoint_product,
     column_mean,
@@ -347,8 +348,11 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
 
     dual = d > n
     side = min(n, d)
-    use_gpu = backend in ("mlx", "gpu") or (backend == "auto" and side >= 192
-                                             and n * d >= 1 << 20)
+    if backend == "auto":
+        tuning = get_tuning()
+        use_gpu = side >= tuning.ridge_min_dimension and n * d >= tuning.ridge_min_work
+    else:
+        use_gpu = backend in ("mlx", "gpu")
     a = None
     yw = _working(target, yoff, root)
 

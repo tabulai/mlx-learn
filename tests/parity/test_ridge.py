@@ -522,3 +522,15 @@ def test_metal_nystrom_preconditioner_for_correlated_rows(rng, dtype):
     expected = linalg.solve(xc.T @ xc + np.eye(d), xc.T @ yc, assume_a="pos")
     tol = 1e-5 if dtype == np.float32 else 2e-9
     assert np.linalg.norm(model.coef_ - expected) < tol*np.linalg.norm(expected)
+
+
+def test_automatic_narrow_fit_avoids_metal_discovery(rng, monkeypatch):
+    from mlxlearn._common import base
+
+    def unexpected_device_probe(*args):
+        pytest.fail("narrow automatic Ridge fits can select the CPU before probing Metal")
+
+    monkeypatch.setattr(base, "resolve_device", unexpected_device_probe)
+    x = rng.standard_normal((16_384, 128), dtype=np.float32)
+    model = Ridge().fit(x, x[:, 1] + x[:, 2])
+    assert model.execution_backend_ == "cpu"

@@ -118,14 +118,13 @@ class Ridge(BackendMixin, _StockRidge):
         if not np.isfinite(penalties).all() or np.any(penalties < 0):
             raise ValueError("Ridge penalties must be finite and non-negative.")
 
-        automatic = backend == "mlx" and get_config().device == "auto" and not tuning.force_backend
         with mlx_guard("Ridge", "fit"):
             result = (try_small_ridge(X, y, penalties, fit_intercept=self.fit_intercept)
                       if backend == "cpu" and weights is None and n_targets == 1 else None)
             if result is None:
                 result = solve_ridge(
                     X, y, alpha=penalties, fit_intercept=self.fit_intercept, sample_weight=weights,
-                    backend="auto" if automatic else backend, allow_iterative=self.solver == "auto",
+                    backend=backend, allow_iterative=self.solver == "auto",
                 )
         self.coef_ = result.coef[0] if n_targets == 1 else result.coef
         self.intercept_ = (result.intercept[0] if y.ndim == 1 else result.intercept) if self.fit_intercept else 0.0
