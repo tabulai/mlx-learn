@@ -83,3 +83,30 @@ def test_large_split_gram_reduction_has_a_matching_error_budget():
     np.testing.assert_array_equal(cross[:, 0], gram[:, 0])
     _, depth, _, span, parts = _gram_layout(n, d, False)
     assert ridge_gram_depth(n, d) >= min(depth, span) + parts
+
+
+@pytest.mark.parametrize(("x_scale", "alpha", "mixed_signs"), [
+    (1e10, 1e26, False),
+    (2e18, 1e38, True),
+], ids=["cross-overflow", "opposing-gram-partials"])
+def test_overflowing_block_moments_fall_back_to_double(x_scale, alpha, mixed_signs):
+    if not gpu_available():
+        pytest.skip("Metal unavailable")
+    n, d, k = 1024, 512, 9
+    y_scale = 1e30
+    x = np.full((n, d), x_scale)
+    y = np.full((n, k), y_scale)
+    active = d
+    if mixed_signs:
+        # This column is orthogonal to the response and the remaining
+        # columns. Its off-diagonal Gram tiles overflow with opposite signs.
+        x[n//2:, 0] *= -1
+        active -= 1
+    with config_context(device="gpu"), np.errstate(all="raise"):
+        model = Ridge(alpha=alpha, fit_intercept=False).fit(x, y)
+    coef = n * x_scale * y_scale / (alpha + n * active * x_scale**2)
+    expected = np.full((k, d), coef)
+    if mixed_signs:
+        expected[:, 0] = 0
+    assert model.execution_backend_ == "cpu"
+    np.testing.assert_allclose(model.coef_, expected, rtol=1e-8, atol=1e-10 * coef)

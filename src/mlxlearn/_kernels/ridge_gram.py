@@ -290,7 +290,10 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
             rhs = np.asarray(cross, dtype=np.float64)
 
     def direct_moments():
-        return _host_moments(parts, cross, device_reduced)
+        # Opposite overflowing tile sums may cancel to NaN. The solver
+        # rejects nonfinite moments and recomputes them in double precision.
+        with np.errstate(over="ignore", invalid="ignore"):
+            return _host_moments(parts, cross, device_reduced)
 
     return solve, rhs, float(trace), direct_moments
 

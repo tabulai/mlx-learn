@@ -82,9 +82,13 @@ def shifted_gram_solver(gram, alpha, iterations):
 
     def solve(rhs, *, steps=iterations):
         scale = np.max(np.abs(rhs), axis=0)
+        # A binary32 cross moment can overflow on finite double inputs.
+        # Let the existing candidate check send it to the host solver.
+        if not np.isfinite(scale).all():
+            return np.full_like(rhs, np.nan)
         scale = np.where(scale > 0, scale, 1)
-        normalized = np.ascontiguousarray((rhs / scale).T, dtype=np.float32)
-        with mx.stream(mx.gpu):
+        with mx.stream(mx.gpu), np.errstate(under="ignore", over="ignore"):
+            normalized = np.ascontiguousarray((rhs / scale).T, dtype=np.float32)
             residual = mx.array(normalized)
             solution = mx.zeros_like(residual)
             direction = residual * invdiag
