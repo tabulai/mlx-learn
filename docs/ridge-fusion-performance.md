@@ -1,5 +1,7 @@
 # Fused Ridge fits on Apple M4 Max
 
+The [follow-up benchmark](ridge-precompiled-performance.md) measures precompiled Metal pipelines against this implementation on the same M4 Max.
+
 This comparison measures complete public Ridge fits for the fused implementation, the previous implementation at `ee58dac5d5`, and stock scikit-learn 1.9.1. The original fused panel used `59510f1af5`. The reruns used `cb024399b7`. All three providers received identical inputs, penalties and sample weights on an Apple M4 Max with 128 GB of unified memory. The runtime was macOS 26.6.2, Python 3.14.2, NumPy 2.5.4, SciPy 1.18.1 and MLX 0.32.4.
 
 On the final warm measurements of the 64-target problem, Ridge was 21.3× as fast as stock in float32 and 30.1× in float64. The full-panel results below use the last complete repeat for each rerun workload. The load sampler recorded busy CPython 3.13 workers in 24 of 37 samples taken during the final three reruns.

@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   It supports an unpenalized intercept, sample weights and a penalty per target.
   Fused Metal kernels prepare the design and solve multiple target penalties
   against a shared Gram matrix. [M4 Max benchmarks and numerical checks](docs/ridge-fusion-performance.md)
+  The Apple silicon wheel includes precompiled pipelines for single-target fits.
+  [Cold and warm Ridge benchmarks](docs/ridge-precompiled-performance.md)
 
 ## [0.1.7] — 2026-11-23
 
