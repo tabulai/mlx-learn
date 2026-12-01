@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -249,9 +250,13 @@ PyObject* all_finite(PyObject*, PyObject* object) {
     return PyBool_FromLong(ok);
 }
 
+#include "_ridge_block.h"
 #include "_ridge_small.h"
+#include "_ridge_stream.h"
 
 PyMethodDef methods[] = {
+    {"block_product", block_product, METH_VARARGS, "Batched original-precision Ridge products."},
+    {"stream_moments", stream_moments, METH_VARARGS, "Fused Gram, cross products and column sums."},
     {"small_fit", small_fit, METH_VARARGS, "Fit a small unweighted Ridge system."},
     {"all_finite", all_finite, METH_O, "Check a C-order floating-point design for finite values."},
     {"forward", forward, METH_VARARGS, "Centered, scaled design times a vector."},

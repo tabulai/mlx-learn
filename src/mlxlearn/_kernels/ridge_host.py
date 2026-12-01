@@ -72,9 +72,78 @@ def adjoint_product(x, z, xoff=None, root=None):
     return np.frombuffer(raw, dtype=np.float64).reshape(-1, 1)
 
 
-def checked_dense_arrays(x, y):
-    """Recognize finite native arrays for sklearn's metadata-only validator."""
+def dense_array_layout(x, y):
+    """Whether native validation can handle these plain training arrays."""
     return (type(x) is np.ndarray and type(y) is np.ndarray and x.ndim == 2
             and y.ndim in (1, 2) and len(x) == len(y) and y.size > 0
             and x.dtype == y.dtype and x.dtype.metadata is None and y.dtype.metadata is None
-            and _supported(x, minimum=32_768) and _native.all_finite(x) and np.isfinite(y).all())
+            and _supported(x, minimum=32_768))
+
+
+def checked_dense_arrays(x, y):
+    return dense_array_layout(x, y) and _native.all_finite(x) and np.isfinite(y).all()
+
+
+def fused_primal_moments(x, target, weights, center):
+    """Form weighted sufficient statistics in one pass through a tall design.
+
+    An anchor in translated columns keeps their variation representable. If
+    a sampled anchor is unrepresentative, defer to explicit centering before
+    squaring; subtracting nearly equal first and second moments is unsafe.
+    """
+    n, d = x.shape
+    k = target.size // n
+    if (not _supported(x, minimum=32_768) or d > min(n, 256) or k > 8
+            or not hasattr(_native, "stream_moments")):
+        return None
+    if target.dtype not in (np.float32, np.float64):
+        return None
+    y = np.ascontiguousarray(target).reshape(n, k)
+    w = _vector(weights)
+    pivot = None
+    if center:
+        active = None if w is None else np.flatnonzero(w)
+        count = n if active is None else len(active)
+        if not count:
+            return None
+        indices = np.linspace(0, count-1, min(9, count), dtype=np.intp)
+        if active is not None:
+            indices = active[indices]
+        probe = np.column_stack((x[indices], y[indices]))
+        # Ordinary zero-centered data can be packed without subtracting an
+        # anchor. Select a real observed value in one-sided columns.
+        one_sided = (probe.min(axis=0) > 0) | (probe.max(axis=0) < 0)
+        if one_sided.any():
+            middle = len(probe) // 2
+            pivot = np.where(one_sided, np.partition(probe, middle, axis=0)[middle], 0.).astype(np.float64)
+    raw = _native.stream_moments(x, y, w, pivot)
+    if raw is None:
+        return None
+    moments = np.frombuffer(raw, dtype=np.float64).reshape(d+k+1, d+k+1)
+    if not np.isfinite(moments).all() or moments[-1, -1] <= 0:
+        return None
+    gram = moments[:-1, :-1]
+    mean = moments[-1, :-1] / moments[-1, -1]
+    if center:
+        correction = np.outer(mean, moments[-1, :-1])
+        if np.any(correction.diagonal() > 0.75 * gram.diagonal()):
+            return None
+        gram = gram - correction
+    if not (np.isfinite(gram).all() and np.isfinite(mean).all()):
+        return None
+    return (gram[:d, :d], gram[:d, d:], mean[:d], mean[d:],
+            None if pivot is None else pivot[:d], None if pivot is None else pivot[d:])
+
+
+def block_product(x, v, xoff=None, scales=None, *, transpose=False, target=None, yoff=None):
+    """Float64 batched forward, adjoint, or residual gradient on bounded panels."""
+    n, d = x.shape
+    if (not _supported(x) or not hasattr(_native, "block_product") or v.ndim != 2
+            or not 2 <= v.shape[1] <= 128 or d > 32768 or n > 1 << 28):
+        return None
+    k = v.shape[1]
+    mode = 2 if target is not None else int(transpose)
+    v = np.ascontiguousarray(v, dtype=np.float64)
+    target = None if target is None else np.ascontiguousarray(target, dtype=np.float64)
+    data = _native.block_product(mode, x, v, target, _vector(xoff), _vector(yoff), _vector(scales))
+    return np.frombuffer(data, dtype=np.float64).reshape(n if mode == 0 else d, k)

@@ -1,0 +1,155 @@
+"""Matched old/new/stock Ridge.fit timings in separate Python processes."""
+
+import argparse
+import json
+import os
+import platform
+import random
+import statistics
+import subprocess
+import sys
+from contextlib import ExitStack
+from importlib.metadata import version
+from pathlib import Path
+from time import perf_counter_ns
+
+from .ridge_speed import CASES, OPTIONAL_CASES, classes, inputs, prediction_gap
+
+PROVIDERS = ("stock", "previous", "current")
+WORKLOADS = CASES | OPTIONAL_CASES
+
+
+def worker(provider, source):
+    name = "stock" if provider == "stock" else "candidate"
+    start = perf_counter_ns()
+    estimator = classes(name)[name]
+    setup_ms = (perf_counter_ns() - start) / 1e6
+    if provider != "stock":
+        import mlxlearn
+        if not Path(mlxlearn.__file__).resolve().is_relative_to(source):
+            raise RuntimeError(f"Unexpected {provider} source: {mlxlearn.__file__}")
+    print(json.dumps(setup_ms), flush=True)
+    for line in sys.stdin:
+        command = json.loads(line)
+        if command[0] == "load":
+            _, key, dtype, seed = command
+            x, y, query, weights, alpha = inputs(WORKLOADS[key], dtype, seed)
+            response = True
+        elif command[0] == "fit":
+            model = estimator(alpha=alpha)
+            start = perf_counter_ns()
+            model.fit(x, y, sample_weight=weights)
+            response = (perf_counter_ns() - start) / 1e6
+        else:
+            pred = model.predict(query)
+            response = [getattr(model, "ridge_method_", "sklearn"), pred.tolist()]
+        print(json.dumps(response, allow_nan=False), flush=True)
+
+
+class Worker:
+    def __init__(self, provider, source):
+        cmd = [sys.executable, "-m", "benchmarks.ridge_compare", "--worker", provider, "--source", str(source)]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     env={**os.environ, "PYTHONPATH": str(source)})
+        self.setup_ms = self.read()
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()
+        self.proc.stdout.close()
+
+    def read(self):
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"Ridge worker exited with status {self.proc.wait()}")
+        return json.loads(line)
+
+    def call(self, *request):
+        self.proc.stdin.write(json.dumps(request) + "\n")
+        self.proc.stdin.flush()
+        return self.read()
+
+
+def measure(workers, key, dtype, seed, pairs, cold, rng):
+    names = list(workers)
+    rng.shuffle(names)
+    for name in names:
+        workers[name].call("load", key, dtype, seed)
+    if not cold:
+        for name in names:
+            workers[name].call("fit")
+    samples = []
+    # Rotate within the block so every provider occupies each timing position
+    # once in three pairs. The leading provider changes across seeds/cases.
+    for i in range(1 if cold else pairs):
+        order = names[i % 3:] + names[:i % 3]
+        samples.append({name: workers[name].call("fit") for name in order})
+    methods, predictions = {}, {}
+    for name in names:
+        methods[name], predictions[name] = workers[name].call("predict")
+    gaps = {name: prediction_gap(predictions["stock"], predictions[name], key, dtype)
+            for name in ("current", "previous")}
+    gaps["current_vs_previous"] = prediction_gap(predictions["previous"], predictions["current"], key, dtype)
+    row = {"case": key, "dtype": dtype, "seed": seed, "samples_ms": samples, "method": methods, "prediction_gap": gaps}
+    if cold:
+        row["setup_ms"] = {name: w.setup_ms for name, w in workers.items()}
+    return row
+
+
+def start_workers(stack, sources, rng):
+    names = list(PROVIDERS)
+    rng.shuffle(names)
+    workers = {}
+    for name in names:
+        workers[name] = Worker(name, sources[name])
+        stack.callback(workers[name].close)
+    return workers
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--previous-src", type=Path, help="Built baseline src/ or installed wheel directory")
+    cli.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "src")
+    cli.add_argument("--cases", nargs="+", choices=WORKLOADS, default=list(CASES))
+    cli.add_argument("--dtypes", nargs="+", choices=["float32", "float64"], default=["float32", "float64"])
+    cli.add_argument("--seed", type=int, default=826100)
+    cli.add_argument("--rounds", type=int, default=3)
+    cli.add_argument("--pairs", type=int, default=3)
+    cli.add_argument("--cold", action="store_true", help="Use fresh workers and their first public fit for every case.")
+    cli.add_argument("--output", type=Path, default=Path("ridge-comparison.json"))
+    cli.add_argument("--worker", choices=PROVIDERS, help=argparse.SUPPRESS)
+    args = cli.parse_args()
+    if args.worker:
+        worker(args.worker, args.source.resolve())
+        return
+    if not args.previous_src or args.rounds < 1 or args.pairs < 1:
+        cli.error("Provide --previous-src and positive --rounds and --pairs.")
+    previous, current = args.previous_src.resolve(), args.source.resolve()
+    if previous == current or not all((p/"mlxlearn").is_dir() for p in (previous, current)):
+        cli.error("Source roots must be distinct and each must contain the mlxlearn package.")
+    sources = {"stock": current, "previous": previous, "current": current}
+    rows = []
+    data = {"platform": platform.platform(), "python": sys.version.split()[0], "cold": args.cold,
+                "versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": rows}
+    for seed in range(args.seed, args.seed + args.rounds):
+        rng = random.Random(seed)
+        cases = [(k, dt) for k in args.cases for dt in args.dtypes]
+        rng.shuffle(cases)
+        with ExitStack() as stack:
+            warm = None if args.cold else start_workers(stack, sources, rng)
+            for key, dtype in cases:
+                with ExitStack() as first:
+                    workers = warm if warm is not None else start_workers(first, sources, rng)
+                    rows.append(measure(workers, key, dtype, seed, args.pairs, args.cold, rng))
+        args.output.write_text(json.dumps(data, allow_nan=False))
+        print(f"Finished seed {seed}", flush=True)
+    for key in args.cases:
+        for dtype in args.dtypes:
+            groups = [r["samples_ms"] for r in rows if r["case"] == key and r["dtype"] == dtype]
+            ratios = [statistics.median(statistics.median(s[p]/s["current"] for s in g) for g in groups)
+                      for p in ("previous", "stock")]
+            print(key, dtype, f"{ratios[0]:.2f}x previous, {ratios[1]:.2f}x stock")
+
+
+if __name__ == "__main__":
+    main()

@@ -12,18 +12,9 @@ from functools import cache
 
 import numpy as np
 
+from .ridge_cg_fast import DOUBLE_NARROW_HEADER, _import_array, prepare_cg
+
 __all__ = ["ridge_cg", "ridge_cg_system", "ridge_gram", "ridge_gram_depth"]
-
-
-def _import_array(values):
-    import mlx.core as mx
-
-    # DLPack lets MLX borrow compatible unified memory. NumPy cannot export
-    # a read-only allocation, and older supported MLX versions lack this API.
-    if (hasattr(mx, "from_dlpack") and values.flags.writeable
-            and values.flags.c_contiguous and values.flags.aligned):
-        return mx.from_dlpack(values)
-    return mx.array(values)
 
 
 @cache
@@ -34,44 +25,7 @@ def _narrow_kernel():
         name="mlxlearn_ridge_center_double",
         input_names=["words", "offset", "weight", "features"],
         output_names=["out"],
-        header="""
-            // Decode an IEEE binary64 value from its little-endian words.
-            // The common normal-range conversion rounds to nearest, ties even.
-            inline float ridge_f32(uint lo, uint hi) {
-                uint ex = (hi >> 20) & 2047u;
-                uint sign = hi & 0x80000000u;
-                if (ex >= 897u && ex <= 1150u) {
-                    uint keep = ((hi & 0xfffffu) << 3) | (lo >> 29);
-                    uint tail = lo & 0x1fffffffu;
-                    uint round = (tail > 0x10000000u ||
-                                  (tail == 0x10000000u && (keep & 1u)));
-                    return as_type<float>(sign | (((ex-896u) << 23) + keep + round));
-                }
-                if (ex == 2047u) return as_type<float>(sign | 0x7f800000u |
-                    (((hi & 0xfffffu) | lo) ? 0x00400000u : 0u));
-                ulong m = (ulong(hi & 0xfffffu) << 32) | lo;
-                if (ex) m |= 1ul << 52;
-                return ldexp(sign ? -float(m) : float(m), int(max(1u,ex))-1075);
-            }
-            inline float ridge_center(uint xl, uint xh, uint ml, uint mh) {
-                int ex = int((xh >> 20) & 2047u);
-                int em = int((mh >> 20) & 2047u);
-                int xe = max(1, ex), me = max(1, em);
-                // Subtract overlapping significands before conversion. This is
-                // exact through 54 bits when subtracting nearly equal doubles.
-                if (ex < 2047 && em < 2047 && ((xh ^ mh) >> 31) == 0 &&
-                    abs(xe-me) <= 1) {
-                    ulong a = (ulong(xh & 0xfffffu) << 32) | xl;
-                    ulong b = (ulong(mh & 0xfffffu) << 32) | ml;
-                    if (ex) a |= 1ul << 52;
-                    if (em) b |= 1ul << 52;
-                    int e = min(xe, me);
-                    long delta = long(a << (xe-e)) - long(b << (me-e));
-                    return ldexp(float((xh >> 31) ? -delta : delta), e-1075);
-                }
-                return ridge_f32(xl, xh) - ridge_f32(ml, mh);
-            }
-        """,
+        header=DOUBLE_NARROW_HEADER,
         source="""
             size_t i = thread_position_in_grid.x;
             int d = features[0];
@@ -191,6 +145,12 @@ def _gram_layout(n, d, dual):
     return extent, depth, blocks, span, parts
 
 
+def _reduce_on_device(extent, depth):
+    # For these tall, narrow products, transferring every K-slice to NumPy
+    # can take longer than a full gradient pass over the training data.
+    return extent <= 1024 and depth >= 32768
+
+
 def ridge_gram_depth(n, d, *, dual=False):
     """Depth for a binary32 rounding budget, allowing for operand preparation.
 
@@ -200,7 +160,7 @@ def ridge_gram_depth(n, d, *, dual=False):
     both operands' centering, narrowing, weighting and tile arithmetic.
     """
     extent, depth, _, span, parts = _gram_layout(n, d, dual)
-    reduction = parts if extent <= 256 and depth >= 32768 else 0
+    reduction = parts if _reduce_on_device(extent, depth) else 0
     return min(depth, span) + reduction + 32
 
 
@@ -269,28 +229,70 @@ def ridge_gram(X, Y=None, *, dual=False, x_offset=None, y_offset=None, sqrt_weig
     """
     import mlx.core as mx
 
+    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
+        parts, cross, device_reduced = _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight)
+        return _host_moments(parts, cross, device_reduced)
+
+
+def _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight):
+    import mlx.core as mx
+
     from mlxlearn_device._binary32 import matmul
 
-    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
-        weight = _weights(sqrt_weight)
-        x = _on_device(X, x_offset, weight)
-        parts = _gram_parts(x, dual)
-        extent, depth = (x.shape if dual else x.shape[::-1])
-        skinny = extent <= 256 and depth >= 32768
-        if skinny:
-            # Avoid transferring and scanning tens of MiB of tile partials.
-            # ridge_gram_depth includes this final float32 reduction.
-            parts = mx.sum(parts, axis=0)
-        cross = None
-        if Y is not None and not dual:
-            y = _on_device(np.asarray(Y).reshape(len(X), -1), y_offset, weight)
-            cross = (_skinny_cross(x, y) if skinny and y.shape[1] == 1 else
-                     matmul(x, y, transpose_a=True, stream=mx.gpu))
-            mx.eval(parts, cross)
-            cross = np.asarray(cross, dtype=np.float64)
-        gram = (np.asarray(parts, dtype=np.float64) if skinny else
-                np.asarray(parts).sum(axis=0, dtype=np.float64))
+    weight = _weights(sqrt_weight)
+    x = _on_device(X, x_offset, weight)
+    extent, depth = x.shape if dual else x.shape[::-1]
+    device_reduced = _reduce_on_device(extent, depth)
+    parts = _gram_parts(x, dual)
+    if device_reduced:
+        # ridge_gram_depth accounts for this final binary32 reduction.
+        parts = mx.sum(parts, axis=0)
+    cross = None
+    if Y is not None and not dual:
+        y = _on_device(np.asarray(Y).reshape(len(X), -1), y_offset, weight)
+        cross = (_skinny_cross(x, y) if device_reduced and extent <= 256 and y.shape[1] == 1
+                 else matmul(x, y, transpose_a=True, stream=mx.gpu))
+    return parts, cross, device_reduced
+
+
+def _host_moments(parts, cross, device_reduced):
+    import mlx.core as mx
+
+    if cross is not None:
+        mx.eval(parts, cross)
+        cross = np.asarray(cross, dtype=np.float64)
+    gram = (np.asarray(parts, dtype=np.float64) if device_reduced else
+            np.asarray(parts).sum(axis=0, dtype=np.float64))
     return gram, cross
+
+
+def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqrt_weight):
+    """Retain one Gram on Metal for shifted iterations and later refinement.
+
+    The direct solver can request the original (host-accumulated) moments if
+    iteration fails its independent accuracy checks. Both paths reuse the
+    already-computed Gram tiles.
+    """
+    import mlx.core as mx
+
+    from .ridge_gram_fast import shifted_gram_solver
+
+    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
+        parts, cross, device_reduced = _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight)
+        g = parts if device_reduced else (parts[0] if parts.shape[0] == 1 else mx.sum(parts, axis=0))
+        solve = shifted_gram_solver(g, alpha, iterations)
+        trace = mx.sum(mx.diagonal(g))
+        if cross is None:
+            mx.eval(g, trace)
+            rhs = None
+        else:
+            mx.eval(g, trace, cross)
+            rhs = np.asarray(cross, dtype=np.float64)
+
+    def direct_moments():
+        return _host_moments(parts, cross, device_reduced)
+
+    return solve, rhs, float(trace), direct_moments
 
 
 @cache
@@ -307,12 +309,12 @@ def _wide_hvp_kernel():
             // so the adjoint product needs no second pass over the design.
             uint tid = thread_position_in_threadgroup.x;
             uint group = threadgroup_position_in_grid.x;
-            constexpr uint stride = 256;
+            constexpr uint stride = THREADS;
             constexpr uint width = D / 4;
             constexpr uint tiles = (width + stride - 1) / stride;
             const device float4* rows = (const device float4*)design;
             const device float4* v = (const device float4*)direction;
-            threadgroup float partial_dot[8];
+            threadgroup float partial_dot[THREADS / 32];
             float4 acc[tiles];
             for (uint t = 0; t < tiles; ++t) acc[t] = 0.0f;
 
@@ -329,7 +331,7 @@ def _wide_hvp_kernel():
                 if (tid % 32 == 0) partial_dot[tid / 32] = dotp;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float total = 0.0f;
-                for (uint k = 0; k < 8; ++k) total += partial_dot[k];
+                for (uint k = 0; k < THREADS/32; ++k) total += partial_dot[k];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint t = 0; t < tiles; ++t) acc[t] = fma(values[t], total, acc[t]);
             }
@@ -345,13 +347,14 @@ def _wide_hvp(design, direction, penalty):
     import mlx.core as mx
 
     n, d = design.shape
-    rows = 64
+    threads = 128 if d <= 4096 else 256
+    rows = (16 if d <= 1024 else 32) if d <= 4096 else 64
     blocks = (n + rows - 1) // rows
     parts = _wide_hvp_kernel()(
         inputs=[design, direction],
-        template=[("N", n), ("D", d), ("ROWS", rows)],
-        grid=(blocks * 256, 1, 1),
-        threadgroup=(256, 1, 1),
+        template=[("N", n), ("D", d), ("ROWS", rows), ("THREADS", threads)],
+        grid=(blocks * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(blocks, d)],
         output_dtypes=[mx.float32],
         stream=mx.gpu,
@@ -509,16 +512,21 @@ def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iteration
 
     with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
         weight = _weights(sqrt_weight)
-        x = _on_device(X, x_offset, weight)
         y = _on_device(np.asarray(Y).reshape(len(X), -1), y_offset, weight)
+        prepared = prepare_cg(np.asarray(X), y, x_offset, weight, dual)
+        if prepared is None:
+            x = _on_device(X, x_offset, weight)
+            rhs = y if dual else matmul(x, y, transpose_a=True, stream=mx.gpu)
+            unshifted = mx.sum(mx.square(x), axis=1 if dual else 0)
+        else:
+            design, unshifted, rhs = prepared
+            x = design.T if dual else design
         penalty = mx.array(np.asarray(penalties, dtype=np.float32).reshape(1, -1))
-        rhs = y if dual else matmul(x, y, transpose_a=True, stream=mx.gpu)
-        unshifted = mx.sum(mx.square(x), axis=1 if dual else 0)
         trace = mx.sum(unshifted)
         diagonal = unshifted[:, None] + penalty
         inv_diagonal = mx.broadcast_to(mx.where(diagonal > 0, 1 / diagonal, 0), rhs.shape)
         size, targets = rhs.shape
-        if targets == 1 and 4096 < size <= 16384 and size % 4 == 0:
+        if targets == 1 and 512 <= size <= 16384 and size % 4 == 0:
             design = mx.contiguous(x.T if dual else x)
 
             def apply(direction):
@@ -569,6 +577,8 @@ def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iteration
             correction = np.asarray(correction, dtype=np.float64) * scale
         return correction if np.isfinite(correction).all() else None
 
+    if sketch_rank:
+        solve_rhs.initial_scale = np.asarray(scale, dtype=np.float64)
     solve_rhs.gram_trace = float(trace)
     return result, solve_rhs
 

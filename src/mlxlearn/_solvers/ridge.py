@@ -15,6 +15,7 @@ from scipy.linalg import lapack
 from .._common.config import get_tuning
 from .._kernels.ridge_host import (
     adjoint_product,
+    block_product,
     column_mean,
     forward_product,
     primal_moments,
@@ -54,6 +55,15 @@ def _mean(x, weights):
     else:
         mean = (weights @ x) / weights.sum()
     return x, mean, anchor
+
+
+def checked_center(x):
+    # Each feature sum visits every row in IEEE float64. A finite sum proves
+    # that this unweighted column contained no NaN or infinity. Overflow on
+    # finite inputs goes back through sklearn's regular validation.
+    with np.errstate(over="ignore", invalid="ignore"):
+        centered = _mean(x, None)
+    return centered if np.isfinite(centered[1]).all() else None
 
 
 def _working(x, offset, root):
@@ -219,6 +229,55 @@ def _certified(grad, b, curvature, tolerance):
     return True
 
 
+def _subset_certifies(x, xoff, defect, coef, alpha, tolerance, trace):
+    """Use an actual row subset to establish enough curvature for this residual.
+
+    The remaining rows contribute a positive semidefinite Gram. A successful
+    shifted Cholesky of the subset therefore bounds the full system from below.
+    This is useful when a double-precision fit would otherwise need another
+    full design pass for a residual just above the regularization-only bound.
+    """
+    n, d = x.shape
+    norm = linalg.blas.dnrm2(coef[:, 0])
+    residual = linalg.blas.dnrm2(defect[:, 0])
+    if not (norm > 0 and np.isfinite(trace) and trace > 0):
+        return False
+    needed = residual / norm / tolerance - alpha
+    # Sample only if its expected curvature comfortably exceeds the requested
+    # shift. This estimate controls work; Cholesky decides acceptance.
+    if not 0 < needed < 0.08 * (trace / n):
+        return False
+    size = 2*d
+    start = (n-size)//2
+    a = _working(x[start:start+size], xoff, None)
+    gram = linalg.blas.dsyrk(1.0, a.T, lower=1)
+    energy = gram.trace()
+    if not np.isfinite(energy) or energy <= 0:
+        return False
+    # A dot product of length size and a d-dimensional Cholesky each have
+    # spectral backward error bounded by gamma times the squared Frobenius
+    # norm. Include centering, diagonal subtraction and underflow as well.
+    fp = np.finfo(np.float64)
+    margin = 16*(size+d+4)*fp.eps*energy + (size*d+d*d)*fp.tiny
+    gram.flat[::d+1] -= needed + margin
+    _, info = lapack.dpotrf(gram, lower=1, clean=0, overwrite_a=True)
+    return info == 0
+
+
+def _correction_steps(defect, coef, floors, tol, budget, log_rate):
+    """Estimate matvecs needed to reach the existing coefficient-error bound."""
+    worst = 0.0
+    for column, floor in enumerate(floors):
+        residual = linalg.blas.dnrm2(defect[:, column])
+        norm = linalg.blas.dnrm2(coef[:, column])
+        if not norm > 0 or not np.isfinite(residual):
+            return budget
+        if residual > 0:
+            # Logs avoid overflow for tiny relative targets or regularizers.
+            worst = max(worst, np.log(residual) - np.log(norm) - np.log(floor) - np.log(tol))
+    return min(budget, max(4, 2 + int(np.ceil(worst / log_rate))))
+
+
 def _sketch_budget(x, offset, weights, alpha):
     """Estimate mean squared cosine between centered rows in a small fixed sample.
 
@@ -291,7 +350,8 @@ def _gram_floor(g, n, d):
     return max(0.0, shift - err) if info == 0 else 0.0
 
 
-def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend="auto", allow_iterative=True):
+def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend="auto", allow_iterative=True,
+                x_center=None, moments=None):
     """Solve weighted dense Ridge, returning target-major coefficients and intercepts."""
     _check_process("Ridge")
     X = np.asarray(X)
@@ -306,13 +366,14 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
     weights = None
     if sample_weight is not None:
         weights = np.broadcast_to(np.asarray(sample_weight, dtype=np.float64), (n,))
-        if not (np.all(np.isfinite(weights)) and np.all(weights >= 0)):
-            raise ValueError("Sample weights must be finite and nonnegative with a positive total")
-        if not np.any(weights > 0):
-            if fit_intercept:
-                raise ValueError("A weighted intercept requires a positive total weight")
-            return RidgeSolution(np.zeros((k, d), dtype=dtype), np.zeros(k, dtype=dtype),
-                                 "cpu", "cholesky")
+        if moments is None:
+            if not (np.all(np.isfinite(weights)) and np.all(weights >= 0)):
+                raise ValueError("Sample weights must be finite and nonnegative with a positive total")
+            if not np.any(weights > 0):
+                if fit_intercept:
+                    raise ValueError("A weighted intercept requires a positive total weight")
+                return RidgeSolution(np.zeros((k, d), dtype=dtype), np.zeros(k, dtype=dtype),
+                                     "cpu", "cholesky")
         if fit_intercept and np.count_nonzero(weights) == 1:
             return RidgeSolution(np.zeros((k, d), dtype=dtype), target[np.argmax(weights)].copy(),
                                  "cpu", "cholesky")
@@ -320,17 +381,14 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
     # relative error and the regularization strength unchanged. Do it only
     # outside the normal working range so even float64 cross moments/defects
     # cannot underflow just because the target unit is microscopic.
-    magnitude = np.max(np.abs(target), axis=0).astype(np.float64)
-    extreme = (magnitude > 1e70) | ((magnitude != 0) & (magnitude < 1e-70))
     exponent = None
-    if np.any(extreme):
-        exponent = np.where(extreme, np.frexp(magnitude)[1], 0)
-        target = np.ldexp(np.asarray(target, dtype=np.float64), -exponent)
+    if moments is None:  # The native pack checks each response magnitude in its input pass.
+        magnitude = np.max(np.abs(target), axis=0).astype(np.float64)
+        extreme = (magnitude > 1e70) | ((magnitude != 0) & (magnitude < 1e-70))
+        if np.any(extreme):
+            exponent = np.where(extreme, np.frexp(magnitude)[1], 0)
+            target = np.ldexp(np.asarray(target, dtype=np.float64), -exponent)
     xoff = yoff = xanchor = yanchor = None
-    if fit_intercept:
-        x, xoff, xanchor = _mean(x, weights)
-        target, yoff, yanchor = _mean(target, weights)
-    root = np.sqrt(weights) if weights is not None else None
 
     def result(b, device, method):
         if fit_intercept:
@@ -345,6 +403,25 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             b = np.ldexp(b, exponent)
             bias = np.ldexp(bias, exponent)
         return RidgeSolution(np.ascontiguousarray(b.T, dtype=dtype), bias.astype(dtype), device, method)
+
+    def host_method():
+        if len(np.unique(alpha)) >= 4 and min(n, d) >= 48:
+            return "shared-cholesky" if allow_iterative and min(n, d) >= 128 else "tridiagonal"
+        return "cholesky"
+
+    if moments is not None and np.all(alpha > 0):
+        gram, rhs, xoff, yoff, xanchor, yanchor = moments
+        try:
+            coef, _ = _factor(gram, rhs, alpha, allow_iterative)
+            return result(coef, "cpu", host_method())
+        except linalg.LinAlgError:
+            pass
+    if fit_intercept:
+        x, xoff, xanchor = x_center if x_center is not None else _mean(x, weights)
+        target, yoff, yanchor = _mean(target, weights)
+    else:
+        xoff = yoff = xanchor = yanchor = None
+    root = np.sqrt(weights) if weights is not None else None
 
     dual = d > n
     side = min(n, d)
@@ -363,18 +440,21 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
         return a
 
     def gradient(b):
-        g = single_gradient(x, target, b, xoff, yoff, weights)
+        g = (single_gradient(x, target, b, xoff, yoff, weights) if k == 1 else
+             block_product(x, b, xoff, weights, target=target, yoff=yoff))
         if g is None:
             mat = design()
             g = mat.T @ (yw - mat @ b)
         return g - alpha * b
 
     def adjoint(z):
-        b = adjoint_product(x, z, xoff, root) if k == 1 else None
+        b = (adjoint_product(x, z, xoff, root) if k == 1 else
+             block_product(x, z, xoff, root, transpose=True))
         return design().T @ z if b is None else b
 
     def forward(b):
-        projection = forward_product(x, b, xoff, root) if k == 1 else None
+        projection = (forward_product(x, b, xoff, root) if k == 1 else
+                      block_product(x, b, xoff, root))
         return design() @ b if projection is None else projection
 
     def remove_intercept(z):
@@ -406,7 +486,11 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
         offsets = {"x_offset": xoff, "y_offset": yoff, "sqrt_weight": root}
         tol = 1e-5 if dtype == np.float32 else 2e-9
         aspect = max(n, d) / side
-        if allow_iterative and side >= 256 and aspect >= (2 if side >= 1024 else 8) and k <= 8:
+        # At moderate width a tall float32 fit can form its Gram in fewer
+        # passes than matrix-free iteration and certify the first solution.
+        tall_gram = not dual and dtype == np.float32 and d <= 512 and aspect >= 96 and k == 1
+        if (allow_iterative and not tall_gram and side >= 256
+                and aspect >= (2 if side >= 1024 else 8) and k <= 8):
             # sqrt(side/long) is the CG contraction for the limiting
             # isotropic spectrum. This is a work budget, never an accuracy
             # decision: every result is checked on the original data.
@@ -423,6 +507,7 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                                                **offsets, **options)
             if z is not None:
                 previous = None
+                log_rate = np.log(aspect) / 2
                 for step in range(3):
                     if dual:
                         z = remove_intercept(z)
@@ -437,6 +522,10 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                         b = z
                         defect = gradient(b)
                         good = _certified(defect, b, alpha, tol)
+                        if (not good and step == 1 and not sketch and dtype == np.float64
+                                and k == 1 and d <= 768 and aspect >= 32 and weights is None):
+                            good = _subset_certifies(x, xoff, defect, b, alpha[0], tol,
+                                                     getattr(solve_rhs, "gram_trace", 0.0))
                     if good:
                         return result(b, "mlx", "metal-nystrom-cg" if sketch else "metal-cg")
                     if step < 2:
@@ -444,31 +533,73 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                         if previous is not None and np.any(magnitude > 0.5 * previous):
                             break
                         previous = magnitude
-                        correction = solve_rhs(defect, iterations=iters)
+                        # Only the work budget depends on the convergence estimate.
+                        # Verify each correction against the original data as before.
+                        if sketch and step == 0:
+                            initial = getattr(solve_rhs, "initial_scale", None)
+                            if initial is None or not (initial[0] > magnitude[0] > 0):
+                                log_rate = 0.1
+                            else:
+                                log_rate = max(0.1, (np.log(initial[0]) - np.log(magnitude[0])) / iters)
+                        floors = np.sqrt(alpha) if dual else alpha
+                        remaining = _correction_steps(defect, b, floors, tol, iters, log_rate)
+                        correction = solve_rhs(defect, iterations=remaining)
                         if correction is None:
                             break
                         z = z + correction
-        gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
+        def refine_gram(z, solve, curvature, trace, steps, cg_budget=None):
+            for step in range(steps):
+                if not np.all(np.isfinite(z)):
+                    break
+                if dual:
+                    z = remove_intercept(z)
+                    b = adjoint(z)
+                    defect = yw - forward(b) - alpha * z
+                    good = dual_ok(defect, z, b, trace, tol)
+                    defect = remove_intercept(defect)
+                else:
+                    b = z
+                    defect = gradient(b)
+                    good = _certified(defect, b, curvature, tol)
+                if good:
+                    return b
+                if step + 1 < steps:
+                    if cg_budget is None:
+                        correction = solve(defect)
+                    else:
+                        floors = np.sqrt(alpha) if dual else curvature
+                        remaining = _correction_steps(defect, b, floors, tol, cg_budget, np.log(aspect)/2)
+                        correction = solve(defect, steps=remaining)
+                    z = z + correction
+            return None
+
+        direct_moments = None
+        if allow_iterative and 8 <= k <= 256 and side >= 512 and aspect >= 2:
+            # All target directions share one GPU-resident symmetric matrix.
+            # With little aspect advantage the iterations can be expensive,
+            # so leave those cases to the direct factorization below.
+            from .._kernels.ridge_gram import ridge_block_system
+
+            iterations = min(42, max(6, int(np.ceil(2 * np.log(2e6) / np.log(aspect)))))
+            solve, rhs, trace, direct_moments = ridge_block_system(
+                x, None if dual else target, alpha, dual=dual, iterations=iterations, **offsets)
+            z = solve(yw if dual else rhs)
+            b = refine_gram(z, solve, alpha, trace, 3, cg_budget=iterations)
+            if b is not None:
+                return result(b, "mlx", "metal-block-cg")
+
+        if direct_moments is None:
+            gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
+        else:
+            gram, rhs = direct_moments()
         if gram is not None and np.all(np.isfinite(gram)):
             try:
                 z, solve = _factor(gram, yw if dual else rhs, alpha, allow_iterative)
                 normal_weights = root is None or np.all((root == 0) | ((root >= 1e-15) & (root <= 1e15)))
                 curvature = alpha if dual or not normal_weights else alpha + _gram_floor(gram, n, d)
-                for step in range(5):
-                    if dual:
-                        z = remove_intercept(z)
-                        b = adjoint(z)
-                        r = yw - forward(b) - alpha * z
-                        good = dual_ok(r, z, b, np.trace(gram), tol)
-                        r = remove_intercept(r)
-                    else:
-                        b = z
-                        r = gradient(b)
-                        good = _certified(r, b, curvature, tol)
-                    if good:
-                        return result(b, "mlx", "metal-gram")
-                    if step < 4:
-                        z = z + solve(r)
+                b = refine_gram(z, solve, curvature, np.trace(gram), 5)
+                if b is not None:
+                    return result(b, "mlx", "metal-gram")
             except linalg.LinAlgError:
                 pass
     if np.all(alpha > 0):
@@ -481,10 +612,7 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             rhs = yw if dual else a.T @ yw
         try:
             z, _ = _factor(gram, rhs, alpha, allow_iterative)
-            method = "cholesky"
-            if len(np.unique(alpha)) >= 4 and side >= 48:
-                method = "shared-cholesky" if allow_iterative and side >= 128 else "tridiagonal"
-            return result(adjoint(z) if dual else z, "cpu", method)
+            return result(adjoint(z) if dual else z, "cpu", host_method())
         except linalg.LinAlgError:
             pass
     return result(_svd(design(), yw, alpha), "cpu", "svd")

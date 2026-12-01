@@ -8,7 +8,7 @@ from sklearn.linear_model import Ridge as _StockRidge
 from .._common.base import BackendMixin, mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.validation import require_dense, validate_data
-from .._kernels.ridge_host import checked_dense_arrays
+from .._kernels.ridge_host import checked_dense_arrays, dense_array_layout, fused_primal_moments
 from .._solvers.ols import _check_process
 from ..exceptions import UnsupportedParameterError
 from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
@@ -48,7 +48,7 @@ class Ridge(BackendMixin, _StockRidge):
 
     def fit(self, X, y, sample_weight=None):
         """Fit the model, including validation and centering of the training data."""
-        from .._solvers.ridge import solve_ridge
+        from .._solvers.ridge import checked_center, solve_ridge
         from .._solvers.ridge_small import try_small_ridge
 
         _check_process("Ridge")
@@ -90,7 +90,20 @@ class Ridge(BackendMixin, _StockRidge):
             self._set_backend("sklearn")
             return self
 
-        if _checked_small_arrays(X, y) or checked_dense_arrays(X, y):
+        x_center = moments = None
+        if (backend == "cpu" and dense_array_layout(X, y) and X.shape[1] <= 256
+                and (sample_weight is not None or y.size != len(X)
+                     or len(X) > 2048 or X.shape[1] > 32)
+                and (sample_weight is None or
+                     (type(sample_weight) is np.ndarray and sample_weight.shape == (len(X),)
+                      and sample_weight.dtype == X.dtype and np.isfinite(sample_weight).all()
+                      and np.min(sample_weight) >= 0 and np.max(sample_weight) > 0))):
+            moments = fused_primal_moments(X, y, sample_weight, self.fit_intercept)
+        if (backend == "mlx" and self.fit_intercept and sample_weight is None
+                and dense_array_layout(X, y) and np.isfinite(y).all()):
+            x_center = checked_center(X)
+        if (moments is not None or x_center is not None or _checked_small_arrays(X, y)
+                or checked_dense_arrays(X, y)):
             # Plain ndarrays carry no feature names. Reset metadata on every
             # successful refit, including after training on a named DataFrame.
             self.n_features_in_ = X.shape[1]
@@ -101,8 +114,8 @@ class Ridge(BackendMixin, _StockRidge):
                 self, X, y, dtype=[np.float64, np.float32], y_numeric=True, multi_output=True,
             )
         y = checked_y if checked_y.dtype == X.dtype else _targets_as_stock(checked_y, X.dtype)
-        weights = None
-        if sample_weight is not None:
+        weights = sample_weight if moments is not None else None
+        if sample_weight is not None and moments is None:
             weights = _sample_weight_as_stock(sample_weight, X)
             if not np.isfinite(weights).all():
                 raise ValueError("sample_weight must contain only finite values.")
@@ -120,17 +133,18 @@ class Ridge(BackendMixin, _StockRidge):
 
         with mlx_guard("Ridge", "fit"):
             result = (try_small_ridge(X, y, penalties, fit_intercept=self.fit_intercept)
-                      if backend == "cpu" and weights is None and n_targets == 1 else None)
+                      if moments is None and backend == "cpu" and weights is None and n_targets == 1 else None)
             if result is None:
                 result = solve_ridge(
                     X, y, alpha=penalties, fit_intercept=self.fit_intercept, sample_weight=weights,
-                    backend=backend, allow_iterative=self.solver == "auto",
+                    backend=backend, allow_iterative=self.solver == "auto", x_center=x_center, moments=moments,
                 )
         self.coef_ = result.coef[0] if n_targets == 1 else result.coef
         self.intercept_ = (result.intercept[0] if y.ndim == 1 else result.intercept) if self.fit_intercept else 0.0
         self.n_iter_ = None
         self.ridge_method_ = result.method
-        self.solver_ = {"metal-cg": "cg", "metal-nystrom-cg": "cg", "metal-gram": "cholesky"}.get(result.method, result.method)
+        self.solver_ = {"metal-cg": "cg", "metal-block-cg": "cg", "metal-nystrom-cg": "cg",
+                        "metal-gram": "cholesky"}.get(result.method, result.method)
         self._set_backend(result.backend)
         self._backend_event("fit", result.backend, reason=result.method, shape=X.shape)
         return self
