@@ -237,6 +237,26 @@ checkout which retains its license, use upstream dataset split fingerprints,
 and credit the original datasets. Faiss is an optional benchmark dependency.
 See [the benchmark guide](benchmarks/e_means/README.md).
 
+Cost-based revival (`EMeans(revival="cost")`) follows the rule that the same
+MIT-licensed Faiss reference adopted in facebookresearch/faiss#5915 (merged
+2026-11-22 as `16a95d63f2980b90c19e5308b4baec8f050b9b5b`, accessed 2026-11-24;
+copyright Meta Platforms, Inc. and affiliates): the removal cost, the long
+axis by Oja's rule, the threshold of 0.3 times the median, the pairing order
+and the split at the Gaussian half-means. The closing follows the
+reference's idea of sorting out the last pass (the rows of a moved centroid
+are handed on, and a split centroid's earlier rows go to the nearer half).
+No upstream source was copied. The Metal kernels, the selection on the GPU,
+the clipping of splits and the closing step, which assigns the rows of moved
+centroids again, were written for mlxlearn; a test oracle restates the
+reference's selection rule in NumPy. `OMeans(revival="cost")` takes each row's
+removal margin among the centroids its two-level search compared it with, as
+the reference's IVF training takes it within the probed lists (pull requests
+facebookresearch/faiss#5918 and #5965, accessed 2026-11-24). Its closing is
+the one described above, applied to o-means' recency-weighted mean as well.
+No upstream source was copied there either: the Metal scan and merge, the
+treatment of split links and the kernel that moves the sorted-out rows
+between the closing sums were written for mlxlearn.
+
 The o-means implementation follows the MIT-licensed `contrib/o_means` package
 of the owlgebra-ai/faiss fork (accessed 2026-11-18; its files carry the Meta
 Platforms, Inc. and affiliates copyright header) and the Owlgebra AI post
