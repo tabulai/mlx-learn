@@ -129,6 +129,7 @@ class BackendMixin:
         below_crossover: bool = False,
         crossover_detail: str = "",
         prefer_cpu: bool = False,
+        native_gpu: Callable[[], bool] | None = None,
         shape: tuple[int, ...] | None = None,
     ) -> Backend:
         """Choose the backend for a ``fit``, recording the decision.
@@ -149,6 +150,9 @@ class BackendMixin:
             Human-readable size explanation for the diagnostics record.
         prefer_cpu : bool, default=False
             Select the CPU when device selection is automatic.
+        native_gpu : callable, optional
+            In auto mode the estimator can attempt its own GPU operation and
+            resolve MLX availability if that operation declines the input.
         shape : tuple of int, optional
             ``(n_samples, n_features)``, recorded so a threshold decision can be
             audited later.
@@ -204,7 +208,13 @@ class BackendMixin:
             return "cpu"
 
         try:
-            device = "cpu" if prefer_cpu and config.device == "auto" else resolve_device(config.device)
+            if prefer_cpu and config.device == "auto":
+                device = "cpu"
+            elif config.device == "auto" and native_gpu is not None and native_gpu():
+                # The fit's first native operation does the device check.
+                device = "gpu"
+            else:
+                device = resolve_device(config.device)
         except DeviceError:
             # An explicit device="gpu" that cannot be honored is an error, and it
             # is not a capability mismatch scikit-learn could paper over.

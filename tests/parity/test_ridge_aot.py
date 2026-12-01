@@ -1,0 +1,127 @@
+"""Build-time Metal kernels must preserve the original Ridge equations."""
+
+import numpy as np
+import pytest
+from scipy import linalg
+
+from mlxlearn import gpu_available
+from mlxlearn._kernels import ridge_aot
+
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_precompiled_system_and_reused_rhs(dual, dtype):
+    if not ridge_aot.installed() or not gpu_available():
+        pytest.skip("Precompiled Ridge Metal library unavailable")
+    rng = np.random.default_rng(1039)
+    n, d = (256, 4097) if dual else (4097, 256)
+    origin = dtype(2**18 if dtype == np.float32 else 2**45)
+    x = (origin + rng.normal(size=(n, d))).astype(dtype)
+    center = np.full(d, float(origin) + 0.013, dtype=np.float64)
+    y = (2.25 + rng.normal(size=n)).astype(dtype)
+    yoff = np.array([2.25])
+    root = rng.uniform(.6, 1.4, n)
+    root[::17] = 0
+    x.flags.writeable = False
+    alpha = 15.
+    z, refine = ridge_aot.single_system(x, y, [alpha], dual, center, yoff, root, 40)
+    a = (x.astype(np.float64) - center) * root[:, None]
+    yw = (y - yoff.astype(np.float64)) * root
+    g = a @ a.T if dual else a.T @ a
+    rhs = yw if dual else a.T @ yw
+    assert refine.gram_trace == pytest.approx(np.trace(g), rel=3e-6)
+    g.flat[::len(g)+1] += alpha
+    expected = linalg.solve(g, rhs, assume_a="pos")
+    np.testing.assert_allclose(z[:, 0], expected, rtol=2e-4, atol=2e-7)
+    # A correction can be much smaller than a representable float32. The
+    # normalization crosses the native boundary and restores its units.
+    rhs = rng.normal(size=(len(g), 1))
+    if dual:
+        rhs[root == 0] = 0
+    expected = linalg.solve(g, rhs, assume_a="pos")
+    out = refine(rhs * 1e-100, iterations=40)
+    error = linalg.norm(out * 1e100 - expected) / linalg.norm(expected)
+    assert error < 3e-5
+
+
+def test_public_ridge_refines_native_solution_and_can_decline(monkeypatch):
+    if not ridge_aot.installed() or not gpu_available():
+        pytest.skip("Precompiled Ridge Metal library unavailable")
+    from mlxlearn import config_context
+    from mlxlearn.linear_model import Ridge
+
+    rng = np.random.default_rng(611)
+    x = rng.normal(size=(4096, 512))
+    y = rng.normal(size=len(x))
+    xc = x - x.mean(axis=0)
+    gram = xc.T @ xc
+    gram.flat[::513] += 2.
+    expected = linalg.solve(gram, xc.T @ (y-y.mean()), assume_a="pos")
+    original = ridge_aot.single_system
+    called = []
+
+    def record(*args):
+        result = original(*args)
+        called.append(result is not None)
+        return result
+
+    monkeypatch.setattr(ridge_aot, "single_system", record)
+    with config_context(device="gpu"):
+        fit = Ridge(alpha=2.).fit(x, y)
+        assert called == [True]
+        monkeypatch.setattr(ridge_aot, "_runtime", lambda: None)
+        fallback = Ridge(alpha=2.).fit(x, y)
+        assert called == [True, False]
+    for model in (fit, fallback):
+        assert model.execution_backend_ == "mlx"
+        np.testing.assert_allclose(model.coef_, expected, atol=3e-10, rtol=2e-8)
+
+
+def test_auto_fit_can_use_cpu_when_native_and_mlx_are_unavailable(monkeypatch):
+    from mlxlearn._common import device
+    from mlxlearn._kernels import ridge_gram
+    from mlxlearn._solvers.ridge import solve_ridge
+
+    rng = np.random.default_rng(240)
+    x = rng.normal(size=(2048, 256))
+    y = rng.normal(size=2048)
+    monkeypatch.setattr(ridge_aot, "single_system", lambda *args: None)
+    monkeypatch.setattr(device, "gpu_available", lambda: False)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Attempted an MLX kernel without an available GPU")
+
+    monkeypatch.setattr(ridge_gram, "_cg_system", unexpected)
+    monkeypatch.setattr(ridge_gram, "ridge_gram", unexpected)
+    solution = solve_ridge(x, y, alpha=[1.], backend="mlx", fit_intercept=False, deferred_device=True)
+    expected = linalg.solve(x.T @ x + np.eye(256), x.T @ y, assume_a="pos")
+    assert solution.backend == "cpu"
+    np.testing.assert_allclose(solution.coef[0], expected, atol=1e-12)
+
+
+def test_concurrent_native_fits_keep_distinct_designs():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    if not ridge_aot.installed() or not gpu_available():
+        pytest.skip("Precompiled Ridge Metal library unavailable")
+    together = Barrier(2)
+
+    def check(seed):
+        rng = np.random.default_rng(seed)
+        # Same allocation size across sessions, different data at a page offset.
+        x = rng.normal(size=2048 * 256 + 3).astype(np.float32)[3:].reshape(2048, 256)
+        x.flags.writeable = False
+        y = rng.normal(size=2048).astype(np.float32)
+        a = x.astype(np.float64)
+        rhs = rng.normal(size=(256, 1))
+        expected = linalg.solve(a.T @ a + 10 * np.eye(256), rhs, assume_a="pos")
+        for _ in range(2):
+            _, solve = ridge_aot.single_system(x, y, [10.], False, None, None, None, 24)
+            together.wait(timeout=20)
+            actual = solve(rhs)
+            np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=3e-9)
+            del solve
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(check, (127, 831)))

@@ -6,8 +6,6 @@ intercepts use weighted means and the fit never mutates the caller's arrays.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
 from scipy import linalg
 from scipy.linalg import lapack
@@ -22,16 +20,9 @@ from .._kernels.ridge_host import (
     single_gradient,
 )
 from .ols import _check_process
+from .ridge_small import RidgeSolution
 
 __all__ = ["RidgeSolution", "solve_ridge"]
-
-
-@dataclass(frozen=True)
-class RidgeSolution:
-    coef: np.ndarray
-    intercept: np.ndarray
-    backend: str
-    method: str
 
 
 def _mean(x, weights):
@@ -351,7 +342,7 @@ def _gram_floor(g, n, d):
 
 
 def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend="auto", allow_iterative=True,
-                x_center=None, moments=None):
+                x_center=None, moments=None, deferred_device=False):
     """Solve weighted dense Ridge, returning target-major coefficients and intercepts."""
     _check_process("Ridge")
     X = np.asarray(X)
@@ -480,12 +471,58 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                 return True
         return _certified(gradient(b), b, alpha, tol)
 
+    tol = 1e-5 if dtype == np.float32 else 2e-9
+    aspect = max(n, d) / side
+
+    def refine_gram(z, solve, curvature, trace, steps, cg_budget=None):
+        for step in range(steps):
+            if not np.all(np.isfinite(z)):
+                break
+            if dual:
+                z = remove_intercept(z)
+                b = adjoint(z)
+                defect = yw - forward(b) - alpha * z
+                good = dual_ok(defect, z, b, trace, tol)
+                defect = remove_intercept(defect)
+            else:
+                b = z
+                defect = gradient(b)
+                good = _certified(defect, b, curvature, tol)
+            if good:
+                return b
+            if step + 1 < steps:
+                if cg_budget is None:
+                    correction = solve(defect)
+                else:
+                    floors = np.sqrt(alpha) if dual else curvature
+                    remaining = _correction_steps(defect, b, floors, tol, cg_budget, np.log(aspect)/2)
+                    correction = solve(defect, steps=remaining)
+                z = z + correction
+        return None
+
+    if not use_gpu and allow_iterative and k >= 8:
+        from .._kernels.ridge_shift_host import compact_shifts, shifted_cholesky
+
+        if compact_shifts(x.shape, alpha):
+            preconditioner = shifted_cholesky(x, xoff, root, alpha)
+            if preconditioner is not None:
+                solve, trace_bound = preconditioner
+                rhs = yw if dual else adjoint(yw)
+                b = refine_gram(solve(rhs), solve, alpha, trace_bound, 4)
+                if b is not None:
+                    return result(b, "cpu", "mixed-cholesky")
+
     if use_gpu and np.min(alpha) >= np.finfo(np.float32).tiny and np.max(alpha) <= np.finfo(np.float32).max:
         from .._kernels.ridge_gram import ridge_cg_system, ridge_gram
 
+        def runtime_ready():
+            if not deferred_device:
+                return True
+            from .._common.device import gpu_available
+
+            return gpu_available()
+
         offsets = {"x_offset": xoff, "y_offset": yoff, "sqrt_weight": root}
-        tol = 1e-5 if dtype == np.float32 else 2e-9
-        aspect = max(n, d) / side
         # At moderate width a tall float32 fit can form its Gram in fewer
         # passes than matrix-free iteration and certify the first solution.
         tall_gram = not dual and dtype == np.float32 and d <= 512 and aspect >= 96 and k == 1
@@ -504,7 +541,7 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                 if sketch:
                     iters = 22
                 z, solve_rhs = ridge_cg_system(x, target, alpha, dual=dual, iterations=iters,
-                                               **offsets, **options)
+                                               runtime_ready=runtime_ready, **offsets, **options)
             if z is not None:
                 previous = None
                 log_rate = np.log(aspect) / 2
@@ -547,32 +584,6 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                         if correction is None:
                             break
                         z = z + correction
-        def refine_gram(z, solve, curvature, trace, steps, cg_budget=None):
-            for step in range(steps):
-                if not np.all(np.isfinite(z)):
-                    break
-                if dual:
-                    z = remove_intercept(z)
-                    b = adjoint(z)
-                    defect = yw - forward(b) - alpha * z
-                    good = dual_ok(defect, z, b, trace, tol)
-                    defect = remove_intercept(defect)
-                else:
-                    b = z
-                    defect = gradient(b)
-                    good = _certified(defect, b, curvature, tol)
-                if good:
-                    return b
-                if step + 1 < steps:
-                    if cg_budget is None:
-                        correction = solve(defect)
-                    else:
-                        floors = np.sqrt(alpha) if dual else curvature
-                        remaining = _correction_steps(defect, b, floors, tol, cg_budget, np.log(aspect)/2)
-                        correction = solve(defect, steps=remaining)
-                    z = z + correction
-            return None
-
         direct_moments = None
         if allow_iterative and 8 <= k <= 256 and side >= 512 and aspect >= 2:
             # All target directions share one GPU-resident symmetric matrix.
@@ -581,17 +592,19 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             from .._kernels.ridge_gram import ridge_block_system
 
             iterations = min(42, max(6, int(np.ceil(2 * np.log(2e6) / np.log(aspect)))))
-            solve, rhs, trace, direct_moments = ridge_block_system(
-                x, None if dual else target, alpha, dual=dual, iterations=iterations, **offsets)
-            z = solve(yw if dual else rhs)
-            b = refine_gram(z, solve, alpha, trace, 3, cg_budget=iterations)
-            if b is not None:
-                return result(b, "mlx", "metal-block-cg")
+            if runtime_ready():
+                solve, rhs, trace, direct_moments = ridge_block_system(
+                    x, None if dual else target, alpha, dual=dual, iterations=iterations, **offsets)
+                z = solve(yw if dual else rhs)
+                b = refine_gram(z, solve, alpha, trace, 3, cg_budget=iterations)
+                if b is not None:
+                    return result(b, "mlx", "metal-block-cg")
 
-        if direct_moments is None:
-            gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
-        else:
+        gram = rhs = None
+        if direct_moments is not None:
             gram, rhs = direct_moments()
+        elif runtime_ready():
+            gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
         if gram is not None and np.all(np.isfinite(gram)):
             try:
                 z, solve = _factor(gram, yw if dual else rhs, alpha, allow_iterative)

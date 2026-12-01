@@ -48,9 +48,6 @@ class Ridge(BackendMixin, _StockRidge):
 
     def fit(self, X, y, sample_weight=None):
         """Fit the model, including validation and centering of the training data."""
-        from .._solvers.ridge import checked_center, solve_ridge
-        from .._solvers.ridge_small import try_small_ridge
-
         _check_process("Ridge")
         self._clear_backend()
         self.__dict__.pop("ridge_method_", None)
@@ -80,9 +77,25 @@ class Ridge(BackendMixin, _StockRidge):
             many_targets = target_shape is not None and target_shape[1] > 8
             stock_crossover = (rows * features <= 8_388_608
                                or long < 2 * short or (many_targets and short <= 2_048))
+        if (not small and not ordinary and shape is not None and self.solver == "auto"
+                and type(X) is np.ndarray and X.flags.c_contiguous and isinstance(self.alpha, np.ndarray)):
+            # One shared host factorization avoids device startup on compact
+            # shifted systems. An explicit GPU choice still runs the Metal solver.
+            from .._kernels.ridge_shift_host import compact_shifts
+
+            small = compact_shifts(shape, self.alpha)
+        native_probe = None
+        if (not small and not stock_crossover and get_config().device == "auto"
+                and self.solver == "auto" and isinstance(X, np.ndarray)
+                and X.flags.c_contiguous and X.dtype in (np.float32, np.float64)
+                and isinstance(y, np.ndarray) and y.size == len(X)
+                and 256 <= min(shape) <= 16_384 and min(shape) % 4 == 0 and X.size < 2**32):
+            from .._kernels.ridge_aot import installed
+
+            native_probe = installed
         backend = self._select_backend(
             "fit", capability_check=lambda: self._check_capability(X),
-            prefer_cpu=small, shape=shape, below_crossover=stock_crossover,
+            prefer_cpu=small, native_gpu=native_probe, shape=shape, below_crossover=stock_crossover,
             crossover_detail="compact or shared-penalty dense Ridge fit",
         )
         if backend == "sklearn":
@@ -101,6 +114,8 @@ class Ridge(BackendMixin, _StockRidge):
             moments = fused_primal_moments(X, y, sample_weight, self.fit_intercept)
         if (backend == "mlx" and self.fit_intercept and sample_weight is None
                 and dense_array_layout(X, y) and np.isfinite(y).all()):
+            from .._solvers.ridge import checked_center
+
             x_center = checked_center(X)
         if (moments is not None or x_center is not None or _checked_small_arrays(X, y)
                 or checked_dense_arrays(X, y)):
@@ -132,19 +147,25 @@ class Ridge(BackendMixin, _StockRidge):
             raise ValueError("Ridge penalties must be finite and non-negative.")
 
         with mlx_guard("Ridge", "fit"):
-            result = (try_small_ridge(X, y, penalties, fit_intercept=self.fit_intercept)
-                      if moments is None and backend == "cpu" and weights is None and n_targets == 1 else None)
+            result = None
+            if moments is None and backend == "cpu" and weights is None and n_targets == 1:
+                from .._solvers.ridge_small import try_small_ridge
+
+                result = try_small_ridge(X, y, penalties, fit_intercept=self.fit_intercept)
             if result is None:
+                from .._solvers.ridge import solve_ridge
+
                 result = solve_ridge(
                     X, y, alpha=penalties, fit_intercept=self.fit_intercept, sample_weight=weights,
                     backend=backend, allow_iterative=self.solver == "auto", x_center=x_center, moments=moments,
+                    deferred_device=native_probe is not None and not tuning.force_backend,
                 )
         self.coef_ = result.coef[0] if n_targets == 1 else result.coef
         self.intercept_ = (result.intercept[0] if y.ndim == 1 else result.intercept) if self.fit_intercept else 0.0
         self.n_iter_ = None
         self.ridge_method_ = result.method
         self.solver_ = {"metal-cg": "cg", "metal-block-cg": "cg", "metal-nystrom-cg": "cg",
-                        "metal-gram": "cholesky"}.get(result.method, result.method)
+                        "metal-gram": "cholesky", "mixed-cholesky": "cholesky"}.get(result.method, result.method)
         self._set_backend(result.backend)
         self._backend_event("fit", result.backend, reason=result.method, shape=X.shape)
         return self

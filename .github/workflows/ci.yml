@@ -124,13 +124,15 @@ jobs:
 
   build:
     name: sdist and wheel
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip build twine wheel "setuptools>=77"
+      - name: Locate the offline Metal compiler
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: python -m build
       - run: python -m twine check --strict dist/*
       - name: Wheel has the CPython tag and all native extensions
@@ -147,11 +149,12 @@ jobs:
               assert any(n.endswith("/_metal_loop.abi3.so") for n in wheel.namelist())
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
-              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
+              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native", "_kernels/_ridge_metal_native"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           print(name)
           PY
+          python tools/check_ridge_wheel.py dist/*.whl
       - name: Installs clean from the wheel
         run: |
           python -m venv /tmp/wheeltest
@@ -169,6 +172,9 @@ jobs:
           archives = list(pathlib.Path("dist").glob("*.tar.gz"))
           assert len(archives) == 1, archives
           with tarfile.open(archives[0]) as archive:
+              for src in ("_ridge_single.metal", "_ridge_metal_native.mm", "_ridge_pipeline.h"):
+                  assert any(n.endswith("/src/mlxlearn/_kernels/" + src) for n in archive.getnames()), src
+              assert not any(n.endswith(".metallib") for n in archive.getnames())
               assert any(n.endswith("/src/mlxlearn/_solvers/_metal_loop.mm") for n in archive.getnames())
               assert any(n.endswith("/src/mlxlearn/_kernels/_neighbors_cpu_native.cpp") for n in archive.getnames())
               for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
@@ -182,10 +188,11 @@ jobs:
               assert any(n.endswith("/_metal_loop.abi3.so") for n in wheel.namelist())
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
-              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
+              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native", "_kernels/_ridge_metal_native"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           PY
+          python tools/check_ridge_wheel.py /tmp/sdist-wheel/*.whl
       - name: Select Python 3.10 for stable ABI check
         uses: actions/setup-python@v5
         with:

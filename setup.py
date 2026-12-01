@@ -2,21 +2,105 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
+_RIDGE_LIBRARY = "mlxlearn._kernels._ridge"
+_KERNELS = Path("src/mlxlearn/_kernels")
+
 
 class MetalBuildExt(build_ext):
-    """Teach distutils to compile Objective-C++ sources with clang."""
+    """Build native modules and a Metal library using the macOS SDK."""
 
     def build_extensions(self):
         if ".mm" not in self.compiler.src_extensions:
             self.compiler.src_extensions.append(".mm")
         super().build_extensions()
+
+    def get_ext_filename(self, fullname):
+        # Model the generated metallib as a build_ext output. Setuptools then
+        # installs or copies it alongside the modules, including editable builds.
+        if fullname in ("_ridge", _RIDGE_LIBRARY):
+            return os.path.join(*fullname.split(".")) + ".metallib"
+        return super().get_ext_filename(fullname)
+
+    def build_extension(self, ext):
+        if ext.name != _RIDGE_LIBRARY:
+            return super().build_extension(ext)
+        out = Path(self.get_ext_fullpath(ext.name))
+        xcrun = shutil.which("xcrun")
+        if xcrun is None or subprocess.run(
+            [xcrun, "-sdk", "macosx", "metal", "--version"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode:
+            self.warn("Metal compiler unavailable; Ridge will use the runtime fallback")
+            out.unlink(missing_ok=True)
+            ext.optional = True
+            self._ridge_library_skipped = True
+            return
+
+        temp = Path(self.build_temp) / "ridge-metal"
+        self.mkpath(str(temp))
+        self.mkpath(str(out.parent))
+        sdk = [xcrun, "-sdk", "macosx"]
+        objects = []
+        for source in ext.sources:
+            air = str(temp / (Path(source).stem + ".air"))
+            self.spawn([*sdk, "metal", "-std=macos-metal2.3", "-target", "air64-apple-macos11.0",
+                        "-fno-fast-math", f"-fmodules-cache-path={temp}/modules",
+                        "-c", source, "-o", air])
+            objects.append(air)
+        ir = temp / "_ridge_ir.metallib"
+        self.spawn([*sdk, "metallib", *objects, "-o", str(ir)])
+        # The portable AIR works across OS versions. Add ready-to-load native
+        # pipelines for Apple silicon GPUs known to the build SDK. The driver
+        # can fall back to AIR when its pipeline keys differ from that SDK.
+        script = temp / "ridge.mtlp-json"
+        archive = temp / "ridge_gpu.metallib"
+        combined = temp / "ridge_universal.metallib"
+        try:
+            signature = subprocess.check_output([xcrun, "metal-objdump", "--syms", str(ir)], text=True)
+            functions = [line.split()[-1] for line in signature.splitlines() if " FUNCTION_LIST " in line]
+            if not functions:
+                raise ValueError("Metal toolchain did not list any Ridge compute functions")
+            script.write_text(json.dumps({
+                "libraries": {"paths": [{"label": "ridge", "path": str(ir.resolve())}]},
+                "pipelines": {"compute_pipelines": [
+                    {"compute_function": "alias:ridge#" + name} for name in functions
+                ]},
+            }))
+            version = subprocess.check_output([*sdk, "--show-sdk-version"], text=True).strip()
+            # Apple7 is the first Apple silicon Mac GPU family. This filter
+            # avoids also shipping Intel and AMD graphics binaries.
+            subprocess.run([*sdk, "metal-tt", "-target", "air64-apple-macos" + version,
+                            "-gpu-family", "apple7", str(ir), str(script), "-o", str(archive)], check=True)
+            subprocess.run([xcrun, "metal-lipo", "-create", str(ir), str(archive),
+                            "-output", str(combined)], check=True)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            self.warn(f"Ridge GPU binary archive unavailable; bundling portable Metal IR ({exc})")
+            self.copy_file(str(ir), str(out))
+        else:
+            self.copy_file(str(combined), str(out))
+
+    def copy_extensions_to_source(self):
+        if getattr(self, "_ridge_library_skipped", False):
+            (_KERNELS / "_ridge.metallib").unlink(missing_ok=True)
+        super().copy_extensions_to_source()
+
+    def get_output_mapping(self):
+        mapping = super().get_output_mapping()
+        if getattr(self, "_ridge_library_skipped", False):
+            # Strict editable mode links each declared output into its package tree.
+            mapping = {out: src for out, src in mapping.items() if not out.endswith("/_ridge.metallib")}
+        return mapping
 
 
 extensions = []
@@ -42,6 +126,18 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             language="c++",
             define_macros=[("Py_LIMITED_API", "0x030A0000")],
             py_limited_api=True,
+            extra_compile_args=["-std=c++17", "-fobjc-arc"],
+            extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
+            optional=True,
+        )
+    )
+    extensions.append(Extension(_RIDGE_LIBRARY, sources=[str(_KERNELS / "_ridge_single.metal")]))
+    extensions.append(
+        Extension(
+            "mlxlearn._kernels._ridge_metal_native",
+            [str(_KERNELS / "_ridge_metal_native.mm")],
+            depends=[str(_KERNELS / "_ridge_pipeline.h")],
+            language="c++",
             extra_compile_args=["-std=c++17", "-fobjc-arc"],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
             optional=True,

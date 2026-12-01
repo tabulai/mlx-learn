@@ -587,7 +587,7 @@ def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iteration
 
 
 def ridge_cg_system(X, Y, penalties, *, dual=False, x_offset=None, y_offset=None,
-                    sqrt_weight=None, iterations=12, sketch_rank=0):
+                    sqrt_weight=None, iterations=12, sketch_rank=0, runtime_ready=None):
     """Return (system coordinates, reusable inverse operation) or (None, None).
 
     The solve routine accepts a fresh RHS and an optional iteration budget.
@@ -596,6 +596,14 @@ def ridge_cg_system(X, Y, penalties, *, dual=False, x_offset=None, y_offset=None
     dual systems. For dual refinement, project accepted coordinates back into
     feature space using the original high-precision design.
     """
+    if not sketch_rank:
+        from .ridge_aot import single_system
+
+        system = single_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations)
+        if system is not None:
+            return system
+    if runtime_ready is not None and not runtime_ready():
+        return None, None
     return _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations,
                       False, sketch_rank)
 

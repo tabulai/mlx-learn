@@ -1,9 +1,17 @@
-"""Direct float64 factorization for small, unweighted dense Ridge fits."""
+"""Ridge fit results and direct factorization for small, unweighted designs."""
+
+from typing import NamedTuple
 
 import numpy as np
 
 from .._kernels.ridge_host import _native
-from .ridge import RidgeSolution
+
+
+class RidgeSolution(NamedTuple):
+    coef: np.ndarray
+    intercept: np.ndarray
+    backend: str
+    method: str
 
 
 def try_small_ridge(X, y, alpha, fit_intercept=True):

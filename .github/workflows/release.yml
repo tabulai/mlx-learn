@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     name: build distributions (Python ${{ matrix.python }})
-    runs-on: macos-15
+    runs-on: macos-26
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +29,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --upgrade pip build twine
+      - name: Locate the offline Metal compiler
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: python -m build --wheel
       - name: Build one source distribution
         if: matrix.python == '3.13'
@@ -48,10 +50,12 @@ jobs:
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
               for module in ("_solvers/_smo_native", "_solvers/_smo_block_native",
-                             "_kernels/_svc_cpu_native", "_kernels/_radius_cpu_native", "_kernels/_ridge_cpu_native"):
+                             "_kernels/_svc_cpu_native", "_kernels/_radius_cpu_native", "_kernels/_ridge_cpu_native",
+                             "_kernels/_ridge_metal_native"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           PY
+          python tools/check_ridge_wheel.py dist/*.whl
       - name: Tag matches package version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
