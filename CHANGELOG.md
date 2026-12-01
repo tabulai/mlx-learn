@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
   Large fits can use Metal matrix products and iterative corrections. The solver
   checks the result against the weighted training data in double precision.
   It supports an unpenalized intercept, sample weights and a penalty per target.
-  [M4 Max benchmarks and numerical checks](docs/ridge-performance.md)
+  Fused Metal kernels prepare the design and solve multiple target penalties
+  against a shared Gram matrix. [M4 Max benchmarks and numerical checks](docs/ridge-fusion-performance.md)
 
 ## [0.1.7] — 2026-11-23
 

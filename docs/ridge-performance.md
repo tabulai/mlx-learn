@@ -4,6 +4,10 @@ This unreleased implementation fits dense, unconstrained Ridge models on Apple s
 It supports float32 and float64 inputs, multiple targets with shared or distinct
 penalties, sample weights, and an unpenalized intercept.
 
+The timings below describe the initial implementation at `ee58dac`. See the
+[fused Ridge comparison](ridge-fusion-performance.md) for subsequent results
+against this baseline and stock scikit-learn.
+
 ```python
 from mlxlearn import patch_sklearn
 patch_sklearn(["Ridge"])
