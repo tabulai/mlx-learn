@@ -13,7 +13,10 @@ All notable changes to this project are documented here. The format follows
   Fused Metal kernels prepare the design and solve multiple target penalties
   against a shared Gram matrix. [M4 Max benchmarks and numerical checks](docs/ridge-fusion-performance.md)
   The Apple silicon wheel includes precompiled pipelines for single-target fits.
-  [Cold and warm Ridge benchmarks](docs/ridge-precompiled-performance.md)
+  [Precompiled pipeline benchmarks](docs/ridge-precompiled-performance.md)
+  First fits overlap Metal device selection with validation. Eligible single-target fits
+  use a compact working design, and correlated designs can build a Nyström
+  preconditioner on the GPU. [Cold and warm fit timings](docs/ridge-metal-cold-performance.md)
 
 ## [0.1.7] — 2026-11-23
 
