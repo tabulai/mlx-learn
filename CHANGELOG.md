@@ -16,7 +16,9 @@ All notable changes to this project are documented here. The format follows
   [Precompiled pipeline benchmarks](docs/ridge-precompiled-performance.md)
   First fits overlap Metal device selection with validation. Eligible single-target fits
   use a compact working design, and correlated designs can build a Nyström
-  preconditioner on the GPU. [Cold and warm fit timings](docs/ridge-metal-cold-performance.md)
+  preconditioner on the GPU. Tall fits can form the Gram matrix and cross product
+  with precompiled Metal kernels. Eligible tall and wide float64 fits compute a correction
+  before the first GPU synchronization. [Cold and warm fit timings](docs/ridge-native-gram-performance.md)
 
 ## [0.1.7] — 2026-11-23
 
