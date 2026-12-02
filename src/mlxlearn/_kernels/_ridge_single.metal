@@ -345,3 +345,70 @@ kernel void ridge_dual_project(device float* z [[buffer(0)]],constant uint& n [[
     float a=0;for(uint i=tid;i<n;i+=256)a+=z[i];a=tg_sum(a,tid,tmp)/n;
     for(uint i=tid;i<n;i+=256)z[i]-=a;
 }
+
+inline float2 ridge_sum_pair(float2 a, uint tid, uint width, threadgroup float2 *cache) {
+    for (uint hop=16; hop>0; hop/=2) a=two_add(a,simd_shuffle_down(a,hop));
+    if (tid%32==0) cache[tid/32]=a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    a=two_add(two_add(cache[0],cache[1]),two_add(cache[2],cache[3]));
+    if (width==256) a=two_add(a,two_add(two_add(cache[4],cache[5]),two_add(cache[6],cache[7])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return a;
+}
+
+// Each threadgroup keeps the original binary64 row's two-word coordinates
+// in registers across the prediction and its adjoint gradient contribution.
+template <uint Width, uint Threads, uint Rows>
+inline void primal_gradient(device const uint2* x, device const float2* mean, device const float2* y,
+        device const float* coef, device const float4* meta, device float2* part, uint2 dim, uint tid,
+        uint block, threadgroup float2* shared) {
+    constexpr uint slots=Width/Threads;
+    float2 sum[slots], offsets[slots]; float weights[slots];
+    uint n=dim.x,d=dim.y;
+    for(uint k=0;k<slots;k++) {
+        uint j=tid+k*Threads;
+        sum[k]=float2(0.f);offsets[k]=j<d?mean[j]:float2(0.f);
+        weights[k]=j<d?coef[j]*meta[0].z:0.f;
+    }
+    for(uint row=block*Rows;row<min(n,(block+1)*Rows);++row) {
+        float2 z=0,rowdata[slots];
+        for(uint k=0;k<slots;k++) {
+            uint j=tid+k*Threads;
+            rowdata[k]=j<d?two_add(two_read(x[row*d+j]),-offsets[k]):float2(0.f);
+            z=two_fma(z,rowdata[k],float2(weights[k],0.f));
+        }
+        float2 residual=two_add(y[row],-ridge_sum_pair(z,tid,Threads,shared));
+        for(uint k=0;k<slots;k++) sum[k]=two_fma(sum[k],rowdata[k],residual);
+    }
+    for(uint k=0;k<slots;k++) {
+        uint j=tid+k*Threads;
+        if(j<d) part[block*d+j]=sum[k];
+    }
+}
+#define PRIMAL_ENTRY(WIDTH,TS,ROWS) \
+kernel void ridge_primal_##WIDTH##_##TS##_##ROWS(device const uint2* x [[buffer(0)]], \
+    device const float2* mean [[buffer(1)]], device const float2* y [[buffer(2)]], \
+    device const float* coef [[buffer(3)]], device const float4* meta [[buffer(4)]], \
+    device float2* part [[buffer(5)]], constant uint2& dim [[buffer(6)]], \
+    uint tid [[thread_index_in_threadgroup]], uint block [[threadgroup_position_in_grid]]) { \
+    threadgroup float2 shared[TS/32]; \
+    primal_gradient<WIDTH,TS,ROWS>(x,mean,y,coef,meta,part,dim,tid,block,shared); }
+PRIMAL_ENTRY(1024,128,32)
+PRIMAL_ENTRY(2048,256,16)
+
+kernel void ridge_primal_collect(device const float2* partial [[buffer(0)]],device const float* coef [[buffer(1)]],
+    device const float4* meta [[buffer(2)]],device float* rhs [[buffer(3)]],constant uint2& shape [[buffer(4)]],
+    constant float2& alpha [[buffer(5)]],uint tid [[thread_index_in_threadgroup]],uint g [[threadgroup_position_in_grid]]) {
+    uint j=g*32+tid%32,sg=tid/32;
+    threadgroup float2 shared[256];
+    float2 z=0;
+    if(j<shape.x)for(uint b=sg;b<shape.y;b+=8)z=two_add(z,partial[b*shape.x+j]);
+    shared[tid]=z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg==0 && j<shape.x){
+        z=two_add(two_add(shared[tid],shared[tid+32]),two_add(shared[tid+64],shared[tid+96]));
+        z=two_add(z,two_add(two_add(shared[tid+128],shared[tid+160]),two_add(shared[tid+192],shared[tid+224])));
+        z=two_fma(z,-alpha,float2(coef[j]*meta[0].z,0.f));
+        rhs[j]=z.x+z.y;
+    }
+}

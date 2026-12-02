@@ -42,11 +42,6 @@ def single_system(x, y, penalties, dual, x_offset, y_offset, sqrt_weight, iterat
             or not x.flags.c_contiguous or not x.flags.aligned
             or not 1 <= iterations <= 64):
         return None
-    # At moderate width the MLX matrix-vector implementation wins for tall
-    # doubles, whose tighter residual tolerance needs multiple GPU solves.
-    if (not sketch_rank and not dual and x.dtype == np.float64 and 768 <= d <= 1280
-            and n >= 24*d):
-        return None
     runtime = _runtime()
     if runtime is None:
         return None
@@ -81,7 +76,23 @@ def single_system(x, y, penalties, dual, x_offset, y_offset, sqrt_weight, iterat
         state = refined(*args, steps, path)
         if state is not None:
             output_dtype = np.float64
+    primal_refined = getattr(native, "cg_start_primal_refined", None)
+    if (primal_refined is not None and not dual and x.dtype == y.dtype == np.float64
+            and x_offset is not None and y_offset is not None and sqrt_weight is None and not sketch_rank
+            and 768 <= d <= 2048 and 6*d <= n <= 48*d and x.size <= 48*1024**2):
+        # The primal strong-convexity check needs a smaller unshifted defect
+        # than the dual projection bound. Spend up to two more PCG matvecs
+        # per solve to avoid a third original-data refinement on the CPU.
+        steps = min(64, iterations+2, int(np.ceil(2 * np.log(1e7) / np.log(n/d))))
+        state = primal_refined(*args, steps, path)
+        if state is not None:
+            output_dtype = np.float64
     if state is None:
+        # Without paired refinement, the MLX matrix-vector implementation
+        # wins warm at moderate widths on tall doubles.
+        if (not sketch_rank and not dual and x.dtype == np.float64 and 768 <= d <= 1280
+                and n >= 24*d):
+            return None
         state = native.cg_start(*args, iterations, path, *extra)
     if state is None:
         return None

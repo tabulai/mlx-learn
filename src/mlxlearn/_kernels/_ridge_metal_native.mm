@@ -451,13 +451,15 @@ HostVectors prepare_vectors(id<MTLDevice> dev, uint32_t n, uint32_t d, bool wide
 }
 
 
-// Encode the dual residual using the original input, then improve the initial
+// Encode the residual using the original input, then improve the initial
 // coordinates before the CPU first synchronizes. Retain the two independently
 // scaled float vectors and add them in binary64 when returning the solution.
-void refine_dual(Session &s, Encoder e, const Borrowed &input, const View &offset,
-                 const View &target, const View &target_offset, int steps) {
+void refine_system(Session &s, Encoder e, const Borrowed &input, const View &offset,
+                 const View &target, const View &target_offset, int steps, double penalty) {
     auto dev=s.lib->dev;
-    const uint32_t dims[]={s.n,s.d}, panels=(s.n+31)/32, shape[]={s.d,panels};
+    const uint32_t dims[]={s.n,s.d};
+    const uint32_t rows=s.dual || s.d<=1024 ? 32 : 16, panels=(s.n+rows-1)/rows;
+    const uint32_t shape[]={s.d,panels};
     auto mean=buffer(dev,size_t(s.d)*8,true), y=buffer(dev,size_t(s.n)*8,true);
     auto split=[](float *out, double v) {
         out[0]=float(v);
@@ -467,21 +469,32 @@ void refine_dual(Session &s, Encoder e, const Borrowed &input, const View &offse
     for(uint32_t j=0;j<s.d;++j) split(means+2*j,static_cast<const double*>(offset.b.buf)[j]);
     const double yoff=*static_cast<const double*>(target_offset.b.buf);
     for(uint32_t i=0;i<s.n;++i) split(targets+2*i,static_cast<const double*>(target.b.buf)[i]-yoff);
-    auto partial=buffer(dev,size_t(panels)*s.d*8), coef=buffer(dev,size_t(s.d)*8), residual=buffer(dev,size_t(s.n)*4);
-    bind(e,input.data,0,input.offset);bind(e,s.x,1);bind(e,s.meta,2);bind(e,mean,3);bind(e,partial,4);
-    constant(e,dims,5);groups(e,s.lib->pipeline(@"ridge_dual_adj"),(s.d+127)/128,panels,128);
-    bind(e,partial,0);bind(e,coef,1);constant(e,shape,2);
-    groups(e,s.lib->pipeline(@"ridge_dual_sum"),(s.d+127)/128,1,128);
-    bind(e,input.data,0,input.offset);bind(e,coef,1);bind(e,mean,2);bind(e,y,3);
-    bind(e,s.x,4);bind(e,s.meta,5);bind(e,residual,6);constant(e,dims,7);constant(e,s.alpha,8);
-    groups(e,s.lib->pipeline(@"ridge_dual_fwd"),s.n,1,128);
-    bind(e,residual,0);constant(e,s.n,1);
-    groups(e,s.lib->pipeline(@"ridge_dual_project"),1,1,256);
-    s.x=buffer(dev,s.n*4,true);s.meta=buffer(dev,16,true);
+    auto partial=buffer(dev,size_t(panels)*s.d*8), residual=buffer(dev,s.side*4);
+    if (s.dual) {
+        auto coef=buffer(dev,size_t(s.d)*8);
+        bind(e,input.data,0,input.offset);bind(e,s.x,1);bind(e,s.meta,2);bind(e,mean,3);bind(e,partial,4);
+        constant(e,dims,5);groups(e,s.lib->pipeline(@"ridge_dual_adj"),(s.d+127)/128,panels,128);
+        bind(e,partial,0);bind(e,coef,1);constant(e,shape,2);
+        groups(e,s.lib->pipeline(@"ridge_dual_sum"),(s.d+127)/128,1,128);
+        bind(e,input.data,0,input.offset);bind(e,coef,1);bind(e,mean,2);bind(e,y,3);
+        bind(e,s.x,4);bind(e,s.meta,5);bind(e,residual,6);constant(e,dims,7);constant(e,s.alpha,8);
+        groups(e,s.lib->pipeline(@"ridge_dual_fwd"),s.n,1,128);
+        bind(e,residual,0);constant(e,s.n,1);
+        groups(e,s.lib->pipeline(@"ridge_dual_project"),1,1,256);
+    } else {
+        const uint32_t threads=s.d<=1024 ? 128 : 256;
+        auto gradient=s.lib->pipeline(s.d<=1024 ? @"ridge_primal_1024_128_32" : @"ridge_primal_2048_256_16");
+        bind(e,input.data,0,input.offset);bind(e,mean,1);bind(e,y,2);bind(e,s.x,3);bind(e,s.meta,4);
+        bind(e,partial,5);constant(e,dims,6);groups(e,gradient,panels,1,threads);
+        float shift[2];split(shift,penalty);
+        bind(e,partial,0);bind(e,s.x,1);bind(e,s.meta,2);bind(e,residual,3);constant(e,shape,4);constant(e,shift,5);
+        groups(e,s.lib->pipeline(@"ridge_primal_collect"),(s.d+31)/32,1,256);
+    }
+    s.x=buffer(dev,s.side*4,true);s.meta=buffer(dev,16,true);
     s.iterations(e,residual,steps);
 }
 
-PyObject *dual_output(const Session &s, Buf first, Buf first_meta) {
+PyObject *refined_output(const Session &s, Buf first, Buf first_meta) {
     PyObject *out=PyBytes_FromStringAndSize(nullptr,s.side*8);
     if(!out) return nullptr;
     const auto *x=static_cast<const float*>(first.contents), *delta=static_cast<const float*>(s.x.contents);
@@ -495,7 +508,7 @@ PyObject *dual_output(const Session &s, Buf first, Buf first_meta) {
     return out;
 }
 
-template<bool Refine=false>
+template<bool Refine=false, bool Primal=false>
 PyObject *cg_start(PyObject*,PyObject *args) {
     PyObject *xo,*yo,*off,*yoff,*weight,*basis=Py_None;
     int dual,steps; double penalty;const char *path;
@@ -516,9 +529,11 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         if(yoff!=Py_None) my.vector(yoff,1,true);
         if(weight!=Py_None) root.vector(weight,n,true);
         const bool wide=xx.b.itemsize==8;
-        if(Refine && (!dual || !wide || yy.b.itemsize!=8 || d<3*n || d>6*n || n<1024 || n>2048 ||
-                      !mx.b.obj || !my.b.obj || root.b.obj || basis!=Py_None)) throw Unsupported{};
         if(Refine) {
+            const bool supported=Primal ? !dual && d>=768 && d<=2048 && n>=6*d && n<=48*d && n*d<=48ull*1024*1024
+                                        : dual && n>=1024 && n<=2048 && d>=3*n && d<=6*n;
+            if(!supported || !wide || yy.b.itemsize!=8 || !mx.b.obj || !my.b.obj || root.b.obj || basis!=Py_None)
+                throw Unsupported{};
             // Separately rounded two-word operands can lose the local spread
             // when large nearby values are subtracted. Bound the scale of
             // this offset-dependent error against the regularization length
@@ -586,12 +601,12 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         Buf first=nil, first_meta=nil;
         if(Refine) {
             first=sess->x;first_meta=sess->meta;
-            refine_dual(*sess,e,input,mx,yy,my,steps);
+            refine_system(*sess,e,input,mx,yy,my,steps,penalty);
         }
         [e endEncoding];finish(cb,!columns && input.wrapped?&xx:nullptr);
         sess->finished=true;
         const float *meta=static_cast<const float*>(sess->meta.contents);
-        PyObject *sol=Refine ? dual_output(*sess,first,first_meta) : sess->output();
+        PyObject *sol=Refine ? refined_output(*sess,first,first_meta) : sess->output();
         if(!sol) return nullptr;
         PyObject *cap=PyCapsule_New(sess.get(),capsule_name,destroy_session);
         if(!cap) {Py_DECREF(sol);return nullptr;}
@@ -693,6 +708,7 @@ PyObject *gram_moments(PyObject*,PyObject *args) {
 PyMethodDef methods[]={
     {"gram",gram_moments,METH_VARARGS,"Compute tall primal Gram and cross moment on Metal."},
     {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
+    {"cg_start_primal_refined",cg_start<true,true>,METH_VARARGS,"Solve and refine a centered tall double system before synchronization."},
     {"cg_start_refined",cg_start<true>,METH_VARARGS,"Solve and refine a centered wide double system before synchronization."},
     {"cg_start",cg_start<false>,METH_VARARGS,"Form the Ridge design, initialize PCG and return a reusable session."},
     {"cg_solve",cg_solve,METH_VARARGS,"Solve a new right-hand side on the resident design."},

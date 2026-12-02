@@ -257,3 +257,47 @@ def test_dual_pair_falls_back_for_differences_of_a_few_ulps(monkeypatch):
     rhs = (y-yoff)[:, None]
     defect = rhs - a @ (a.T @ z) - alpha*z
     assert linalg.norm(defect) <= 2e-6 * linalg.norm(rhs)
+
+
+@pytest.mark.parametrize("n,d,origin", [(6691, 772, 0.), (7307, 1124, 46912496118442.586)])
+def test_primal_paired_refinement_certified_on_partial_tiles(n, d, origin, monkeypatch):
+    runtime = ridge_aot._runtime()
+    if runtime is None or not hasattr(runtime[0], "cg_start_primal_refined") or not gpu_available():
+        pytest.skip("Precompiled primal refinement unavailable")
+    from mlxlearn import config_context
+    from mlxlearn.linear_model import Ridge
+
+    calls = []
+    refine = runtime[0].cg_start_primal_refined
+
+    def record(*args):
+        state = refine(*args)
+        calls.append(state is not None)
+        return state
+
+    monkeypatch.setattr(runtime[0], "cg_start_primal_refined", record)
+    rng = np.random.default_rng(74499)
+    x = origin + rng.normal(size=(n, d))
+    y = rng.normal(size=n)
+    penalty = 1.37
+    with config_context(device="gpu"):
+        model = Ridge(alpha=penalty).fit(x, y)
+    assert calls == [True]
+    assert model.ridge_method_ == "metal-cg"
+    centered = x - x[0]
+    centered -= centered.mean(axis=0)
+    b = model.coef_
+    defect = centered.T @ (y-y.mean() - centered @ b) - penalty*b
+    assert linalg.norm(defect) <= 2.1e-9 * penalty * linalg.norm(b)
+
+
+def test_primal_refinement_declines_to_mlx_at_moderate_width(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    native = SimpleNamespace(cg_start_primal_refined=lambda *args: calls.append("refined"))
+    monkeypatch.setattr(ridge_aot, "_runtime", lambda: (native, "unused"))
+    x = np.empty((18432, 768))
+    y = np.zeros(len(x))
+    assert ridge_aot.single_system(x, y, [1.], False, np.zeros(768), np.zeros(1), None, 10) is None
+    assert calls == ["refined"]
