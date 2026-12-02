@@ -64,6 +64,8 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 [Cold and warm LinearRegression, Lasso and ElasticNet timings](docs/linear-family-cold-performance.md)
 
+[Correlated float32 and dense float64 Lasso and ElasticNet timings](docs/linear-family-correlated-performance.md)
+
 - **Radius neighbors (0.1.7).** On an M4 Max, repeated radius searches were
   4.42× faster than scikit-learn across 28 workloads, and repeated radius
   predictions were 3.51× faster across 12 workloads (geometric means).
