@@ -9,6 +9,8 @@ All notable changes to this project are documented here. The format follows
 - Added dense Lasso and ElasticNet, including sklearn patching, weighted and
   multi-target fits, positivity, and warm starts. Eligible fits use Ridge's
   precompiled Metal Gram product and check the dual gap on the original data.
+  Tall dense fits can use a matrix-free Metal solve. Targeted linear patches
+  avoid importing unrelated estimator families. [First-fit benchmarks](docs/linear-family-cold-performance.md)
 - Accelerated LinearRegression with streaming moments and an exact Metal Gram
   path for eligible quantized data. The rank and singular-value checks still
   apply. [CPU and Metal benchmarks](docs/linear-family-performance.md)
