@@ -1,4 +1,4 @@
-"""Optional precompiled Metal kernels for single-target Ridge."""
+"""Optional precompiled Metal kernels for single-target regression."""
 
 from functools import cache
 from pathlib import Path
@@ -31,6 +31,51 @@ def prepare_fit():
         return False
     runtime[0].prepare_device()
     return True
+
+
+def proximal_solution(x, y, l1, l2, xoff, yoff, tol, max_iter, positive):
+    """Propose a solution on a low-coupling design without forming a Gram."""
+    n, d = x.shape
+    if not (768 <= d <= 1024 and d % 4 == 0 and 24*d <= n <= 131072
+            and x.flags.c_contiguous and x.flags.aligned
+            and x.dtype in (np.float32, np.float64) and l1 > 0 and tol >= 1e-5):
+        return None
+    runtime = _runtime()
+    if runtime is None:
+        return None
+    native, path = runtime
+    fit = getattr(native, "proximal_fit", None)
+    if fit is None:
+        return None
+    # Coherence is a work heuristic. The independent dual gap protects the
+    # result when these rows miss an ill-conditioned direction.
+    sample = x[np.linspace(0, n-1, 40, dtype=np.intp)].astype(np.float64)
+    if xoff is not None:
+        sample -= xoff
+    norm = np.linalg.norm(sample, axis=1)
+    if not np.all(np.isfinite(norm) & (norm > 0)):
+        return None
+    sample /= norm[:, None]
+    cosines = sample @ sample.T
+    np.fill_diagonal(cosines, 0.)
+    if np.sum(cosines**2) > 2.0 * (len(sample)*(len(sample)-1)) / d:
+        return None
+
+    ratio = np.sqrt(d/n)
+    step = 1 / (1.025 * (1 + ratio))**2
+    steps = min(max_iter, max(4, 2 + int(np.ceil(np.log(min(tol, 1.)/32) / np.log(ratio)))))
+    if steps > 32:
+        return None
+
+    def offset(value):
+        return None if value is None else np.ascontiguousarray(value, dtype=np.float64).ravel()
+
+    result = fit(x, np.ascontiguousarray(y).ravel(), offset(xoff), offset(yoff),
+                 l1, l2, step, ratio, steps, positive, path)
+    if result is None:
+        return None
+    values = np.frombuffer(result, dtype=np.float32)
+    return (values, steps) if np.isfinite(values).all() else None
 
 
 def single_system(x, y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations, *, sketch_rank=0):

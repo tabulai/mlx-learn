@@ -32,11 +32,7 @@ from sklearn.neighbors import RadiusNeighborsClassifier as _StockRadiusNeighbors
 from sklearn.neighbors import RadiusNeighborsRegressor as _StockRadiusNeighborsRegressor
 
 from ..decomposition import PCA as _PCA
-from ..linear_model import ElasticNet as _ElasticNet
-from ..linear_model import Lasso as _Lasso
-from ..linear_model import LinearRegression as _LinearRegression
 from ..linear_model import LogisticRegression as _LogisticRegression
-from ..linear_model import Ridge as _Ridge
 from ..neighbors import KNeighborsClassifier as _KNeighborsClassifier
 from ..neighbors import KNeighborsRegressor as _KNeighborsRegressor
 from ..neighbors import NearestNeighbors as _NearestNeighbors
@@ -44,6 +40,10 @@ from ..neighbors import RadiusNeighborsClassifier as _RadiusNeighborsClassifier
 from ..neighbors import RadiusNeighborsRegressor as _RadiusNeighborsRegressor
 from ..neighbors._base import _register_sklearn_neighbor_class
 from ..svm import SVC as _SVC
+
+# Keep these names available for pickles made before linear models had their own module.
+from ._linear import ElasticNet, Lasso, LinearRegression, Ridge
+from ._registry import _patched
 
 __all__ = [
     "NearestNeighbors",
@@ -60,31 +60,6 @@ __all__ = [
     "SVC",
 ]
 
-_PATCHED_NOTE = """
-
-    Notes
-    -----
-    This is the patched variant installed by :func:`mlxlearn.patch_sklearn`. It
-    behaves exactly like its Layer 1 counterpart except that a *capability*
-    mismatch — sparse input, an unimplemented parameter, a problem below the
-    measured crossover — is handed to scikit-learn instead of raising. Unexpected
-    MLX failures still raise.
-
-    Import the Layer 1 class directly for strict behavior.
-    """
-
-
-def _patched(base: type, sklearn_name: str) -> type:
-    """Build the Layer 2 twin of ``base``.
-
-    Used only to attach the shared docstring and display name; the classes below
-    are still statically defined, so ``pickle`` and ``inspect`` behave normally.
-    """
-    base.__doc__ = (base.__doc__ or "") + _PATCHED_NOTE
-    base.__name__ = sklearn_name
-    return base
-
-
 # Patching already loads sklearn.neighbors. Retain genuine stock inheritance
 # here so captured-class checks and sklearn's graph helpers still recognize
 # patched estimators, without imposing that import on the direct interface.
@@ -98,66 +73,41 @@ for _name, _original in (
     _register_sklearn_neighbor_class(_name, _original)
 
 
+@_patched
 class NearestNeighbors(_NearestNeighbors, _StockNearestNeighbors):
     _mlxlearn_allow_fallback = True
 
 
+@_patched
 class KNeighborsClassifier(_KNeighborsClassifier, _StockKNeighborsClassifier):
     _mlxlearn_allow_fallback = True
 
 
+@_patched
 class KNeighborsRegressor(_KNeighborsRegressor, _StockKNeighborsRegressor):
     _mlxlearn_allow_fallback = True
 
 
+@_patched
 class RadiusNeighborsClassifier(_RadiusNeighborsClassifier, _StockRadiusNeighborsClassifier):
     _mlxlearn_allow_fallback = True
 
 
+@_patched
 class RadiusNeighborsRegressor(_RadiusNeighborsRegressor, _StockRadiusNeighborsRegressor):
     _mlxlearn_allow_fallback = True
 
 
-class ElasticNet(_ElasticNet):
-    _mlxlearn_allow_fallback = True
-
-
-class Lasso(_Lasso):
-    _mlxlearn_allow_fallback = True
-
-
-class LinearRegression(_LinearRegression):
-    _mlxlearn_allow_fallback = True
-
-
+@_patched
 class LogisticRegression(_LogisticRegression):
     _mlxlearn_allow_fallback = True
 
 
-class Ridge(_Ridge):
-    _mlxlearn_allow_fallback = True
-
-
+@_patched
 class PCA(_PCA):
     _mlxlearn_allow_fallback = True
 
 
+@_patched
 class SVC(_SVC):
     _mlxlearn_allow_fallback = True
-
-
-for _cls, _name in (
-    (NearestNeighbors, "NearestNeighbors"),
-    (KNeighborsClassifier, "KNeighborsClassifier"),
-    (KNeighborsRegressor, "KNeighborsRegressor"),
-    (RadiusNeighborsClassifier, "RadiusNeighborsClassifier"),
-    (RadiusNeighborsRegressor, "RadiusNeighborsRegressor"),
-    (ElasticNet, "ElasticNet"),
-    (Lasso, "Lasso"),
-    (LinearRegression, "LinearRegression"),
-    (LogisticRegression, "LogisticRegression"),
-    (Ridge, "Ridge"),
-    (PCA, "PCA"),
-    (SVC, "SVC"),
-):
-    _patched(_cls, _name)

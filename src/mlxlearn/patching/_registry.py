@@ -2,8 +2,7 @@
 
 Kept as plain data — module path, attribute name, and where the mlxlearn class
 lives — so that ``import mlxlearn`` does not drag in scikit-learn's estimator
-modules or initialize Metal. The classes are imported the first time
-:func:`get_patch_map` is called, which is to say when someone actually patches.
+modules or initialize Metal. Replacement classes load when their family is patched.
 
 An estimator earns an entry here only when it has passed the gates in the
 refactoring plan §9. Registering a name whose implementation is not ready would
@@ -83,11 +82,11 @@ ESTIMATOR_REGISTRY: tuple[EstimatorSpec, ...] = (
         "mlxlearn.patching._estimators",
         "RadiusNeighborsRegressor",
     ),
-    _spec("sklearn.linear_model", "ElasticNet", "mlxlearn.patching._estimators", "ElasticNet"),
-    _spec("sklearn.linear_model", "Lasso", "mlxlearn.patching._estimators", "Lasso"),
-    _spec("sklearn.linear_model", "LinearRegression", "mlxlearn.patching._estimators", "LinearRegression"),
+    _spec("sklearn.linear_model", "ElasticNet", "mlxlearn.patching._linear", "ElasticNet"),
+    _spec("sklearn.linear_model", "Lasso", "mlxlearn.patching._linear", "Lasso"),
+    _spec("sklearn.linear_model", "LinearRegression", "mlxlearn.patching._linear", "LinearRegression"),
     _spec("sklearn.linear_model", "LogisticRegression", "mlxlearn.patching._estimators", "LogisticRegression"),
-    _spec("sklearn.linear_model", "Ridge", "mlxlearn.patching._estimators", "Ridge"),
+    _spec("sklearn.linear_model", "Ridge", "mlxlearn.patching._linear", "Ridge"),
     _spec("sklearn.decomposition", "PCA", "mlxlearn.patching._estimators", "PCA"),
     _spec("sklearn.svm", "SVC", "mlxlearn.patching._estimators", "SVC"),
 )
@@ -138,6 +137,29 @@ def resolve_names(estimators: str | list[str] | tuple[str, ...] | None) -> list[
             seen.add(spec.name)
             specs.append(spec)
     return specs
+
+
+_PATCHED_NOTE = """
+
+    Notes
+    -----
+    This is the patched variant installed by :func:`mlxlearn.patch_sklearn`. It
+    behaves exactly like its Layer 1 counterpart except that a *capability*
+    mismatch — sparse input, an unimplemented parameter, a problem below the
+    measured crossover — is handed to scikit-learn instead of raising. Unexpected
+    MLX failures still raise.
+
+    Import the Layer 1 class directly for strict behavior.
+    """
+
+
+def _patched(base: type) -> type:
+    """Build the Layer 2 twin of ``base``.
+
+    Attach the fallback policy docstring to the module-level class.
+    """
+    base.__doc__ = (base.__doc__ or "") + _PATCHED_NOTE
+    return base
 
 
 def load_spec(spec: EstimatorSpec) -> tuple[ModuleType, type]:

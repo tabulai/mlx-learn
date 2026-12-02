@@ -284,7 +284,7 @@ struct Session {
     bool reusable=false,finished=false;
     ~Session() { if(reusable && finished) design_cache.put(design); }
     Session(std::shared_ptr<Library> library,uint32_t n_,uint32_t d_,bool dual_,float alpha_,
-            bool sketched=false,bool compressed=false)
+            bool sketched=false,bool compressed=false,bool proximal=false)
       : lib(std::move(library)),n(n_),d(d_),side(dual_?n:d),depth(dual_?d:n),dual(dual_),alpha(alpha_) {
         uint32_t width=512;
         while (width<side) width*=2;
@@ -293,9 +293,11 @@ struct Session {
         blocks=(depth+rows-1)/rows;
         NSString *hvp_name=sketched ? @"ridge_sketch_hvp_%u" : (compressed ? @"ridge_hvp_i16_%u" : @"ridge_hvp_%u");
         hvp=lib->pipeline([NSString stringWithFormat:hvp_name,width]);
-        product=lib->pipeline(@"ridge_product");
-        update=lib->pipeline(@"ridge_update");
-        init=lib->pipeline(@"ridge_init");
+        if (!proximal) {
+            product=lib->pipeline(@"ridge_product");
+            update=lib->pipeline(@"ridge_update");
+            init=lib->pipeline(@"ridge_init");
+        }
         auto dev=lib->dev;
         size_t bytes=compressed ? size_t(n)*d*2+size_t(depth)*((side+31)/32)*sizeof(float)
                                 : size_t(n)*d*(sketched?2:4);
@@ -309,8 +311,12 @@ struct Session {
             reduction=lib->pipeline(@"ridge_reduce_chunks");
             chunks=buffer(dev,size_t((blocks+31)/32)*side*4);
         }
-        x=buffer(dev,side*4,true); meta=buffer(dev,16,true);
-        r=buffer(dev,side*4); p=buffer(dev,side*4); hp=buffer(dev,side*4);
+        x=buffer(dev,side*4,true);
+        if (!proximal) {
+            meta=buffer(dev,16,true); r=buffer(dev,side*4);
+        }
+        p=buffer(dev,side*4);
+        if (!proximal) hp=buffer(dev,side*4);
     }
     void configure_sketch(uint32_t count) {
         rank = count;
@@ -639,6 +645,71 @@ PyObject *cg_solve(PyObject*,PyObject *args) {
     });
 }
 
+PyObject *proximal_fit(PyObject*, PyObject *args) {
+    PyObject *xo,*yo,*off,*yoff;
+    double l1,l2,step,momentum;
+    int steps,positive;
+    const char *path;
+    if (!PyArg_ParseTuple(args,"OOOOddddips",&xo,&yo,&off,&yoff,&l1,&l2,&step,&momentum,
+                          &steps,&positive,&path)) return nullptr;
+    return metal_call([&]() -> PyObject* {
+        reap_inputs();
+        View xx,yy,mx,my,root;
+        xx.get(xo);
+        if (xx.b.ndim!=2 || xx.b.shape[0]<16384 || xx.b.shape[0]>131072
+                || xx.b.shape[1]<384 || xx.b.shape[1]>1024 || xx.b.shape[1]%4
+                || xx.b.shape[0]<16*xx.b.shape[1]) throw Unsupported{};
+        const uint32_t n=uint32_t(xx.b.shape[0]), d=uint32_t(xx.b.shape[1]);
+        if (xx.b.len!=Py_ssize_t(n)*d*xx.b.itemsize || steps<1 || steps>32
+                || !(l1>=std::numeric_limits<float>::min() && l1<=std::numeric_limits<float>::max())
+                || !(l2>=0. && l2<=std::numeric_limits<float>::max())
+                || !(step>0. && step<=1.) || !(momentum>=0. && momentum<1.)) throw Unsupported{};
+        yy.vector(yo,n);
+        if (off!=Py_None) mx.vector(off,d,true);
+        if (yoff!=Py_None) my.vector(yoff,1,true);
+        auto lib=library(path);
+        auto dev=lib->dev;
+        const bool wide=xx.b.itemsize==8;
+        auto pack=lib->pipeline(wide?@"ridge_rows_f64":@"ridge_rows_f32");
+        auto moments=lib->pipeline(@"ridge_moments");
+        auto prox=lib->pipeline(@"ridge_proximal_step");
+        Session session(lib,n,d,false,float(l2),false,false,true);
+        Borrowed input=input_buffer(dev,xx);
+        auto [mean,target,weights]=prepare_vectors(dev,n,d,wide,mx,yy,my,root);
+        const uint32_t rows=(n+63)/64;
+        auto partial=buffer(dev,size_t(rows)*d*8),rhs=buffer(dev,d*4);
+        id<MTLCommandBuffer> command=[lib->queue commandBuffer];
+        Encoder e=[command computeCommandEncoder];
+        if (!e) throw Unavailable{};
+        const uint32_t layout[]={n,d,uint32_t(off!=Py_None),0}, moment_shape[]={d,rows,0,0};
+        bind(e,input.data,0,input.offset);bind(e,mean,1);bind(e,weights,2);bind(e,target,3);
+        bind(e,session.design,4);bind(e,partial,5);constant(e,layout,6);
+        groups(e,pack,(d+127)/128,rows,128);
+        bind(e,partial,0);bind(e,target,1);bind(e,rhs,2);bind(e,session.inv,3);bind(e,session.diag,4);
+        constant(e,moment_shape,5);constant(e,session.alpha,6);
+        groups(e,moments,(d+127)/128,1,128);
+        const uint32_t shape[]={n,d}, panels[]={d,session.blocks};
+        const uint32_t reduced=(session.blocks+31)/32;
+        const float settings[]={float(l1),float(l2),float(step),float(momentum)};
+        for (int i=0; i<steps; ++i) {
+            if (i) {
+                bind(e,session.design,0);bind(e,session.p,1);bind(e,session.parts,2);constant(e,shape,3);
+                groups(e,session.hvp,session.blocks,1,session.threads);
+                bind(e,session.parts,0);bind(e,session.chunks,1);constant(e,panels,2);
+                groups(e,session.reduction,(d+31)/32,reduced,256);
+            }
+            const uint32_t iteration[]={d,i?reduced:0u,uint32_t(!i),uint32_t(positive)};
+            bind(e,session.chunks,0);bind(e,rhs,1);bind(e,session.inv,2);
+            bind(e,session.x,3);bind(e,session.p,4);constant(e,iteration,5);constant(e,settings,6);
+            groups(e,prox,(d+127)/128,1,128);
+        }
+        [e endEncoding];
+        finish(command,input.wrapped?&xx:nullptr);
+        session.finished=true;
+        return PyBytes_FromStringAndSize(static_cast<const char*>(session.x.contents),d*4);
+    });
+}
+
 PyObject *gram_moments(PyObject*,PyObject *args) {
     PyObject *xo,*yo,*off,*yoff,*weight;
     unsigned span;
@@ -706,6 +777,7 @@ PyObject *gram_moments(PyObject*,PyObject *args) {
 }
 
 PyMethodDef methods[]={
+    {"proximal_fit",proximal_fit,METH_VARARGS,"Propose penalized coefficients with a matrix-free Metal fit."},
     {"gram",gram_moments,METH_VARARGS,"Compute tall primal Gram and cross moment on Metal."},
     {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
     {"cg_start_primal_refined",cg_start<true,true>,METH_VARARGS,"Solve and refine a centered tall double system before synchronization."},

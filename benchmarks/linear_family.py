@@ -178,6 +178,8 @@ def main():
     cli.add_argument("--estimator", choices=CASES)
     cli.add_argument("--worker", choices=["stock", "cpu", "previous", "current"], help=argparse.SUPPRESS)
     cli.add_argument("--previous-src", type=Path, help="Built OLS baseline, if available")
+    cli.add_argument("--previous-penalized-src", type=Path, help="Built Lasso and ElasticNet baseline")
+    cli.add_argument("--cases", nargs="+", choices=sorted(OLS.keys() | PENALIZED.keys()))
     cli.add_argument("--output", type=Path, default=Path("linear-family.json"))
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--seed", type=int, default=97630)
@@ -189,12 +191,16 @@ def main():
     result = {"versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": []}
     for seed in range(args.seed, args.seed+args.rounds):
         rng = random.Random(seed)
-        todo = [(name, case) for name, cases in CASES.items() if args.estimator in (None, name) for case in cases]
+        todo = [(name, case) for name, cases in CASES.items() if args.estimator in (None, name)
+                for case in cases if args.cases is None or case in args.cases]
+        if not todo:
+            cli.error("No cases match the selected estimator.")
         rng.shuffle(todo)
         for name, case in todo:
             sources = {"stock": source, "current": source}
-            if name == "LinearRegression" and args.previous_src is not None:
-                sources["previous"] = args.previous_src.resolve()
+            baseline = args.previous_src if name == "LinearRegression" else args.previous_penalized_src
+            if baseline is not None:
+                sources["previous"] = baseline.resolve()
             else:
                 sources["cpu"] = source
             row = panel(name, case, seed, sources, rng)

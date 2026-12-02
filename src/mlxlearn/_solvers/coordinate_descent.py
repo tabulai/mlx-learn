@@ -120,7 +120,7 @@ def _gram(design):
 
 def solve_coordinate_descent(
     X, y, weights, initial, *, alpha, l1_ratio, fit_intercept, positive,
-    precompute, tol, max_iter, use_metal, force_metal,
+    precompute, tol, max_iter, use_metal, force_metal, x_center=None, dense_metal=False,
 ):
     """Fit each target with an independent ℓ1/ℓ2 objective."""
     n, d = X.shape
@@ -139,7 +139,7 @@ def solve_coordinate_descent(
     root = None if weights is None else np.sqrt(weights)
     xoff = yoff = xanchor = yanchor = None
     if fit_intercept:
-        X, xoff, xanchor = _mean(X, weights)
+        X, xoff, xanchor = x_center if x_center is not None else _mean(X, weights)
         target, yoff, yanchor = _mean(target, weights)
     work_target = _working(target, yoff, root)
     energy = np.einsum("ij,ij->j", work_target, work_target)
@@ -179,9 +179,21 @@ def solve_coordinate_descent(
     backend, method = "cpu", "coordinate-descent"
     gram = cross = None
 
+    if use_metal and dense_metal and k == 1 and weights is None and not precompute and not np.any(initial):
+        from .._kernels.ridge_aot import proximal_solution
+
+        proposal = proximal_solution(X, target, l1, l2, xoff, yoff, tol, max_iter, positive)
+        if proposal is not None:
+            values, count = proposal
+            rounded, _, gap = check(values, 0)
+            if gap <= .5*tol*energy[0]:
+                coef[0] = rounded
+                passes, gaps, converged = [count], [gap/n], [True]
+                backend, method = "mlx", "metal-proximal"
+
     # Try a restricted CPU solve when a single response has only a few
     # significant features. Full gradients can put omitted features back.
-    if (k == 1 and d >= 96 and X.size >= 1 << 20 and l1 > 0 and not force_metal
+    if (not passes and k == 1 and d >= 96 and X.size >= 1 << 20 and l1 > 0 and not force_metal
             and not precompute and max_iter >= 20 and not np.any(initial)):
         rhs = adjoint_product(X, work_target, xoff, root)
         if rhs is not None:

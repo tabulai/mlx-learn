@@ -412,3 +412,24 @@ kernel void ridge_primal_collect(device const float2* partial [[buffer(0)]],devi
         rhs[j]=z.x+z.y;
     }
 }
+
+// Diagonal preconditioning and the weighted soft threshold share one pass
+// over the feature vector. On the first step the extrapolated iterate is zero.
+kernel void ridge_proximal_step(device const float *partial [[buffer(0)]],
+        device const float *rhs [[buffer(1)]], device const float *inverse [[buffer(2)]],
+        device float *coef [[buffer(3)]], device float *extrapolated [[buffer(4)]],
+        constant uint4 &shape [[buffer(5)]], constant float4 &param [[buffer(6)]],
+        uint j [[thread_position_in_grid]]) {
+    if (j >= shape.x) return;
+    float product = 0;
+    for (uint b = 0; b < shape.y; ++b) product += partial[b * shape.x + j];
+    const float previous = shape.z ? 0.f : coef[j];
+    const float point = shape.z ? 0.f : extrapolated[j];
+    const float step = param.z * inverse[j];
+    const float center = fma(step, rhs[j] - fma(param.y, point, product), point);
+    const float threshold = step * param.x;
+    const float next = shape.w ? max(center-threshold, 0.f)
+        : copysign(max(abs(center)-threshold, 0.f), center);
+    coef[j] = next;
+    extrapolated[j] = fma(param.w, next - previous, next);
+}

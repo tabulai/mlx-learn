@@ -13,7 +13,7 @@ from sklearn.linear_model import Lasso as _StockLasso
 from .._common.base import BackendMixin, mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.validation import require_dense, validate_data
-from .._kernels.ridge_host import checked_dense_arrays
+from .._kernels.ridge_host import checked_dense_arrays, dense_array_layout
 from .._solvers.ols import _check_process
 from ..exceptions import UnsupportedParameterError
 from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
@@ -61,7 +61,28 @@ class _CoordinateRegression(BackendMixin):
             self._set_backend("sklearn")
             return self
 
-        plain = _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
+        use_metal = backend == "mlx" or (config.device == "auto" and not tuning.force_backend)
+        dense_metal = False
+        x_center = None
+        if sample_weight is None and dense_array_layout(X, y):
+            n, d = X.shape
+            if (use_metal and 32768 <= n <= 131072 and 384 <= d <= 1024
+                    and d % 8 == 0 and n >= 16*d and y.size == n and self.max_iter >= 20
+                    and self.tol >= 1e-5):
+                # A strong penalty relative to the response scale often leaves
+                # a small CPU working set. Keep that case off the startup path.
+                probe = y[::max(1, n//256)].astype(np.float64)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    scale = probe.std() if self.fit_intercept else np.sqrt(np.mean(probe**2))
+                if np.isfinite(scale) and self.alpha*self.l1_ratio*np.sqrt(d) < .4*scale:
+                    from .._kernels.ridge_aot import prepare_fit
+
+                    dense_metal = prepare_fit()
+            if self.fit_intercept and np.isfinite(y).all():
+                from .._solvers.ridge import checked_center
+
+                x_center = checked_center(X)
+        plain = x_center is not None or _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
         X, y = validate_data(self, X, y, dtype=[np.float64, np.float32], y_numeric=True,
                              multi_output=True, skip_check_array=plain)
         target = y if y.dtype == X.dtype else _targets_as_stock(y, X.dtype)
@@ -83,7 +104,7 @@ class _CoordinateRegression(BackendMixin):
                 X, target, weights, initial, alpha=float(self.alpha), l1_ratio=float(self.l1_ratio),
                 fit_intercept=self.fit_intercept, positive=self.positive, precompute=self.precompute,
                 tol=float(self.tol), max_iter=int(self.max_iter), force_metal=backend == "mlx",
-                use_metal=backend == "mlx" or (config.device == "auto" and not tuning.force_backend),
+                use_metal=use_metal, x_center=x_center, dense_metal=dense_metal,
             )
         self.coef_ = solution.coef[0] if k == 1 else solution.coef
         self.dual_gap_ = solution.gaps[0] if k == 1 else solution.gaps

@@ -205,3 +205,49 @@ def test_tall_cpu_reuses_native_gram_above_ridge_cutoff_for_small_designs(monkey
     ref = StockElasticNet(**args).fit(x.astype(np.float64), y.astype(np.float64), weights.astype(np.float64))
     assert called == [x.shape] and model.execution_backend_ == "cpu"
     np.testing.assert_allclose(model.coef_, ref.coef_, atol=2e-6, rtol=3e-6)
+
+
+@pytest.mark.parametrize("estimator,stock,dtype", [
+    (Lasso, StockLasso, np.float64),
+    (ElasticNet, StockElasticNet, np.float32),
+])
+def test_metal_proximal_certifies_dense_fit_with_row_and_column_tails(estimator, stock, dtype):
+    from mlxlearn._kernels.ridge_aot import _runtime
+
+    runtime = _runtime()
+    if runtime is None or not hasattr(runtime[0], "proximal_fit") or not gpu_available():
+        pytest.skip("Precompiled proximal Metal solver unavailable")
+    rng = np.random.default_rng(93731)
+    x = rng.standard_normal((32771, 776), dtype=dtype)
+    y = x @ rng.standard_normal(x.shape[1], dtype=dtype) + dtype(1.5)
+    x.flags.writeable = False
+    with config_context(device="auto"):
+        fit = estimator(alpha=.05).fit(x, y)
+    ref = stock(alpha=.05).fit(x, y)
+    assert fit.execution_backend_ == "mlx" and fit.coordinate_method_ == "metal-proximal"
+    assert np.linalg.norm(fit.coef_-ref.coef_) <= 2e-4*np.linalg.norm(ref.coef_)
+    assert 0 <= fit.dual_gap_ <= .5*fit.tol*np.var(y, dtype=np.float64)
+
+
+def test_inaccurate_proximal_fit_retries_the_certified_gram(monkeypatch):
+    from mlxlearn._kernels import ridge_aot
+
+    runtime = ridge_aot._runtime()
+    if runtime is None or not hasattr(runtime[0], "gram") or not gpu_available():
+        pytest.skip("Precompiled Metal Gram unavailable")
+    rng = np.random.default_rng(31948)
+    x = rng.standard_normal((32768, 768), dtype=np.float32)
+    y = x @ rng.standard_normal(x.shape[1], dtype=np.float32)
+    attempts = []
+
+    def inaccurate(*args):
+        attempts.append(True)
+        return np.zeros(x.shape[1], dtype=x.dtype), 1
+
+    monkeypatch.setattr(ridge_aot, "proximal_solution", inaccurate)
+    with config_context(device="auto"):
+        fit = Lasso(alpha=.05).fit(x, y)
+    assert attempts == [True]
+    assert fit.execution_backend_ == "mlx" and fit.coordinate_method_ == "metal-gram"
+    assert np.linalg.norm(fit.coef_) > 1.
+    assert fit.dual_gap_ <= fit.tol*np.var(y, dtype=np.float64)
