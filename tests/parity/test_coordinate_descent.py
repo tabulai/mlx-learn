@@ -207,6 +207,66 @@ def test_tall_cpu_reuses_native_gram_above_ridge_cutoff_for_small_designs(monkey
     np.testing.assert_allclose(model.coef_, ref.coef_, atol=2e-6, rtol=3e-6)
 
 
+@pytest.mark.parametrize("device,method", [("auto", "host-gram"), ("cpu", "host-gram"), ("gpu", "metal-hybrid-gram")])
+@pytest.mark.parametrize("estimator,stock,options", [
+    (Lasso, StockLasso, {}),
+    (ElasticNet, StockElasticNet, {"l1_ratio": .55, "fit_intercept": False, "positive": True}),
+])
+def test_split_float32_gram_certifies_correlated_fit_with_row_tail(device, method, estimator, stock, options):
+    from mlxlearn._kernels import ridge_aot, ridge_host
+
+    if device == "gpu":
+        runtime = ridge_aot._runtime()
+        if runtime is None or not hasattr(runtime[0], "coordinate_hybrid_gram") or not gpu_available():
+            pytest.skip("Hybrid Metal Gram unavailable")
+    elif not hasattr(ridge_host._native, "coordinate_syrk"):
+        pytest.skip("Native host Gram unavailable")
+
+    rng = np.random.default_rng(9317)
+    x = rng.standard_normal((32781, 416), dtype=np.float32)
+    for start in range(0, x.shape[1], 16):
+        x[:, start:start+16] += .32*rng.standard_normal((len(x), 1), dtype=np.float32)
+    beta = .4*rng.standard_normal(x.shape[1], dtype=np.float32)
+    if options.get("positive"):
+        beta = np.abs(beta)
+    shift = .025 if options.get("fit_intercept") is False else .35
+    x += np.linspace(-shift, shift, x.shape[1], dtype=x.dtype)
+    y = x @ beta
+    x.flags.writeable = False
+    settings = dict(alpha=.055, tol=1e-4, **options)
+    with config_context(device=device):
+        fit = estimator(**settings).fit(x, y)
+    ref = stock(**(settings | {"tol": 1e-10})).fit(x.astype(np.float64), y.astype(np.float64))
+    assert fit.coordinate_method_ == method
+    assert fit.execution_backend_ == ("mlx" if device == "gpu" else "cpu")
+    assert fit.coef_.dtype == np.float32 and fit.n_iter_ <= 24
+    np.testing.assert_allclose(fit.coef_, ref.coef_, rtol=2e-4, atol=3e-5)
+    target = np.asarray(y, dtype=np.float64)
+    if fit.fit_intercept:
+        target -= target.mean()
+    assert 0 <= fit.dual_gap_ <= fit.tol*np.mean(target**2)
+
+
+def test_split_float32_gram_rejects_inaccurate_proposal(monkeypatch):
+    from mlxlearn._solvers import coordinate_descent
+
+    rng = np.random.default_rng(1709)
+    x = rng.standard_normal((32768, 384), dtype=np.float32)
+    y = x @ (.4*rng.standard_normal(x.shape[1], dtype=np.float32))
+    attempts = []
+
+    def inaccurate(x, _offset):
+        attempts.append(x.shape)
+        return (4*len(x))*np.eye(x.shape[1])
+
+    monkeypatch.setattr(coordinate_descent, "host_coordinate_gram", inaccurate)
+    with config_context(device="cpu"):
+        fit = Lasso(alpha=.055).fit(x, y)
+    ref = StockLasso(alpha=.055, tol=1e-10).fit(x.astype(np.float64), y.astype(np.float64))
+    assert attempts == [x.shape] and fit.coordinate_method_ == "gram-coordinate-descent"
+    np.testing.assert_allclose(fit.coef_, ref.coef_, rtol=2e-4, atol=3e-5)
+
+
 @pytest.mark.parametrize("estimator,stock,dtype", [
     (Lasso, StockLasso, np.float64),
     (ElasticNet, StockElasticNet, np.float32),

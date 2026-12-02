@@ -118,11 +118,13 @@ def worker(name, provider):
 
 
 class Worker:
-    def __init__(self, name, provider, source):
+    def __init__(self, name, provider, source, force_metal=False):
+        env = {**os.environ, "PYTHONPATH": str(source)}
+        if force_metal and provider == "current":
+            env["MLXLEARN_FORCE_BACKEND"] = "mlx"
         self.process = subprocess.Popen(
             [sys.executable, "-m", "benchmarks.linear_family", "--worker", provider, "--estimator", name],
-            env={**os.environ, "PYTHONPATH": str(source)}, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, text=True,
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         self.setup = self.read()
 
@@ -142,7 +144,7 @@ class Worker:
         return self.read()
 
 
-def panel(name, case, seed, sources, rng):
+def panel(name, case, seed, sources, rng, force_metal=False):
     order = list(sources)
     rng.shuffle(order)
     cold, warm, setup = [], [], []
@@ -150,7 +152,7 @@ def panel(name, case, seed, sources, rng):
         with ExitStack() as stack:
             workers = {}
             for provider in providers:
-                work = Worker(name, provider, sources[provider])
+                work = Worker(name, provider, sources[provider], force_metal)
                 stack.callback(work.close)
                 workers[provider] = work
             for work in workers.values():
@@ -183,12 +185,14 @@ def main():
     cli.add_argument("--output", type=Path, default=Path("linear-family.json"))
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--seed", type=int, default=97630)
+    cli.add_argument("--force-current-metal", action="store_true", help="Force the native GPU route for the current build")
     args = cli.parse_args()
     if args.worker:
         worker(args.estimator, args.worker)
         return
     source = Path(__file__).resolve().parents[1]/"src"
-    result = {"versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": []}
+    result = {"versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")},
+              "force_current_metal": args.force_current_metal, "runs": []}
     for seed in range(args.seed, args.seed+args.rounds):
         rng = random.Random(seed)
         todo = [(name, case) for name, cases in CASES.items() if args.estimator in (None, name)
@@ -203,7 +207,7 @@ def main():
                 sources["previous"] = baseline.resolve()
             else:
                 sources["cpu"] = source
-            row = panel(name, case, seed, sources, rng)
+            row = panel(name, case, seed, sources, rng, args.force_current_metal)
             result["runs"].append(row)
             args.output.write_text(json.dumps(result, allow_nan=False) + "\n")
             cold = sum(s["stock"][0] for s in row["cold"])/sum(s["current"][0] for s in row["cold"])

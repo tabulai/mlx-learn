@@ -97,6 +97,22 @@ def coordinate_sweeps(matrix, rhs, initial, l1, l2, tol, energy, max_iter, posit
     return np.frombuffer(raw, dtype=np.float64), count
 
 
+def coordinate_gram_available(x):
+    n, d = x.shape
+    return (32768 <= n <= 131072 and 384 <= d < 768 and x.dtype == np.float32
+            and x.flags.c_contiguous and x.flags.aligned and hasattr(_native, "coordinate_syrk"))
+
+
+def host_coordinate_gram(x, xoff):
+    """Propose a centered Gram from parallel float32 SYRK panels."""
+    kernel = getattr(_native, "coordinate_syrk", None)
+    if kernel is None:
+        return None
+    raw = kernel(x, _vector(xoff))
+    d = x.shape[1]
+    return None if raw is None else np.frombuffer(raw, dtype=np.float64).reshape(d, d)
+
+
 def forward_product(x, b, xoff=None, root=None):
     """Multiply one vector by the centered and optionally row-scaled design."""
     if not _supported(x) or b.size != x.shape[1]:

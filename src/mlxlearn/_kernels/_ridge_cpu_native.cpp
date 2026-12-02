@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include "_coordinate_gram.h"
 
 namespace {
 struct Buffer {
@@ -347,6 +348,30 @@ PyObject* lattice(PyObject*, PyObject* args) {
 #include "_ridge_stream.h"
 #include "_coordinate_descent.h"
 
+PyObject* coordinate_syrk(PyObject*, PyObject* args) {
+    PyObject *x, *offset;
+    if (!PyArg_ParseTuple(args, "OO", &x, &offset)) return nullptr;
+    Buffer data, mean;
+    if (!data.get(x, 2) || !mean.optional(offset, data.v.shape[1])) return nullptr;
+    const size_t n = data.v.shape[0], d = data.v.shape[1];
+    if (data.v.itemsize != 4 || !coordinate_gram::supported(n, d)) Py_RETURN_NONE;
+    try {
+        coordinate_gram::Panels panels(static_cast<const float*>(data.v.buf), n, d);
+        std::unique_ptr<double[]> result(new double[d*d]);
+        Py_BEGIN_ALLOW_THREADS
+        dispatch_apply_f(panels.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                         &panels, panels.multiply);
+        for (size_t i=0; i<d; ++i) for (size_t j=0; j<=i; ++j) {
+            const double value = panels.value(i, j)-coordinate_gram::mean_product(mean.doubles(), n, i, j);
+            result[i*d+j] = result[j*d+i] = value;
+        }
+        Py_END_ALLOW_THREADS
+        return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(result.get()), d*d*sizeof(double));
+    } catch (const std::bad_alloc&) {
+        return PyErr_NoMemory();
+    }
+}
+
 PyMethodDef methods[] = {
     {"block_product", block_product, METH_VARARGS, "Batched original-precision Ridge products."},
     {"stream_moments", stream_moments, METH_VARARGS, "Fused Gram, cross products and column sums."},
@@ -361,6 +386,7 @@ PyMethodDef methods[] = {
     {"statistics", statistics, METH_VARARGS, "Float64 gradient and squared residual norm."},
     {"ols_statistics", ols_statistics, METH_VARARGS, "Residual statistics with input-precision centering."},
     {"coordinate_descent", coordinate_descent, METH_VARARGS, "Dense penalized coordinate descent."},
+    {"coordinate_syrk", coordinate_syrk, METH_VARARGS, "Float32 Gram with float64 centering."},
     {"lattice", lattice, METH_VARARGS, "Check exact multiples of a fixed binary step."},
     {nullptr, nullptr, 0, nullptr}
 };

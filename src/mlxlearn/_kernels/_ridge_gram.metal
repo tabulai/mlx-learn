@@ -131,3 +131,34 @@ kernel void ridge_gram_collect(device const float *partial [[buffer(0)]],
         rhs[i]=value;
     }
 }
+
+// Each group owns one compact 32-by-32 tile in the lower triangle of a
+// row slice. Direct SIMD loads avoid packing steps and group barriers.
+kernel void ridge_coordinate_gram(device const float *x [[buffer(0)]],
+        device float *partial [[buffer(1)]], constant uint4 &shape [[buffer(2)]],
+        uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint d=shape.x, span=shape.y, count=shape.z;
+    uint row=uint((sqrt(float(1+8*group.x))-1.f)*.5f);
+    if ((row+1)*(row+2)/2<=group.x) ++row;
+    else if (row*(row+1)/2>group.x) --row;
+    const uint col=group.x-row*(row+1)/2;
+    const uint first_row=32*row+16*(sg/2), first_col=32*col+16*(sg%2);
+    simdgroup_float8x8 ab00(0), ab01(0), ab10(0), ab11(0);
+    for (uint k=group.y*span; k<(group.y+1)*span; k+=8) {
+        device const float *data=x+size_t(k)*d;
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0,data+first_row,d,ulong2(0),true);
+        simdgroup_load(a1,data+first_row+8,d,ulong2(0),true);
+        simdgroup_load(b0,data+first_col,d);
+        simdgroup_load(b1,data+first_col+8,d);
+        simdgroup_multiply_accumulate(ab00,a0,b0,ab00);
+        simdgroup_multiply_accumulate(ab01,a0,b1,ab01);
+        simdgroup_multiply_accumulate(ab10,a1,b0,ab10);
+        simdgroup_multiply_accumulate(ab11,a1,b1,ab11);
+    }
+    device float *out=partial+(size_t(group.y)*count+group.x)*1024+(sg/2)*16*32+(sg%2)*16;
+    simdgroup_store(ab00,out,32);
+    simdgroup_store(ab01,out+8,32);
+    simdgroup_store(ab10,out+8*32,32);
+    simdgroup_store(ab11,out+8*32+8,32);
+}

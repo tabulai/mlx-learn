@@ -33,6 +33,21 @@ def prepare_fit():
     return True
 
 
+def coordinate_gram(x, xoff):
+    """Propose a Gram using concurrent Metal and Accelerate multiplies."""
+    runtime = _runtime()
+    if runtime is None:
+        return None
+    native, path = runtime
+    kernel = getattr(native, "coordinate_hybrid_gram", None)
+    if kernel is None:
+        return None
+    xoff = None if xoff is None else np.ascontiguousarray(xoff, dtype=np.float64).ravel()
+    raw = kernel(x, xoff, path)
+    d = x.shape[1]
+    return None if raw is None else np.frombuffer(raw, dtype=np.float64).reshape(d, d)
+
+
 def proximal_solution(x, y, l1, l2, xoff, yoff, tol, max_iter, positive):
     """Propose a solution on a low-coupling design without forming a Gram."""
     n, d = x.shape

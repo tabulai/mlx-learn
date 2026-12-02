@@ -139,7 +139,9 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         Extension(
             "mlxlearn._kernels._ridge_metal_native",
             [str(_KERNELS / "_ridge_metal_native.mm")],
-            depends=[str(_KERNELS / "_ridge_pipeline.h"), str(_KERNELS / "_ridge_sketch_factor.h")],
+            depends=[str(_KERNELS / name) for name in (
+                "_ridge_pipeline.h", "_ridge_sketch_factor.h", "_coordinate_gram.h",
+            )],
             language="c++",
             extra_compile_args=["-std=c++17", "-fobjc-arc"],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal", "-framework", "Accelerate"],
@@ -182,6 +184,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
                 [source],
                 depends=[str(_KERNELS / name) for name in (
                     "_ridge_block.h", "_ridge_small.h", "_ridge_stream.h", "_coordinate_descent.h",
+                    "_coordinate_gram.h",
                 )]
                 if module == "mlxlearn._kernels._ridge_cpu_native" else [],
                 language="c++",

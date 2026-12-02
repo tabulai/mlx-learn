@@ -11,6 +11,7 @@ from scipy.linalg import blas
 from .._kernels.ridge_host import (
     adjoint_product,
     coordinate_sweeps,
+    host_coordinate_gram,
     primal_moments,
     residual_statistics,
 )
@@ -178,6 +179,7 @@ def solve_coordinate_descent(
     converged = []
     backend, method = "cpu", "coordinate-descent"
     gram = cross = None
+    original_rhs = None
 
     if use_metal and dense_metal and k == 1 and weights is None and not precompute and not np.any(initial):
         from .._kernels.ridge_aot import proximal_solution
@@ -195,9 +197,9 @@ def solve_coordinate_descent(
     # significant features. Full gradients can put omitted features back.
     if (not passes and k == 1 and d >= 96 and X.size >= 1 << 20 and l1 > 0 and not force_metal
             and not precompute and max_iter >= 20 and not np.any(initial)):
-        rhs = adjoint_product(X, work_target, xoff, root)
-        if rhs is not None:
-            rhs = rhs.ravel()
+        original_rhs = adjoint_product(X, work_target, xoff, root)
+        if original_rhs is not None:
+            rhs = original_rhs.ravel()
             scores = rhs if positive else np.abs(rhs)
             active = scores > l1
             capacity = min(d//4, 96)
@@ -233,6 +235,30 @@ def solve_coordinate_descent(
                 if not np.any(required & ~active):
                     break
                 active |= required
+
+    if (not passes and k == 1 and weights is None and not precompute and max_iter >= 20 and tol >= 1e-5
+            and 32768 <= n <= 131072 and 384 <= d < 768 and X.dtype == np.float32
+            and X.flags.c_contiguous and X.flags.aligned):
+        if original_rhs is None:
+            original_rhs = adjoint_product(X, work_target, xoff)
+        fast_gram = None if force_metal else host_coordinate_gram(X, xoff)
+        route = "host-gram"
+        if fast_gram is None and use_metal and (dense_metal or force_metal) and d % 32 == 0:
+            from .._kernels.ridge_aot import coordinate_gram
+
+            fast_gram = coordinate_gram(X, xoff)
+            route = "metal-hybrid-gram"
+        if (fast_gram is not None and original_rhs is not None and np.isfinite(original_rhs).all()
+                and np.isfinite(fast_gram).all() and np.min(fast_gram.diagonal()) >= 0):
+            # For manageable coupling, a few direct sweeps can solve the
+            # proposal without factoring successive active orthants.
+            values, count = _sweeps(fast_gram, original_rhs.ravel(), initial[0], l1, l2, tighter,
+                                    energy[0], min(24, max_iter), positive, True)
+            rounded, _, gap = check(values, 0)
+            if gap <= tol*energy[0]:
+                coef[0] = rounded
+                passes, gaps, converged = [count], [gap/n], [True]
+                backend, method = ("cpu" if route == "host-gram" else "mlx"), route
 
     if (not passes and use_metal and k == 1 and max_iter >= 20 and tol > 0
             and (128 if force_metal else 384) <= d <= min(1024, n)):

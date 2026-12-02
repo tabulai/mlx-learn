@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "_coordinate_gram.h"
 #include "_ridge_sketch_factor.h"
 
 namespace {
@@ -136,9 +137,10 @@ Buf buffer(id<MTLDevice> dev,size_t bytes,bool shared=false) {
 
 struct Borrowed { Buf data=nil; NSUInteger offset=0; bool wrapped=false; };
 
-Borrowed input_buffer(id<MTLDevice> dev,const View &input) {
+Borrowed input_buffer(id<MTLDevice> dev,const View &input,size_t bytes=0) {
     const uintptr_t addr=reinterpret_cast<uintptr_t>(input.b.buf);
-    const size_t bytes=input.b.len, page=getpagesize();
+    if (!bytes) bytes=input.b.len;
+    const size_t page=getpagesize();
     if (bytes>dev.maxBufferLength) throw Unavailable{};
     const uintptr_t base=addr-addr%page;
     const size_t offset=addr-base;
@@ -776,9 +778,88 @@ PyObject *gram_moments(PyObject*,PyObject *args) {
     });
 }
 
+// Pair the Metal prefix with disjoint Accelerate panels. Waiting on unwind
+// keeps the host input alive if pipeline construction or submission fails.
+struct CoordinateHostWork {
+    coordinate_gram::Panels panels;
+    dispatch_group_t group=dispatch_group_create();
+
+    CoordinateHostWork(const float* data, size_t n, size_t d) : panels(data, n, d) {
+        auto queue=dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        for (size_t part=0; part<panels.count; ++part) {
+            dispatch_group_async(group, queue, ^{ panels.multiply(&panels, part); });
+        }
+    }
+
+    void wait() {
+        if (dispatch_group_wait(group, DISPATCH_TIME_NOW)) {
+            ReleaseGIL released;
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        }
+    }
+    ~CoordinateHostWork() { wait(); }
+};
+
+PyObject *coordinate_hybrid_gram(PyObject*, PyObject *args) {
+    PyObject *x, *offset;
+    const char *path;
+    if (!PyArg_ParseTuple(args, "OOs", &x, &offset, &path)) return nullptr;
+    return metal_call([&]() -> PyObject* {
+        reap_inputs();
+        View input, mean;
+        input.get(x);
+        constexpr uint32_t tile=32, span=2048;
+        if (input.b.ndim!=2 || input.b.itemsize!=4 || reinterpret_cast<uintptr_t>(input.b.buf)%16)
+            throw Unsupported{};
+        const size_t n=input.b.shape[0], d=input.b.shape[1];
+        if (!coordinate_gram::supported(n,d) || d%tile || input.b.len!=Py_ssize_t(n*d*sizeof(float)))
+            throw Unsupported{};
+        if (offset!=Py_None) mean.vector(offset,d,true);
+        const auto *center=static_cast<const double*>(mean.b.buf);
+        const auto *data=static_cast<const float*>(input.b.buf);
+
+        // A short submission minimizes the first command's critical path.
+        // Once the device is open, give it more of the multiply.
+        const bool ready=dispatch_group_wait(opening_device(), DISPATCH_TIME_NOW)==0;
+        const uint32_t rows=ready ? std::min<uint32_t>(16384,n/4/span*span) : 4096;
+        const uint32_t slices=rows/span, tiles=uint32_t(d)/tile, count=tiles*(tiles+1)/2;
+        CoordinateHostWork host(data+rows*d, n-rows, d);
+        auto lib=library(path);
+        auto pipe=lib->pipeline(@"ridge_coordinate_gram");
+        auto borrowed=input_buffer(lib->dev,input,rows*d*sizeof(float));
+        constexpr size_t tile_cells=tile*tile;
+        auto partial=buffer(lib->dev,size_t(slices)*count*tile_cells*sizeof(float),true);
+        auto cmd=[lib->queue commandBuffer];
+        Encoder e=[cmd computeCommandEncoder];
+        if (!e) throw Unavailable{};
+        const uint32_t dims[]={uint32_t(d),span,count,0};
+        bind(e,borrowed.data,0,borrowed.offset);bind(e,partial,1);constant(e,dims,2);
+        groups(e,pipe,count,slices,128);
+        [e endEncoding];
+        finish(cmd,borrowed.wrapped ? &input : nullptr);
+        host.wait();
+
+        const auto *gpu=static_cast<const float*>(partial.contents);
+        std::unique_ptr<double[]> result(new double[d*d]);
+        size_t group=0;
+        for (size_t r=0; r<tiles; ++r) for (size_t c=0; c<=r; ++c,++group) {
+            for (size_t i=0; i<tile; ++i) for (size_t j=0; j<(r==c ? i+1 : tile); ++j) {
+                const size_t row=r*tile+i, col=c*tile+j;
+                const size_t index=group*tile_cells+i*tile+j;
+                double value=host.panels.value(row,col);
+                for (size_t p=0; p<slices; ++p) value+=gpu[p*count*tile_cells+index];
+                value-=coordinate_gram::mean_product(center,n,row,col);
+                result[row*d+col]=result[col*d+row]=value;
+            }
+        }
+        return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(result.get()), d*d*sizeof(double));
+    });
+}
+
 PyMethodDef methods[]={
     {"proximal_fit",proximal_fit,METH_VARARGS,"Propose penalized coefficients with a matrix-free Metal fit."},
     {"gram",gram_moments,METH_VARARGS,"Compute tall primal Gram and cross moment on Metal."},
+    {"coordinate_hybrid_gram",coordinate_hybrid_gram,METH_VARARGS,"Split a float32 Gram across Metal and Accelerate."},
     {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
     {"cg_start_primal_refined",cg_start<true,true>,METH_VARARGS,"Solve and refine a centered tall double system before synchronization."},
     {"cg_start_refined",cg_start<true>,METH_VARARGS,"Solve and refine a centered wide double system before synchronization."},

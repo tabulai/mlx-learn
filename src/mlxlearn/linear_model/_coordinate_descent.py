@@ -13,7 +13,11 @@ from sklearn.linear_model import Lasso as _StockLasso
 from .._common.base import BackendMixin, mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.validation import require_dense, validate_data
-from .._kernels.ridge_host import checked_dense_arrays, dense_array_layout
+from .._kernels.ridge_host import (
+    checked_dense_arrays,
+    coordinate_gram_available,
+    dense_array_layout,
+)
 from .._solvers.ols import _check_process
 from ..exceptions import UnsupportedParameterError
 from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
@@ -66,7 +70,11 @@ class _CoordinateRegression(BackendMixin):
         x_center = None
         if sample_weight is None and dense_array_layout(X, y):
             n, d = X.shape
-            if (use_metal and 32768 <= n <= 131072 and 384 <= d <= 1024
+            # Accelerate's parallel SYRK is faster in this float32 range
+            # than opening Metal. Wider dense fits can use the Metal solver.
+            host_gram = (backend == "cpu" and not self.precompute and self.tol >= 1e-5
+                         and coordinate_gram_available(X))
+            if (use_metal and not host_gram and 32768 <= n <= 131072 and 384 <= d <= 1024
                     and d % 8 == 0 and n >= 16*d and y.size == n and self.max_iter >= 20
                     and self.tol >= 1e-5):
                 # A strong penalty relative to the response scale often leaves
