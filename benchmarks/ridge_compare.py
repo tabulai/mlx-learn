@@ -37,13 +37,14 @@ def worker(provider, source):
             x, y, query, weights, alpha = inputs(WORKLOADS[key], dtype, seed)
             routes = []
             response = True
-        elif command[0] == "fit":
+        elif command[0] in ("fit", "prime"):
             model = estimator(alpha=alpha)
             start = perf_counter_ns()
             model.fit(x, y, sample_weight=weights)
             response = (perf_counter_ns() - start) / 1e6
-            routes.append((getattr(model, "execution_backend_", "sklearn"),
-                           getattr(model, "ridge_method_", "sklearn")))
+            if command[0] == "fit":
+                routes.append((getattr(model, "execution_backend_", "sklearn"),
+                               getattr(model, "ridge_method_", "sklearn")))
         elif command[0] == "routes":
             response = routes
         else:
@@ -76,7 +77,23 @@ class Worker:
         return self.read()
 
 
-def measure(workers, key, dtype, seed, pairs, cold, rng, names=None):
+def balanced_orders(names, pairs, rng):
+    """Williams rows balance timing position and the immediately preceding fit."""
+    size = len(names)
+    offsets = [0]
+    for i in range(1, size):
+        offsets.append((i+1)//2 if i % 2 else size-i//2)
+    rows = [[names[(offset+shift) % size] for offset in offsets] for shift in range(size)]
+    if size % 2:
+        rows.extend([row[::-1] for row in rows])
+    if pairs % len(rows):
+        raise ValueError(f"Balanced warm timing requires a multiple of {len(rows)} pairs.")
+    for _ in range(pairs // len(rows)):
+        rng.shuffle(rows)
+        yield from rows
+
+
+def measure(workers, key, dtype, seed, pairs, cold, rng, names=None, balanced=False):
     if names is None:
         names = list(workers)
         rng.shuffle(names)
@@ -84,18 +101,22 @@ def measure(workers, key, dtype, seed, pairs, cold, rng, names=None):
         workers[name].call("load", key, dtype, seed)
     if not cold:
         for name in names:
-            workers[name].call("fit")
+            workers[name].call("prime")
     samples = []
     # Rotate within the block so every provider occupies each timing position
     # once per full rotation. The leading provider changes across seeds/cases.
-    for i in range(1 if cold else pairs):
-        pos = i % len(names)
-        order = names[pos:] + names[:pos]
+    orders = (balanced_orders(names, pairs, rng) if balanced else
+              (names[i % len(names):] + names[:i % len(names)] for i in range(1 if cold else pairs)))
+    for order in orders:
+        if balanced:
+            # The immediately preceding fit for the first timing position is
+            # its own provider. All other predecessor pairs occur inside rows.
+            workers[order[0]].call("prime")
         samples.append({name: workers[name].call("fit") for name in order})
     methods, predictions, routes = {}, {}, {}
     for name in names:
         methods[name], predictions[name] = workers[name].call("predict")
-        routes[name] = workers[name].call("routes")[0 if cold else 1:]
+        routes[name] = workers[name].call("routes")
     gaps = {name: prediction_gap(predictions["stock"], predictions[name], key, dtype)
             for name in names if name != "stock"}
     gaps["current_vs_previous"] = prediction_gap(predictions["previous"], predictions["current"], key, dtype)
@@ -142,7 +163,8 @@ def main():
     cli.add_argument("--dtypes", nargs="+", choices=["float32", "float64"], default=["float32", "float64"])
     cli.add_argument("--seed", type=int, default=826100)
     cli.add_argument("--rounds", type=int, default=3)
-    cli.add_argument("--pairs", type=int, default=3)
+    cli.add_argument("--pairs", type=int, help="Timed fits per provider and seed (default 3, or one balanced block)")
+    cli.add_argument("--balanced-warm", action="store_true", help="Balance both timing position and previous provider within each seed.")
     cli.add_argument("--cold", action="store_true", help="Use fresh workers and their first public fit for every case.")
     cli.add_argument("--cold-order-from", type=Path, help="Replay worker creation and load/fit order from a saved cold panel.")
     cli.add_argument("--reverse-order", action="store_true", help="Reverse both orders from --cold-order-from.")
@@ -152,6 +174,12 @@ def main():
     if args.worker:
         worker(args.worker, args.source.resolve())
         return
+    provider_count = len(PROVIDERS) + int(args.anchor_src is not None)
+    block_size = provider_count * (2 if provider_count % 2 else 1)
+    if args.pairs is None:
+        args.pairs = block_size if args.balanced_warm else 3
+    if args.balanced_warm and (args.cold or args.pairs % block_size):
+        cli.error(f"--balanced-warm requires warm timing and a multiple of {block_size} pairs.")
     if not args.previous_src or args.rounds < 1 or args.pairs < 1:
         cli.error("Provide --previous-src and positive --rounds and --pairs.")
     if args.reverse_order and not args.cold_order_from:
@@ -168,6 +196,8 @@ def main():
     rows = []
     data = {"platform": platform.platform(), "python": sys.version.split()[0], "cold": args.cold,
                 "versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": rows}
+    if args.balanced_warm:
+        data["warm_order"] = "Williams design with own-provider priming before each row"
     orders = {}
     if args.cold_order_from is not None:
         if not args.cold or args.cold_order_from.resolve() == args.output.resolve():
@@ -194,7 +224,7 @@ def main():
                 with ExitStack() as first:
                     creation, fit = orders.get((key, dtype, seed), (None, None))
                     workers = warm if warm is not None else start_workers(first, sources, rng, creation)
-                    rows.append(measure(workers, key, dtype, seed, args.pairs, args.cold, rng, fit))
+                    rows.append(measure(workers, key, dtype, seed, args.pairs, args.cold, rng, fit, args.balanced_warm))
         args.output.write_text(json.dumps(data, allow_nan=False))
         print(f"Finished seed {seed}", flush=True)
     for key in args.cases:
