@@ -48,18 +48,21 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.neighbors.RadiusNeighborsClassifier` | 0.1.7 |
 | `mlxlearn.neighbors.RadiusNeighborsRegressor` | 0.1.7 |
 | `mlxlearn.linear_model.LogisticRegression` | 0.1.0 |
-| `mlxlearn.linear_model.LinearRegression` | 0.1.7, dense host solver with certified rank |
+| `mlxlearn.linear_model.LinearRegression` | 0.1.7, certified dense OLS. Unreleased streaming and exact Metal paths |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
 | `mlxlearn.linear_model.Ridge` | unreleased, [dense CPU and Metal solvers](docs/ridge-performance.md) and [cold and warm Metal benchmarks against stock scikit-learn](docs/ridge-native-gram-performance.md) |
+| `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | unreleased, dense CPU and Metal fits with dual-gap checks |
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
 | tree ensembles | out of scope |
 
 ## Recent benchmark highlights
+
+[Cold and warm LinearRegression, Lasso and ElasticNet timings](docs/linear-family-performance.md)
 
 - **Radius neighbors (0.1.7).** On an M4 Max, repeated radius searches were
   4.42× faster than scikit-learn across 28 workloads, and repeated radius
