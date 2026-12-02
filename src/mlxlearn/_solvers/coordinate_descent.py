@@ -256,11 +256,12 @@ def solve_coordinate_descent(
                 rhs = gpu_gram @ guess + gradient
 
     if not passes:
-        if d <= 256 and n >= 4*d:
-            moments = primal_moments(X, target, xoff, yoff, weights)
+        tall = d <= 1024 and n >= 8*d and max_iter >= 20
+        if (d <= 256 and n >= 4*d) or tall:
+            moments = primal_moments(X, target, xoff, yoff, weights, coordinate=tall)
             if moments is not None:
                 gram, cross = moments
-        if gram is None and ((precompute and d <= 2048) or (d <= 1024 and n >= 8*d and max_iter >= 20)):
+        if gram is None and ((precompute and d <= 2048) or tall):
             a = working_design()
             gram, cross = _gram(a), a.T @ work_target
         if gram is not None and (not np.isfinite(gram).all() or not np.isfinite(cross).all()):

@@ -40,15 +40,18 @@ def single_gradient(x, target, b, xoff=None, yoff=None, weights=None):
     return np.frombuffer(raw, dtype=np.float64).reshape(-1, 1)
 
 
-def primal_moments(x, target, xoff=None, yoff=None, weights=None):
+def primal_moments(x, target, xoff=None, yoff=None, weights=None, *, coordinate=False):
     """Produce the float64 feature Gram and cross moment in bounded row panels."""
     n, d = x.shape
     k = target.size // n
-    if not _supported(x) or d > 256 or k > 8 or d > n:
+    if not _supported(x) or d > (1024 if coordinate else 256) or k > 8 or d > n:
+        return None
+    kernel = _native.moments if d <= 256 else getattr(_native, "coordinate_moments", None)
+    if kernel is None:
         return None
     y = np.ascontiguousarray(target, dtype=np.float64).reshape(n, k)
     root = None if weights is None else np.sqrt(_vector(weights))
-    raw = _native.moments(x, y, _vector(xoff), _vector(yoff), root)
+    raw = kernel(x, y, _vector(xoff), _vector(yoff), root)
     gram = np.frombuffer(raw, dtype=np.float64).reshape(d+k, d+k)
     return gram[:d, :d], gram[:d, d:]
 

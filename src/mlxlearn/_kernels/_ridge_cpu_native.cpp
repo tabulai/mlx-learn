@@ -236,14 +236,14 @@ void panel_moments(void* context, size_t part) {
     }
 }
 
-template <bool Stock = false>
+template <bool Stock = false, size_t MaxFeatures = Stock ? 512 : 256>
 PyObject* moments(PyObject*, PyObject* args) {
     PyObject *x, *y, *xoff, *yoff, *root;
     if (!PyArg_ParseTuple(args, "OOOOO", &x,&y,&xoff,&yoff,&root)) return nullptr;
     Buffer xv,yv,ox,oy,rv;
     if (!xv.get(x,2) || !yv.get(y,2)) return nullptr;
     const size_t n=xv.v.shape[0], d=xv.v.shape[1], k=yv.v.shape[1];
-    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>(Stock ? 512 : 256) || k>8 || (Stock && root!=Py_None)) {
+    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>MaxFeatures || k>8 || (Stock && root!=Py_None)) {
         PyErr_SetString(PyExc_ValueError,"Unexpected dimensions or dtype for Ridge moments");
         return nullptr;
     }
@@ -356,6 +356,7 @@ PyMethodDef methods[] = {
     {"column_sum", column_sum, METH_VARARGS, "Weighted column sums."},
     {"gradient", gradient, METH_VARARGS, "Centered weighted gradient in float64."},
     {"moments", moments<>, METH_VARARGS, "Gram and cross moment from centered row panels."},
+    {"coordinate_moments", moments<false,1024>, METH_VARARGS, "Gram for dense coordinate descent."},
     {"ols_moments", moments<true>, METH_VARARGS, "Gram and cross moment with input-precision centering."},
     {"statistics", statistics, METH_VARARGS, "Float64 gradient and squared residual norm."},
     {"ols_statistics", ols_statistics, METH_VARARGS, "Residual statistics with input-precision centering."},

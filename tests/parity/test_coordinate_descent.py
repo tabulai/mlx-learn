@@ -179,3 +179,29 @@ def test_portable_coordinate_descent_without_optional_extension(monkeypatch):
     ref = StockElasticNet(alpha=.03, l1_ratio=.43, precompute=True, tol=1e-9).fit(x, y, weights)
     np.testing.assert_allclose(fit.coef_, ref.coef_, atol=1e-9)
     assert fit.execution_backend_ == "cpu"
+
+
+def test_tall_cpu_reuses_native_gram_above_ridge_cutoff_for_small_designs(monkeypatch):
+    from mlxlearn._kernels import ridge_host
+
+    native = ridge_host._native
+    if not hasattr(native, "coordinate_moments"):
+        pytest.skip("Native tall coordinate moments unavailable")
+    called = []
+    kernel = native.coordinate_moments
+
+    def record(*args):
+        called.append(args[0].shape)
+        return kernel(*args)
+
+    monkeypatch.setattr(native, "coordinate_moments", record)
+    rng = np.random.default_rng(21)
+    x = rng.standard_normal((8192, 288), dtype=np.float32)
+    y = x @ rng.normal(size=288).astype(np.float32)
+    weights = rng.uniform(.1, 2., len(x)).astype(np.float32)
+    args = {"alpha": .15, "l1_ratio": .6, "precompute": True, "tol": 1e-7}
+    with config_context(device="cpu"):
+        model = ElasticNet(**args).fit(x, y, weights)
+    ref = StockElasticNet(**args).fit(x.astype(np.float64), y.astype(np.float64), weights.astype(np.float64))
+    assert called == [x.shape] and model.execution_backend_ == "cpu"
+    np.testing.assert_allclose(model.coef_, ref.coef_, atol=2e-6, rtol=3e-6)
