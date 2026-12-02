@@ -180,7 +180,9 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             Extension(
                 module,
                 [source],
-                depends=["src/mlxlearn/_kernels/_ridge_block.h", "src/mlxlearn/_kernels/_ridge_small.h", "src/mlxlearn/_kernels/_ridge_stream.h"]
+                depends=[str(_KERNELS / name) for name in (
+                    "_ridge_block.h", "_ridge_small.h", "_ridge_stream.h", "_coordinate_descent.h",
+                )]
                 if module == "mlxlearn._kernels._ridge_cpu_native" else [],
                 language="c++",
                 extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],

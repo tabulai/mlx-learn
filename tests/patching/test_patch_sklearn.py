@@ -208,6 +208,8 @@ def test_registry_contains_only_gated_estimators():
         "sklearn.neighbors.KNeighborsRegressor",
         "sklearn.neighbors.RadiusNeighborsClassifier",
         "sklearn.neighbors.RadiusNeighborsRegressor",
+        "sklearn.linear_model.ElasticNet",
+        "sklearn.linear_model.Lasso",
         "sklearn.linear_model.LinearRegression",
         "sklearn.linear_model.LogisticRegression",
         "sklearn.linear_model.Ridge",

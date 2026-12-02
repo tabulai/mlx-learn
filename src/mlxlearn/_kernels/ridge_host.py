@@ -53,6 +53,47 @@ def primal_moments(x, target, xoff=None, yoff=None, weights=None):
     return gram[:d, :d], gram[:d, d:]
 
 
+def residual_statistics(x, y, coef, xoff=None, yoff=None, weights=None, *, stock_rounding=False):
+    """Return the original-data residual gradient and squared norm in one pass."""
+    if not _supported(x) or coef.size != x.shape[1] or y.size != len(x):
+        return None
+    name = "ols_statistics" if stock_rounding else "statistics"
+    kernel = getattr(_native, name, None)
+    if kernel is None:
+        return None
+    center = 0.0 if yoff is None else float(np.asarray(yoff).ravel()[0])
+    values = np.frombuffer(kernel(x, _vector(y), _vector(coef), _vector(xoff), center,
+                                  _vector(weights)), dtype=np.float64)
+    return values[:-1], float(values[-1])
+
+
+def ols_moments(x, y, xoff, yoff):
+    """Form centered moments in bounded panels with stock's subtraction dtype."""
+    if not _supported(x) or x.shape[1] > 512 or y.size != len(x):
+        return None
+    kernel = getattr(_native, "ols_moments", None)
+    if kernel is None:
+        return None
+    width = x.shape[1] + 1
+    raw = kernel(x, _vector(y).reshape(-1, 1), _vector(xoff), _vector(yoff), None)
+    return np.frombuffer(raw, dtype=np.float64).reshape(width, width)
+
+
+def on_lattice(x, step, bound):
+    return (_supported(x) and hasattr(_native, "lattice")
+            and _native.lattice(x, 1 / step, float(bound)))
+
+
+def coordinate_sweeps(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive, gram):
+    """Sweep one Gram or residual system using the optional host extension."""
+    kernel = getattr(_native, "coordinate_descent", None)
+    if kernel is None or max_iter >= 1 << 31:
+        return None
+    raw, count = kernel(np.ascontiguousarray(matrix, dtype=np.float64), _vector(rhs), _vector(initial),
+                        l1, l2, tol, energy, max_iter, positive, gram)
+    return np.frombuffer(raw, dtype=np.float64), count
+
+
 def forward_product(x, b, xoff=None, root=None):
     """Multiply one vector by the centered and optionally row-scaled design."""
     if not _supported(x) or b.size != x.shape[1]:

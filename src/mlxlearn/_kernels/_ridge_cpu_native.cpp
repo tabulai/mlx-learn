@@ -5,6 +5,7 @@
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -46,14 +47,21 @@ struct Job {
 inline float64x2_t load2(const double* src) { return vld1q_f64(src); }
 inline float64x2_t load2(const float* src) { return vcvt_f64_f32(vld1_f32(src)); }
 
-template <typename T, bool Center>
+template <typename T, bool Center, bool Stock = false>
 inline float64x2_t features(const T* row, const double* offset, size_t j) {
     const auto x = load2(row+j);
-    if constexpr (Center) return vsubq_f64(x, vld1q_f64(offset+j));
+    if constexpr (Center) {
+        auto centered = vsubq_f64(x, vld1q_f64(offset+j));
+        if constexpr (Stock && sizeof(T) == 4) return vcvt_f64_f32(vcvt_f32_f64(centered));
+        return centered;
+    }
     return x;
 }
 
-enum class Product { Sum, Gradient, Forward };
+enum class Product { Sum, Gradient, Forward, Statistics, StockStatistics };
+
+template <Product Op>
+constexpr bool with_energy = Op == Product::Statistics || Op == Product::StockStatistics;
 
 // Four neighboring rows can share the offsets, coefficient loads and partial
 // sums. This matters once a single feature vector occupies much of L1 cache.
@@ -62,6 +70,7 @@ template <typename T, Product Op, bool Center, size_t Rows>
 inline void reduce_rows(const Job& job, size_t first, double* sum) {
     const size_t d = job.d;
     const T* rows = static_cast<const T*>(job.x) + first*d;
+    constexpr bool stock = Op == Product::StockStatistics;
     double scales[Rows];
     for (size_t h=0; h<Rows; ++h) scales[h] = job.weight ? job.weight[first+h] : 1.;
     if constexpr (Op != Product::Sum) {
@@ -72,7 +81,7 @@ inline void reduce_rows(const Job& job, size_t first, double* sum) {
                 const size_t col = j+2*q;
                 auto coef = vld1q_f64(job.coef+col);
                 for (size_t h=0; h<Rows; ++h) {
-                    auto value = features<T,Center>(rows+h*d, job.xoff, col);
+                    auto value = features<T,Center,stock>(rows+h*d, job.xoff, col);
                     dots[h][q] = vfmaq_f64(dots[h][q], value, coef);
                 }
             }
@@ -81,10 +90,18 @@ inline void reduce_rows(const Job& job, size_t first, double* sum) {
             const auto* s = dots[h];
             double fitted = vaddvq_f64(vaddq_f64(vaddq_f64(s[0],s[1]),vaddq_f64(s[2],s[3])));
             for (size_t k=j; k<d; ++k) {
-                fitted += (double(rows[h*d+k]) - (Center ? job.xoff[k] : 0.))*job.coef[k];
+                double centered = double(rows[h*d+k]) - (Center ? job.xoff[k] : 0.);
+                if constexpr (stock) centered = T(centered);
+                fitted += centered * job.coef[k];
             }
             if constexpr (Op == Product::Forward) job.partial[first+h] = scales[h]*fitted;
-            else scales[h] *= (job.y ? job.y[first+h]-job.yoff : 0.) - fitted;
+            else {
+                double target = job.y ? job.y[first+h]-job.yoff : 0.;
+                if constexpr (stock) target = T(target);
+                const double residual = target - fitted;
+                scales[h] *= residual;
+                if constexpr (with_energy<Op>) sum[d] += scales[h]*residual;
+            }
         }
     }
     if constexpr (Op != Product::Forward) {
@@ -92,13 +109,15 @@ inline void reduce_rows(const Job& job, size_t first, double* sum) {
         for (; j+1<d; j+=2) {
             auto total = vld1q_f64(sum+j);
             for (size_t h=0; h<Rows; ++h) {
-                total = vfmaq_n_f64(total, features<T,Center>(rows+h*d, job.xoff, j), scales[h]);
+                total = vfmaq_n_f64(total, features<T,Center,stock>(rows+h*d, job.xoff, j), scales[h]);
             }
             vst1q_f64(sum+j, total);
         }
         for (; j<d; ++j) {
             for (size_t h=0; h<Rows; ++h) {
-                sum[j] += scales[h]*(double(rows[h*d+j]) - (Center ? job.xoff[j] : 0.));
+                double centered = double(rows[h*d+j]) - (Center ? job.xoff[j] : 0.);
+                if constexpr (stock) centered = T(centered);
+                sum[j] += scales[h]*centered;
             }
         }
     }
@@ -110,8 +129,8 @@ void accumulate(void* context, size_t part) {
     size_t row = (job.n/job.parts)*part + std::min(part,job.n%job.parts);
     const size_t end = row + job.n/job.parts + (part < job.n%job.parts);
     double* sum = job.partial;
-    if constexpr (Op != Product::Forward) sum += part*job.d;
-    if (job.d >= 4096 || (sizeof(T)==4 && Op==Product::Gradient && job.d>=512)) {
+    if constexpr (Op != Product::Forward) sum += part*(job.d+with_energy<Op>);
+    if (job.d >= 4096 || (sizeof(T)==4 && (Op==Product::Gradient || with_energy<Op>) && job.d>=512)) {
         for (; row+4<=end; row+=4) reduce_rows<T,Op,Center,4>(job,row,sum);
     }
     for (; row<end; ++row) reduce_rows<T,Op,Center,1>(job,row,sum);
@@ -122,6 +141,10 @@ void run(const Job& job, Product op) {
     auto worker = job.xoff ? accumulate<T,Product::Sum,true> : accumulate<T,Product::Sum,false>;
     if (op == Product::Gradient)
         worker = job.xoff ? accumulate<T,Product::Gradient,true> : accumulate<T,Product::Gradient,false>;
+    if (op == Product::Statistics)
+        worker = job.xoff ? accumulate<T,Product::Statistics,true> : accumulate<T,Product::Statistics,false>;
+    if (op == Product::StockStatistics)
+        worker = job.xoff ? accumulate<T,Product::StockStatistics,true> : accumulate<T,Product::StockStatistics,false>;
     if (op == Product::Forward)
         worker = job.xoff ? accumulate<T,Product::Forward,true> : accumulate<T,Product::Forward,false>;
     dispatch_apply_f(job.parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
@@ -131,7 +154,7 @@ void run(const Job& job, Product op) {
 PyObject* reduce(PyObject* args, Product op) {
     PyObject *x, *weight, *y = Py_None, *b = Py_None, *offset = Py_None;
     double yoff = 0.;
-    if (op == Product::Gradient) {
+    if (op == Product::Gradient || op == Product::Statistics || op == Product::StockStatistics) {
         if (!PyArg_ParseTuple(args, "OOOOdO", &x, &y, &b, &offset, &yoff, &weight)) return nullptr;
     } else if (op == Product::Forward) {
         if (!PyArg_ParseTuple(args, "OOOO", &x, &b, &offset, &weight)) return nullptr;
@@ -145,16 +168,17 @@ PyObject* reduce(PyObject* args, Product op) {
     // reuses the same input row for its dot product and gradient update.
     const size_t parts = std::min({size_t(16), size_t(n), size_t(1+(n*d-1)/32768)});
     try {
-        std::vector<double> partial(op == Product::Forward ? size_t(n) : parts*size_t(d), 0.);
+        const size_t width = size_t(d) + (op == Product::Statistics || op == Product::StockStatistics);
+        std::vector<double> partial(op == Product::Forward ? size_t(n) : parts*width, 0.);
         Job job{xv.v.buf, yv.doubles(), bv.doubles(), offv.doubles(), wv.doubles(), yoff,
                 size_t(n),size_t(d),parts,partial.data()};
         Py_BEGIN_ALLOW_THREADS
         if (xv.v.itemsize == 8) run<double>(job,op);
         else run<float>(job,op);
         if (op != Product::Forward) for (size_t k=1; k<parts; ++k)
-            for (size_t j=0; j<size_t(d); ++j) partial[j] += partial[k*size_t(d)+j];
+            for (size_t j=0; j<width; ++j) partial[j] += partial[k*width+j];
         Py_END_ALLOW_THREADS
-        return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(partial.data()), (op == Product::Forward ? n : d)*sizeof(double));
+        return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(partial.data()), (op == Product::Forward ? size_t(n) : width)*sizeof(double));
     } catch (const std::bad_alloc&) {
         return PyErr_NoMemory();
     } catch (const std::length_error&) {
@@ -163,6 +187,8 @@ PyObject* reduce(PyObject* args, Product op) {
 }
 
 PyObject* gradient(PyObject*, PyObject* args) { return reduce(args,Product::Gradient); }
+PyObject* statistics(PyObject*, PyObject* args) { return reduce(args,Product::Statistics); }
+PyObject* ols_statistics(PyObject*, PyObject* args) { return reduce(args,Product::StockStatistics); }
 PyObject* forward(PyObject*, PyObject* args) { return reduce(args,Product::Forward); }
 PyObject* column_sum(PyObject*, PyObject* args) { return reduce(args,Product::Sum); }
 
@@ -175,7 +201,7 @@ struct Moments {
     double *grams, *panels;
 };
 
-template <typename T>
+template <typename T, bool Stock>
 void panel_moments(void* context, size_t part) {
     auto& job = *static_cast<Moments*>(context);
     size_t begin = (job.n/job.parts)*part + std::min(part,job.n%job.parts);
@@ -192,25 +218,32 @@ void panel_moments(void* context, size_t part) {
             for (; j+1<job.d; j+=2) {
                 auto x = load2(src+j);
                 if (job.xoff) x = vsubq_f64(x,vld1q_f64(job.xoff+j));
+                if constexpr (Stock && sizeof(T)==4) x = vcvt_f64_f32(vcvt_f32_f64(x));
                 if (job.root) x = vmulq_n_f64(x,scale);
                 vst1q_f64(row+j,x);
             }
-            for (; j<job.d; ++j) row[j] = (double(src[j])-(job.xoff ? job.xoff[j] : 0.))*scale;
-            for (j=0; j<job.k; ++j)
-                row[job.d+j] = (job.y[(first+i)*job.k+j]-(job.yoff ? job.yoff[j] : 0.))*scale;
+            for (; j<job.d; ++j) {
+                const double centered = double(src[j])-(job.xoff ? job.xoff[j] : 0.);
+                row[j] = (Stock ? T(centered) : centered)*scale;
+            }
+            for (j=0; j<job.k; ++j) {
+                const double centered = job.y[(first+i)*job.k+j]-(job.yoff ? job.yoff[j] : 0.);
+                row[job.d+j] = (Stock ? T(centered) : centered)*scale;
+            }
         }
         cblas_dsyrk(CblasRowMajor, CblasLower, CblasTrans, int(job.width), int(rows), 1.,
                     panel, int(job.stride), first==begin ? 0. : 1., gram, int(job.width));
     }
 }
 
+template <bool Stock = false>
 PyObject* moments(PyObject*, PyObject* args) {
     PyObject *x, *y, *xoff, *yoff, *root;
     if (!PyArg_ParseTuple(args, "OOOOO", &x,&y,&xoff,&yoff,&root)) return nullptr;
     Buffer xv,yv,ox,oy,rv;
     if (!xv.get(x,2) || !yv.get(y,2)) return nullptr;
     const size_t n=xv.v.shape[0], d=xv.v.shape[1], k=yv.v.shape[1];
-    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>256 || k>8) {
+    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>(Stock ? 512 : 256) || k>8 || (Stock && root!=Py_None)) {
         PyErr_SetString(PyExc_ValueError,"Unexpected dimensions or dtype for Ridge moments");
         return nullptr;
     }
@@ -223,7 +256,7 @@ PyObject* moments(PyObject*, PyObject* args) {
         Moments job{xv.v.buf,yv.doubles(),ox.doubles(),oy.doubles(),rv.doubles(),
                     n,d,k,width,stride,parts,rows,grams.data(),panels.data()};
         Py_BEGIN_ALLOW_THREADS
-        auto worker = xv.v.itemsize==8 ? panel_moments<double> : panel_moments<float>;
+        auto worker = xv.v.itemsize==8 ? panel_moments<double,Stock> : panel_moments<float,Stock>;
         dispatch_apply_f(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), &job,worker);
         for (size_t i=0; i<width; ++i) {
             for (size_t j=0; j<=i; ++j) {
@@ -275,9 +308,44 @@ PyObject* all_finite(PyObject*, PyObject* object) {
     return PyBool_FromLong(ok);
 }
 
+// Prove that every value lies on a bounded binary lattice. A sampled
+// check in Python avoids this scan on ordinary floating-point designs.
+template <typename T>
+bool on_lattice(const T* values, size_t size, double inverse_step, double bound) {
+    const auto maximum = vdupq_n_f64(bound);
+    size_t i=0;
+    for (; i+1<size; i+=2) {
+        auto scaled = vmulq_n_f64(load2(values+i), inverse_step);
+        auto integer = vceqq_f64(scaled, vrndq_f64(scaled));
+        auto bounded = vcleq_f64(vabsq_f64(scaled), maximum);
+        if (!vminvq_u32(vreinterpretq_u32_u64(vandq_u64(integer,bounded)))) return false;
+    }
+    if (i<size) {
+        double scaled = values[i]*inverse_step;
+        return std::abs(scaled)<=bound && scaled==std::trunc(scaled);
+    }
+    return true;
+}
+
+PyObject* lattice(PyObject*, PyObject* args) {
+    PyObject* input;
+    double inverse_step, bound;
+    if (!PyArg_ParseTuple(args, "Odd", &input, &inverse_step, &bound)) return nullptr;
+    Buffer data;
+    if (!data.get(input,2)) return nullptr;
+    const size_t size = data.v.len/data.v.itemsize;
+    bool exact;
+    Py_BEGIN_ALLOW_THREADS
+    exact = data.v.itemsize==8 ? on_lattice(data.doubles(),size,inverse_step,bound)
+        : on_lattice(static_cast<const float*>(data.v.buf),size,inverse_step,bound);
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(exact);
+}
+
 #include "_ridge_block.h"
 #include "_ridge_small.h"
 #include "_ridge_stream.h"
+#include "_coordinate_descent.h"
 
 PyMethodDef methods[] = {
     {"block_product", block_product, METH_VARARGS, "Batched original-precision Ridge products."},
@@ -287,7 +355,12 @@ PyMethodDef methods[] = {
     {"forward", forward, METH_VARARGS, "Centered, scaled design times a vector."},
     {"column_sum", column_sum, METH_VARARGS, "Weighted column sums."},
     {"gradient", gradient, METH_VARARGS, "Centered weighted gradient in float64."},
-    {"moments", moments, METH_VARARGS, "Gram and cross moment from centered row panels."},
+    {"moments", moments<>, METH_VARARGS, "Gram and cross moment from centered row panels."},
+    {"ols_moments", moments<true>, METH_VARARGS, "Gram and cross moment with input-precision centering."},
+    {"statistics", statistics, METH_VARARGS, "Float64 gradient and squared residual norm."},
+    {"ols_statistics", ols_statistics, METH_VARARGS, "Residual statistics with input-precision centering."},
+    {"coordinate_descent", coordinate_descent, METH_VARARGS, "Dense penalized coordinate descent."},
+    {"lattice", lattice, METH_VARARGS, "Check exact multiples of a fixed binary step."},
     {nullptr, nullptr, 0, nullptr}
 };
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_ridge_cpu_native", nullptr, -1, methods};

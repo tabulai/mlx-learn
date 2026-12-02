@@ -1,4 +1,4 @@
-"""Ordinary least squares on the host, usually faster than scikit-learn's ``gelsd``.
+"""Rank-certified ordinary least squares on the host and eligible Metal designs.
 
 Subclassing :class:`sklearn.linear_model.LinearRegression` is what makes the
 drop-in promise real: the constructor signature, ``get_params``/``set_params``,
@@ -27,6 +27,7 @@ from .._common.base import BackendMixin, mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.diagnostics import record_event
 from .._common.validation import check_is_fitted, require_dense, validate_data
+from .._kernels.ridge_host import checked_dense_arrays
 from .._solvers.ols import _SMALL_WORK, OLSConfig, _check_process, solve_ols
 from ..exceptions import UnsupportedParameterError
 
@@ -70,7 +71,7 @@ def _sample_weight_as_stock(sample_weight, X) -> np.ndarray:
 
 
 class LinearRegression(BackendMixin, _SkLinearRegression):
-    """Ordinary least squares, fitted by mlxlearn's host solver.
+    """Ordinary least squares with certified rank and singular values.
 
     A drop-in replacement for :class:`sklearn.linear_model.LinearRegression` on
     dense data. Multi-output targets and ``sample_weight`` are implemented;
@@ -108,10 +109,10 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         cutoff for the installed version.
     singular_ : ndarray of shape (min(n_samples, n_features),)
         Singular values of that design, descending, float64.
-    execution_backend_ : {"cpu", "sklearn"}
-        ``"cpu"`` whenever mlxlearn fitted the model. With ``device="gpu"``,
-        ordinary least squares runs on the host and records a ``host-solve``
-        diagnostic.
+    execution_backend_ : {"cpu", "mlx", "sklearn"}
+        Metal can form the Gram matrix for tall, single-target designs on a
+        bounded binary lattice. Other designs use the host solver. An explicit
+        GPU request records a host-solve diagnostic when the fit uses the CPU.
 
     Notes
     -----
@@ -257,7 +258,7 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         # Validate as stock does: numeric first (MLX float32 stays float32, strings
         # are rejected), keeping the caller's memory layout (the exact fallback
         # reproduces stock's column means, whose rounding depends on it).
-        checked_arrays = _checked_small_arrays(X, y)
+        checked_arrays = _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
         X_checked, y_checked = validate_data(
             self,
             X,
@@ -297,11 +298,13 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         else:
             rcond = float(max(X_checked.shape) * np.finfo(X_checked.dtype).eps)
 
+        use_metal = backend == "mlx" or (get_config().device == "auto" and not get_tuning().force_backend)
         with mlx_guard(type(self).__name__, "fit"):
             solution = solve_ols(
                 X_checked,
                 y_arr,
                 sample_weight=weights,
+                use_metal=use_metal,
                 config=OLSConfig(
                     fit_intercept=bool(self.fit_intercept),
                     rcond=rcond,
@@ -323,8 +326,9 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
             self.intercept_ = 0.0
         self.rank_ = int(solution.rank)
         self.singular_ = np.ascontiguousarray(solution.singular, dtype=np.float64)
-        if backend == "mlx":
-            # Ordinary least squares has no Metal path; the host solved it.
+        if solution.method == "metal-gram":
+            backend = "mlx"
+        elif backend == "mlx":
             backend = "cpu"
             record_event(
                 type(self).__name__, "fit", backend, reason="host-solve",

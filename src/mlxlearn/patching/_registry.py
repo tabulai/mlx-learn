@@ -83,6 +83,8 @@ ESTIMATOR_REGISTRY: tuple[EstimatorSpec, ...] = (
         "mlxlearn.patching._estimators",
         "RadiusNeighborsRegressor",
     ),
+    _spec("sklearn.linear_model", "ElasticNet", "mlxlearn.patching._estimators", "ElasticNet"),
+    _spec("sklearn.linear_model", "Lasso", "mlxlearn.patching._estimators", "Lasso"),
     _spec("sklearn.linear_model", "LinearRegression", "mlxlearn.patching._estimators", "LinearRegression"),
     _spec("sklearn.linear_model", "LogisticRegression", "mlxlearn.patching._estimators", "LogisticRegression"),
     _spec("sklearn.linear_model", "Ridge", "mlxlearn.patching._estimators", "Ridge"),

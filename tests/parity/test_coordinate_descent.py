@@ -1,0 +1,181 @@
+"""Elastic-net objectives, device paths and public sklearn compatibility."""
+
+import pickle
+
+import numpy as np
+import pytest
+from scipy import sparse
+from sklearn.base import clone
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import ElasticNet as StockElasticNet
+from sklearn.linear_model import Lasso as StockLasso
+
+from mlxlearn import config_context, gpu_available, patch_sklearn, unpatch_sklearn
+from mlxlearn.exceptions import MLXLearnFallbackWarning, UnsupportedParameterError
+from mlxlearn.linear_model import ElasticNet, Lasso
+
+
+def _objective(x, y, model, weights=None):
+    residual = y - model.predict(x)
+    loss = np.average(residual.astype(np.float64)**2, weights=weights, axis=0)/2
+    b = model.coef_.astype(np.float64)
+    return loss + model.alpha * (
+        model.l1_ratio*np.abs(b).sum(axis=-1) + .5*(1-model.l1_ratio)*np.square(b).sum(axis=-1)
+    )
+
+
+@pytest.mark.parametrize("estimator,stock,params", [
+    (Lasso, StockLasso, {}),
+    (ElasticNet, StockElasticNet, {"l1_ratio": .37}),
+    (ElasticNet, StockElasticNet, {"l1_ratio": 0.}),
+])
+@pytest.mark.parametrize("dtype,positive,intercept", [
+    (np.float32, False, True),
+    (np.float64, True, False),
+])
+def test_weighted_multi_target_objective_and_state(estimator, stock, params, dtype, positive, intercept):
+    r = np.random.default_rng(351)
+    x = r.normal(size=(640, 24)).astype(dtype)
+    y = (x @ r.normal(size=(24, 3)) + 2 + r.normal(size=(640, 3))*.1).astype(dtype)
+    w = r.uniform(.15, 2., len(x)).astype(dtype)
+    w[::7] = 0.
+    x.flags.writeable = False
+    settings = dict(alpha=.12, tol=1e-7 if dtype == np.float32 else 1e-10,
+                    positive=positive, fit_intercept=intercept, precompute=True, **params)
+    with config_context(device="cpu"):
+        model = clone(estimator(**settings)).fit(x, y, sample_weight=w)
+    # The sklearn solver warns on the pure L2 endpoint even at its optimum.
+    if model.l1_ratio == 0:
+        if not positive:
+            mean = np.average(x.astype(np.float64), axis=0, weights=w)
+            target = np.average(y.astype(np.float64), axis=0, weights=w)
+            centered = x.astype(np.float64) - mean
+            gram = centered.T @ (centered * w[:, None]) + settings["alpha"]*w.sum()*np.eye(x.shape[1])
+            expected = np.linalg.solve(gram, centered.T @ ((y-target)*w[:, None])).T
+            np.testing.assert_allclose(model.coef_, expected, rtol=4e-6, atol=1e-7)
+        else:
+            residual = y - model.predict(x)
+            grad = x.T @ (residual*w[:, None]) - settings["alpha"]*w.sum()*model.coef_.T
+            np.testing.assert_allclose(np.where(model.coef_.T>0, grad, np.maximum(grad, 0)), 0, atol=1e-5)
+    else:
+        ref = stock(**(settings | {"tol": 1e-10})).fit(x.astype(np.float64), y.astype(np.float64),
+                                                         sample_weight=w.astype(np.float64))
+        np.testing.assert_allclose(model.coef_, ref.coef_, rtol=5e-6, atol=2e-7)
+        assert np.all(_objective(x, y, model, w) <= _objective(x, y, ref, w) + 2e-6)
+    assert model.coef_.dtype == dtype and model.coef_.shape == (3, 24)
+    assert np.all(model.dual_gap_ >= 0.) and len(model.n_iter_) == 3
+    assert model.execution_backend_ == "cpu"
+
+
+@pytest.mark.parametrize("estimator,stock", [(Lasso, StockLasso), (ElasticNet, StockElasticNet)])
+def test_warm_refit_and_pickle(estimator, stock):
+    r = np.random.default_rng(1183)
+    x = r.normal(size=(250, 80))
+    y = x[:, 0] - .5*x[:, 1] + r.normal(size=len(x))*.03
+    model = estimator(alpha=.7, warm_start=True, tol=1e-9).fit(x, y)
+    model.set_params(alpha=.05).fit(x, y[:, None])
+    expected = stock(alpha=.05, tol=1e-9).fit(x, y)
+    np.testing.assert_allclose(model.coef_, expected.coef_, atol=1e-9)
+    assert model.coef_.ndim == 1 and model.intercept_.shape == (1,)
+    restored = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(restored.predict(x), model.predict(x))
+
+
+def test_iteration_limit_reports_independently_measured_gap():
+    r = np.random.default_rng(498)
+    x = r.normal(size=(190, 60)) + r.normal(size=(190, 1))
+    y = x @ r.normal(size=60)
+    with pytest.warns(ConvergenceWarning, match="Duality gap"):
+        model = Lasso(alpha=.03, max_iter=1, tol=1e-12).fit(x, y)
+    ref = StockLasso(alpha=.03, max_iter=1, tol=1e-12)
+    with pytest.warns(ConvergenceWarning):
+        ref.fit(x, y)
+    assert model.n_iter_ == 1 and model.dual_gap_ > 0.
+    np.testing.assert_allclose(model.coef_, ref.coef_, atol=2e-12)
+
+
+@pytest.mark.parametrize("estimator,options", [(Lasso, {}), (ElasticNet, {"l1_ratio": .6})])
+def test_precompiled_metal_certifies_rounded_weighted_solution(estimator, options):
+    from mlxlearn._kernels.ridge_aot import _runtime
+
+    if not gpu_available() or _runtime() is None or not hasattr(_runtime()[0], "gram"):
+        pytest.skip("Precompiled Metal Gram unavailable")
+    r = np.random.default_rng(20)
+    x = r.standard_normal((32768, 128), dtype=np.float32) + np.float32(1e4)
+    y = (x[:, 3]-1e4) - (x[:, 6]-1e4)*.75 + r.standard_normal(len(x), dtype=np.float32)*.04
+    w = r.uniform(.2, 2, len(x)).astype(np.float32)
+    w[::19] = 0
+    options = dict(tol=3e-7, alpha=.09, **options)
+    with config_context(device="gpu"):
+        model = estimator(**options).fit(x, y, sample_weight=w)
+    with config_context(device="cpu"):
+        host = estimator(**options).fit(x, y, sample_weight=w)
+    assert model.execution_backend_ == "mlx" and model.coordinate_method_ == "metal-gram"
+    np.testing.assert_allclose(model.coef_, host.coef_, rtol=2e-6, atol=2e-7)
+    centered_y = y-np.average(y.astype(np.float64), weights=w)
+    assert 0. <= model.dual_gap_ <= options["tol"]*np.average(centered_y**2, weights=w)
+
+
+def test_patched_fits_keep_stock_random_and_sparse_support():
+    from sklearn import linear_model
+
+    r = np.random.default_rng(19)
+    x = sparse.csc_matrix(r.normal(size=(240, 36)))
+    y = r.normal(size=x.shape[0])
+    args = {"alpha": .07, "selection": "random", "random_state": 42}
+    expected = StockLasso(**args).fit(x, y)
+    patch_sklearn(["Lasso", "ElasticNet"])
+    try:
+        with pytest.warns(MLXLearnFallbackWarning):
+            fitted = linear_model.Lasso(**args).fit(x, y)
+        assert fitted.execution_backend_ == "sklearn"
+        np.testing.assert_array_equal(fitted.coef_, expected.coef_)
+        with pytest.raises(UnsupportedParameterError):
+            Lasso(**args).fit(x.toarray(), y)
+    finally:
+        unpatch_sklearn(["Lasso", "ElasticNet"])
+
+
+def test_working_set_adds_a_suppressed_feature():
+    r = np.random.default_rng(553)
+    x = r.normal(size=(8192, 128))
+    x[:, 1] = .8*x[:, 0] + .6*x[:, 1]
+    y = 4*x[:, 0] - 3.2*x[:, 1]
+    assert abs(x[:, 1] @ y)/len(y) < .4
+    with config_context(device="cpu"):
+        fit = Lasso(alpha=.4, tol=1e-9).fit(x, y)
+    ref = StockLasso(alpha=.4, tol=1e-9).fit(x, y)
+    np.testing.assert_allclose(fit.coef_, ref.coef_, atol=1e-8)
+    assert fit.coef_[1] < 0.
+
+
+def test_inaccurate_metal_moments_cannot_hide_an_active_feature(monkeypatch):
+    from mlxlearn._kernels import ridge_gram
+
+    if not gpu_available():
+        pytest.skip("Metal unavailable")
+    r = np.random.default_rng(698)
+    x = r.normal(size=(2050, 128))
+    y = 1.5*x[:, 12] + .5*x[:, 23]
+    monkeypatch.setattr(ridge_gram, "precompiled_primal_gram",
+                        lambda *_a, **_kw: (4*len(x)*np.eye(128), np.zeros((128, 1))))
+    with config_context(device="gpu"):
+        fit = Lasso(alpha=.2, tol=1e-9).fit(x, y)
+    ref = StockLasso(alpha=.2, tol=1e-9).fit(x, y)
+    assert fit.coef_[12] > 1.
+    np.testing.assert_allclose(fit.coef_, ref.coef_, atol=1e-8)
+
+
+def test_portable_coordinate_descent_without_optional_extension(monkeypatch):
+    from mlxlearn._kernels import ridge_host
+
+    monkeypatch.setattr(ridge_host, "_native", None)
+    rng = np.random.default_rng(63)
+    x = rng.normal(size=(512, 20))[::2]
+    y = x[:, 0] - .4*x[:, 1] + .1*rng.normal(size=len(x))
+    weights = rng.uniform(.25, 3., len(y))
+    with config_context(device="cpu"):
+        fit = ElasticNet(alpha=.03, l1_ratio=.43, precompute=True, tol=1e-9).fit(x, y, weights)
+    ref = StockElasticNet(alpha=.03, l1_ratio=.43, precompute=True, tol=1e-9).fit(x, y, weights)
+    np.testing.assert_allclose(fit.coef_, ref.coef_, atol=1e-9)
+    assert fit.execution_backend_ == "cpu"

@@ -1,0 +1,129 @@
+"""Dense Lasso and ElasticNet with shared CPU and Metal fit routines."""
+
+from __future__ import annotations
+
+import numbers
+import warnings
+
+import numpy as np
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import ElasticNet as _StockElasticNet
+from sklearn.linear_model import Lasso as _StockLasso
+
+from .._common.base import BackendMixin, mlx_guard
+from .._common.config import get_config, get_tuning
+from .._common.validation import require_dense, validate_data
+from .._kernels.ridge_host import checked_dense_arrays
+from .._solvers.ols import _check_process
+from ..exceptions import UnsupportedParameterError
+from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
+
+__all__ = ["ElasticNet", "Lasso"]
+
+
+class _CoordinateRegression(BackendMixin):
+    _mlxlearn_supports_multi_output = True
+
+    def _check_capability(self, X, check_input):
+        require_dense(X, estimator=type(self).__name__)
+        for name, allowed, value in (
+            ("alpha", self.alpha > 0, self.alpha),
+            ("check_input", check_input, check_input),
+            ("selection", self.selection == "cyclic", self.selection),
+            ("precompute", isinstance(self.precompute, (bool, np.bool_)), self.precompute),
+            ("max_iter", self.max_iter is not None, self.max_iter),
+            ("copy_X", self.copy_X or not self._mlxlearn_allow_fallback, self.copy_X),
+        ):
+            if not allowed:
+                raise UnsupportedParameterError(
+                    f"{type(self).__name__} cannot accelerate the requested {name} setting.",
+                    parameter=name, value=value,
+                )
+
+    def fit(self, X, y, sample_weight=None, check_input=True):
+        """Fit each target with the requested L1 or elastic-net penalty."""
+        name = type(self).__name__
+        _check_process(name)
+        self._clear_backend()
+        self.__dict__.pop("coordinate_method_", None)
+        self._validate_params()
+        shape = _safe_shape(X)
+        config = get_config()
+        tuning = get_tuning()
+        small = (shape is None or shape[0]*shape[1] < 131_072 or shape[1] < 16)
+        backend = self._select_backend(
+            "fit", capability_check=lambda: self._check_capability(X, check_input),
+            prefer_cpu=True, below_crossover=config.device == "auto" and small,
+            crossover_detail="compact dense coordinate descent fit", shape=shape,
+        )
+        if backend == "sklearn":
+            super().fit(X, y, sample_weight=sample_weight, check_input=check_input)
+            self._set_backend("sklearn")
+            return self
+
+        plain = _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
+        X, y = validate_data(self, X, y, dtype=[np.float64, np.float32], y_numeric=True,
+                             multi_output=True, skip_check_array=plain)
+        target = y if y.dtype == X.dtype else _targets_as_stock(y, X.dtype)
+        weights = None
+        if sample_weight is not None and not isinstance(sample_weight, numbers.Number):
+            weights = _sample_weight_as_stock(sample_weight, X)
+        k = 1 if target.ndim == 1 else target.shape[1]
+        initial = np.zeros((k, X.shape[1]))
+        if self.warm_start and hasattr(self, "coef_"):
+            previous = np.atleast_2d(self.coef_)
+            if previous.shape != initial.shape:
+                raise ValueError(f"Warm-start coefficients have shape {previous.shape}, expected {initial.shape}.")
+            initial[:] = np.maximum(previous, 0.) if self.positive else previous
+
+        from .._solvers.coordinate_descent import solve_coordinate_descent
+
+        with mlx_guard(name, "fit"), np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            solution = solve_coordinate_descent(
+                X, target, weights, initial, alpha=float(self.alpha), l1_ratio=float(self.l1_ratio),
+                fit_intercept=self.fit_intercept, positive=self.positive, precompute=self.precompute,
+                tol=float(self.tol), max_iter=int(self.max_iter), force_metal=backend == "mlx",
+                use_metal=backend == "mlx" or (config.device == "auto" and not tuning.force_backend),
+            )
+        self.coef_ = solution.coef[0] if k == 1 else solution.coef
+        self.dual_gap_ = solution.gaps[0] if k == 1 else solution.gaps
+        self.n_iter_ = solution.iterations[0] if k == 1 else solution.iterations
+        if self.fit_intercept:
+            self.intercept_ = solution.intercept[0] if target.ndim == 1 else solution.intercept
+        else:
+            self.intercept_ = 0.
+        self.coordinate_method_ = solution.method
+        self._set_backend(solution.backend)
+        self._backend_event("fit", solution.backend, reason=solution.method, shape=X.shape)
+        for gap, converged in zip(solution.gaps, solution.converged, strict=True):
+            if not converged:
+                warnings.warn(
+                    f"Objective did not converge. Increase max_iter or regularization. Duality gap: {gap:.3e}.",
+                    ConvergenceWarning, stacklevel=2,
+                )
+        return self
+
+    def predict(self, X):
+        """Predict using the fitted coefficients."""
+        _check_process(type(self).__name__)
+        if getattr(self, "_execution_backend_", None) is not None:
+            self._note_inference("predict", shape=_safe_shape(X))
+        return super().predict(X)
+
+
+class ElasticNet(_CoordinateRegression, _StockElasticNet):
+    """Elastic-net regression for dense single- or multi-target data.
+
+    Minimizes half the mean squared residual plus the scikit-learn L1 and L2
+    penalties. Supports sample weights, positivity, warm starts and cyclic
+    coordinate descent. Eligible Metal fits verify their dual gap on the
+    original data. Fitting reads the design without changing caller arrays.
+    """
+
+
+class Lasso(_CoordinateRegression, _StockLasso):
+    """L1-regularized regression for dense single- or multi-target data.
+
+    Uses the same coordinate descent and dual-gap check as ElasticNet with
+    an L1 ratio of one. Use a positive penalty and cyclic selection.
+    """

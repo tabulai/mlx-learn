@@ -32,6 +32,8 @@ from sklearn.neighbors import RadiusNeighborsClassifier as _StockRadiusNeighbors
 from sklearn.neighbors import RadiusNeighborsRegressor as _StockRadiusNeighborsRegressor
 
 from ..decomposition import PCA as _PCA
+from ..linear_model import ElasticNet as _ElasticNet
+from ..linear_model import Lasso as _Lasso
 from ..linear_model import LinearRegression as _LinearRegression
 from ..linear_model import LogisticRegression as _LogisticRegression
 from ..linear_model import Ridge as _Ridge
@@ -49,6 +51,8 @@ __all__ = [
     "KNeighborsRegressor",
     "RadiusNeighborsClassifier",
     "RadiusNeighborsRegressor",
+    "ElasticNet",
+    "Lasso",
     "LinearRegression",
     "LogisticRegression",
     "Ridge",
@@ -114,6 +118,14 @@ class RadiusNeighborsRegressor(_RadiusNeighborsRegressor, _StockRadiusNeighborsR
     _mlxlearn_allow_fallback = True
 
 
+class ElasticNet(_ElasticNet):
+    _mlxlearn_allow_fallback = True
+
+
+class Lasso(_Lasso):
+    _mlxlearn_allow_fallback = True
+
+
 class LinearRegression(_LinearRegression):
     _mlxlearn_allow_fallback = True
 
@@ -140,6 +152,8 @@ for _cls, _name in (
     (KNeighborsRegressor, "KNeighborsRegressor"),
     (RadiusNeighborsClassifier, "RadiusNeighborsClassifier"),
     (RadiusNeighborsRegressor, "RadiusNeighborsRegressor"),
+    (ElasticNet, "ElasticNet"),
+    (Lasso, "Lasso"),
     (LinearRegression, "LinearRegression"),
     (LogisticRegression, "LogisticRegression"),
     (Ridge, "Ridge"),

@@ -220,12 +220,17 @@ def _skinny_cross(x, y):
     return mx.sum(p, axis=0)[:, None]
 
 
+def precompiled_gram_layout(x, y):
+    n, d = x.shape
+    return (32768 <= n <= 262144 and 128 <= d <= 1024 and d % 8 == 0
+            and y.size == n and x.flags.c_contiguous and x.flags.aligned
+            and x.dtype in (np.float32, np.float64))
+
+
 def precompiled_primal_gram(x, y, *, x_offset=None, y_offset=None, sqrt_weight=None):
     """Try the native split-K product before initializing the MLX runtime."""
     n, d = x.shape
-    if (not 32768 <= n <= 262144 or not 128 <= d <= 1024 or d % 8 or x.size >= 2**32
-            or y.size != n or not x.flags.c_contiguous or not x.flags.aligned
-            or x.dtype not in (np.float32, np.float64)):
+    if not precompiled_gram_layout(x, y):
         return None, None
     from .ridge_aot import _runtime
 
