@@ -112,7 +112,9 @@ def _fit_gram(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive):
 
 
 def _gram(design):
-    product = blas.dsyrk(1., design.T, lower=1)
+    # Feed the column-major design directly to SYRK. Passing its transposed
+    # view selects a slower BLAS path and can copy the entire design.
+    product = blas.dsyrk(1., design, trans=1, lower=1)
     return product + np.tril(product, -1).T
 
 
@@ -220,7 +222,8 @@ def solve_coordinate_descent(
                     break
                 active |= required
 
-    if not passes and use_metal and k == 1 and max_iter >= 20 and tol > 0 and 128 <= d <= min(1024, n):
+    if (not passes and use_metal and k == 1 and max_iter >= 20 and tol > 0
+            and (128 if force_metal else 384) <= d <= min(1024, n)):
         from .._kernels.ridge_gram import precompiled_primal_gram, ridge_gram
 
         offsets = {"x_offset": xoff, "y_offset": yoff, "sqrt_weight": root}
@@ -257,7 +260,7 @@ def solve_coordinate_descent(
             moments = primal_moments(X, target, xoff, yoff, weights)
             if moments is not None:
                 gram, cross = moments
-        if gram is None and ((precompute and d <= 2048) or (d <= 512 and n >= 8*d and max_iter >= 20)):
+        if gram is None and ((precompute and d <= 2048) or (d <= 1024 and n >= 8*d and max_iter >= 20)):
             a = working_design()
             gram, cross = _gram(a), a.T @ work_target
         if gram is not None and (not np.isfinite(gram).all() or not np.isfinite(cross).all()):
