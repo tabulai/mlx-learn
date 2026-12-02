@@ -90,9 +90,9 @@ class Ridge(BackendMixin, _StockRidge):
                 and X.flags.c_contiguous and X.dtype in (np.float32, np.float64)
                 and isinstance(y, np.ndarray) and y.size == len(X)
                 and 256 <= min(shape) <= 16_384 and min(shape) % 4 == 0 and X.size < 2**32):
-            from .._kernels.ridge_aot import installed
+            from .._kernels.ridge_aot import prepare_fit
 
-            native_probe = installed
+            native_probe = prepare_fit
         backend = self._select_backend(
             "fit", capability_check=lambda: self._check_capability(X),
             prefer_cpu=small, native_gpu=native_probe, shape=shape, below_crossover=stock_crossover,

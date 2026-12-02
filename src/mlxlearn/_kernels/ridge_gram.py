@@ -131,13 +131,15 @@ def _syrk_kernel():
     )
 
 
-def _gram_layout(n, d, dual):
+def _gram_layout(n, d, dual, *, block_solve=False):
     extent, depth = (n, d) if dual else (d, n)
     blocks = (extent + 63) // 64
-    # Bound parallel partials to 32 MiB in addition to the unavoidable Gram.
-    # Give each group enough rows to amortize loading its two matrix tiles.
-    parts = min(max(1, depth // 256), max(1, 2048 // (blocks * (blocks + 1) // 2)),
-                max(1, (32 * 1024**2) // (extent * extent * 4)))
+    # A large block solve also consumes each tile on the GPU, and benefits
+    # from a second wave of concurrent partials at moderate Gram widths.
+    # Keep the original transfer/staging limit for direct host Grams.
+    waves = 2 if block_solve and extent >= 1024 else 1
+    parts = min(max(1, depth // 256), max(1, (2048 * waves) // (blocks * (blocks + 1) // 2)),
+                max(1, (32 * 1024**2 * waves) // (extent * extent * 4)))
     if extent <= 256 and depth >= 32768:
         parts = min(parts, 128)
     span = ((depth + parts * 16 - 1) // (parts * 16)) * 16
@@ -164,10 +166,10 @@ def ridge_gram_depth(n, d, *, dual=False):
     return min(depth, span) + reduction + 32
 
 
-def _gram_parts(x, dual):
+def _gram_parts(x, dual, *, block_solve=False):
     import mlx.core as mx
 
-    extent, depth, blocks, span, parts = _gram_layout(*x.shape, dual)
+    extent, depth, blocks, span, parts = _gram_layout(*x.shape, dual, block_solve=block_solve)
     aligned = x.shape[1] % 4 == 0
     return _syrk_kernel()(
         inputs=[x, mx.array([extent, extent, depth, span], dtype=mx.int32)],
@@ -234,7 +236,7 @@ def ridge_gram(X, Y=None, *, dual=False, x_offset=None, y_offset=None, sqrt_weig
         return _host_moments(parts, cross, device_reduced)
 
 
-def _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight):
+def _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight, *, block_solve=False):
     import mlx.core as mx
 
     from mlxlearn_device._binary32 import matmul
@@ -243,7 +245,7 @@ def _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight):
     x = _on_device(X, x_offset, weight)
     extent, depth = x.shape if dual else x.shape[::-1]
     device_reduced = _reduce_on_device(extent, depth)
-    parts = _gram_parts(x, dual)
+    parts = _gram_parts(x, dual, block_solve=block_solve)
     if device_reduced:
         # ridge_gram_depth accounts for this final binary32 reduction.
         parts = mx.sum(parts, axis=0)
@@ -278,16 +280,11 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
     from .ridge_gram_fast import shifted_gram_solver
 
     with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
-        parts, cross, device_reduced = _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight)
+        parts, cross, device_reduced = _device_moments(
+            X, Y, dual, x_offset, y_offset, sqrt_weight, block_solve=len(alpha) >= 32)
         g = parts if device_reduced else (parts[0] if parts.shape[0] == 1 else mx.sum(parts, axis=0))
         solve = shifted_gram_solver(g, alpha, iterations)
-        trace = mx.sum(mx.diagonal(g))
-        if cross is None:
-            mx.eval(g, trace)
-            rhs = None
-        else:
-            mx.eval(g, trace, cross)
-            rhs = np.asarray(cross, dtype=np.float64)
+        trace = float(mx.sum(mx.diagonal(g))) if dual else None
 
     def direct_moments():
         # Opposite overflowing tile sums may cancel to NaN. The solver
@@ -295,7 +292,7 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
         with np.errstate(over="ignore", invalid="ignore"):
             return _host_moments(parts, cross, device_reduced)
 
-    return solve, rhs, float(trace), direct_moments
+    return solve, cross, trace, direct_moments
 
 
 @cache
@@ -596,12 +593,12 @@ def ridge_cg_system(X, Y, penalties, *, dual=False, x_offset=None, y_offset=None
     dual systems. For dual refinement, project accepted coordinates back into
     feature space using the original high-precision design.
     """
-    if not sketch_rank:
-        from .ridge_aot import single_system
+    from .ridge_aot import single_system
 
-        system = single_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations)
-        if system is not None:
-            return system
+    options = {"sketch_rank": sketch_rank} if sketch_rank else {}
+    system = single_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations, **options)
+    if system is not None:
+        return system
     if runtime_ready is not None and not runtime_ready():
         return None, None
     return _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations,

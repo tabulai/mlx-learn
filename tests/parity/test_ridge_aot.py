@@ -8,6 +8,13 @@ from mlxlearn import gpu_available
 from mlxlearn._kernels import ridge_aot
 
 
+def test_stale_editable_extension_declines_before_device_setup(monkeypatch):
+    from mlxlearn import _kernels
+
+    monkeypatch.setattr(_kernels, "_ridge_metal_native", object(), raising=False)
+    assert ridge_aot._runtime.__wrapped__() is None
+
+
 @pytest.mark.parametrize("dual", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_precompiled_system_and_reused_rhs(dual, dtype):
@@ -75,6 +82,48 @@ def test_public_ridge_refines_native_solution_and_can_decline(monkeypatch):
     for model in (fit, fallback):
         assert model.execution_backend_ == "mlx"
         np.testing.assert_allclose(model.coef_, expected, atol=3e-10, rtol=2e-8)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_compressed_metal_refinement_recovers_within_block_dynamic_range(monkeypatch, dual):
+    if not ridge_aot.installed() or not gpu_available():
+        pytest.skip("Precompiled Ridge Metal library unavailable")
+    from mlxlearn import config_context
+    from mlxlearn.linear_model import Ridge
+
+    rng = np.random.default_rng(175)
+    side, depth = 516, 4161  # A four-column tail in the final 32-lane group.
+    x = rng.normal(size=(side, depth) if dual else (depth, side)).astype(np.float32)
+    # In both orientations put a narrow and a wide coordinate in each block.
+    # Their amplitudes differ by more than can be represented by one shared scale.
+    if dual:
+        x[1::32] *= .00003
+        x[2::32] *= 4
+    else:
+        x[:, 1::32] *= .00003
+        x[:, 2::32] *= 4
+    y = rng.normal(size=len(x)).astype(np.float32)
+    alpha = 40.
+    seen = []
+    original = ridge_aot.single_system
+
+    def check(*args, **kwargs):
+        found = original(*args, **kwargs)
+        seen.append(found is not None)
+        return found
+
+    monkeypatch.setattr(ridge_aot, "single_system", check)
+    with config_context(device="gpu"):
+        fit = Ridge(alpha=alpha).fit(x, y)
+    assert seen == [True]
+    a = x.astype(np.float64) - x.mean(axis=0, dtype=np.float64)
+    target = y.astype(np.float64) - y.mean(dtype=np.float64)
+    g = a @ a.T if dual else a.T @ a
+    g.flat[::len(g)+1] += alpha
+    expected = linalg.solve(g, target if dual else a.T @ target, assume_a="pos")
+    if dual:
+        expected = a.T @ expected
+    assert np.linalg.norm(fit.coef_ - expected) <= 1.05e-5*np.linalg.norm(expected)
 
 
 def test_auto_fit_can_use_cpu_when_native_and_mlx_are_unavailable(monkeypatch):

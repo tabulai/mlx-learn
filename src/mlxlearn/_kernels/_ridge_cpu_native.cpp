@@ -55,41 +55,66 @@ inline float64x2_t features(const T* row, const double* offset, size_t j) {
 
 enum class Product { Sum, Gradient, Forward };
 
+// Four neighboring rows can share the offsets, coefficient loads and partial
+// sums. This matters once a single feature vector occupies much of L1 cache.
+// Rows contribute to each feature in the same order for either group size.
+template <typename T, Product Op, bool Center, size_t Rows>
+inline void reduce_rows(const Job& job, size_t first, double* sum) {
+    const size_t d = job.d;
+    const T* rows = static_cast<const T*>(job.x) + first*d;
+    double scales[Rows];
+    for (size_t h=0; h<Rows; ++h) scales[h] = job.weight ? job.weight[first+h] : 1.;
+    if constexpr (Op != Product::Sum) {
+        float64x2_t dots[Rows][4]{};
+        size_t j=0;
+        for (; j+7<d; j+=8) {
+            for (size_t q=0; q<4; ++q) {
+                const size_t col = j+2*q;
+                auto coef = vld1q_f64(job.coef+col);
+                for (size_t h=0; h<Rows; ++h) {
+                    auto value = features<T,Center>(rows+h*d, job.xoff, col);
+                    dots[h][q] = vfmaq_f64(dots[h][q], value, coef);
+                }
+            }
+        }
+        for (size_t h=0; h<Rows; ++h) {
+            const auto* s = dots[h];
+            double fitted = vaddvq_f64(vaddq_f64(vaddq_f64(s[0],s[1]),vaddq_f64(s[2],s[3])));
+            for (size_t k=j; k<d; ++k) {
+                fitted += (double(rows[h*d+k]) - (Center ? job.xoff[k] : 0.))*job.coef[k];
+            }
+            if constexpr (Op == Product::Forward) job.partial[first+h] = scales[h]*fitted;
+            else scales[h] *= (job.y ? job.y[first+h]-job.yoff : 0.) - fitted;
+        }
+    }
+    if constexpr (Op != Product::Forward) {
+        size_t j=0;
+        for (; j+1<d; j+=2) {
+            auto total = vld1q_f64(sum+j);
+            for (size_t h=0; h<Rows; ++h) {
+                total = vfmaq_n_f64(total, features<T,Center>(rows+h*d, job.xoff, j), scales[h]);
+            }
+            vst1q_f64(sum+j, total);
+        }
+        for (; j<d; ++j) {
+            for (size_t h=0; h<Rows; ++h) {
+                sum[j] += scales[h]*(double(rows[h*d+j]) - (Center ? job.xoff[j] : 0.));
+            }
+        }
+    }
+}
+
 template <typename T, Product Op, bool Center>
 void accumulate(void* context, size_t part) {
     const auto& job = *static_cast<const Job*>(context);
-    const size_t d = job.d;
-    // Fixed contiguous row groups keep the order independent of GCD scheduling.
-    const size_t begin = (job.n / job.parts)*part + std::min(part,job.n % job.parts);
-    const size_t end = begin + job.n/job.parts + (part < job.n % job.parts);
+    size_t row = (job.n/job.parts)*part + std::min(part,job.n%job.parts);
+    const size_t end = row + job.n/job.parts + (part < job.n%job.parts);
     double* sum = job.partial;
-    if constexpr (Op != Product::Forward) sum += part*d;
-    for (size_t i = begin; i < end; ++i) {
-        const T* row = static_cast<const T*>(job.x) + i*d;
-        double scale = job.weight ? job.weight[i] : 1.;
-        if constexpr (Op != Product::Sum) {
-            float64x2_t s0{}, s1{}, s2{}, s3{};
-            size_t j = 0;
-            for (; j+7 < d; j+=8) {
-                s0 = vfmaq_f64(s0, features<T,Center>(row,job.xoff,j), vld1q_f64(job.coef+j));
-                s1 = vfmaq_f64(s1, features<T,Center>(row,job.xoff,j+2), vld1q_f64(job.coef+j+2));
-                s2 = vfmaq_f64(s2, features<T,Center>(row,job.xoff,j+4), vld1q_f64(job.coef+j+4));
-                s3 = vfmaq_f64(s3, features<T,Center>(row,job.xoff,j+6), vld1q_f64(job.coef+j+6));
-            }
-            double fitted = vaddvq_f64(vaddq_f64(vaddq_f64(s0,s1),vaddq_f64(s2,s3)));
-            for (; j < d; ++j) fitted += (double(row[j]) - (Center ? job.xoff[j] : 0.))*job.coef[j];
-            if constexpr (Op == Product::Forward) {
-                job.partial[i] = scale * fitted;
-                continue;
-            }
-            scale *= (job.y ? job.y[i]-job.yoff : 0.) - fitted;
-        }
-        size_t j = 0;
-        for (; j+1 < d; j+=2) {
-            vst1q_f64(sum+j, vfmaq_n_f64(vld1q_f64(sum+j), features<T,Center>(row,job.xoff,j), scale));
-        }
-        for (; j < d; ++j) sum[j] += scale*(double(row[j]) - (Center ? job.xoff[j] : 0.));
+    if constexpr (Op != Product::Forward) sum += part*job.d;
+    if (job.d >= 4096 || (sizeof(T)==4 && Op==Product::Gradient && job.d>=512)) {
+        for (; row+4<=end; row+=4) reduce_rows<T,Op,Center,4>(job,row,sum);
     }
+    for (; row<end; ++row) reduce_rows<T,Op,Center,1>(job,row,sum);
 }
 
 template <typename T>

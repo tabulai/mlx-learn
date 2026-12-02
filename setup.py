@@ -131,15 +131,18 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             optional=True,
         )
     )
-    extensions.append(Extension(_RIDGE_LIBRARY, sources=[str(_KERNELS / "_ridge_single.metal")]))
+    extensions.append(Extension(
+        _RIDGE_LIBRARY,
+        sources=[str(_KERNELS / "_ridge_single.metal"), str(_KERNELS / "_ridge_sketch.metal")],
+    ))
     extensions.append(
         Extension(
             "mlxlearn._kernels._ridge_metal_native",
             [str(_KERNELS / "_ridge_metal_native.mm")],
-            depends=[str(_KERNELS / "_ridge_pipeline.h")],
+            depends=[str(_KERNELS / "_ridge_pipeline.h"), str(_KERNELS / "_ridge_sketch_factor.h")],
             language="c++",
             extra_compile_args=["-std=c++17", "-fobjc-arc"],
-            extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
+            extra_link_args=["-framework", "Foundation", "-framework", "Metal", "-framework", "Accelerate"],
             optional=True,
         )
     )

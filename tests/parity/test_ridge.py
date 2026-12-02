@@ -465,6 +465,25 @@ def test_native_forward_adjoint_and_finite_validation(rng, dtype):
     assert not checked_dense_arrays(X, y)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_wide_host_reductions_preserve_row_and_simd_tails(rng, dtype):
+    pytest.importorskip("mlxlearn._kernels._ridge_cpu_native")
+    from mlxlearn._kernels.ridge_host import adjoint_product, forward_product, single_gradient
+
+    x = rng.normal(size=(133, 4099)).astype(dtype)
+    offset = x.mean(axis=0, dtype=np.float64)
+    centered = x.astype(np.float64) - offset
+    b = rng.normal(size=(x.shape[1], 1))
+    y = rng.normal(size=(len(x), 1))
+    weight = rng.uniform(0.2, 1.0, size=(len(x), 1))
+    weight[::7] = 0.
+    expected = centered @ b
+    gradient = single_gradient(x, y, b, offset, 0.5, weight)
+    np.testing.assert_allclose(gradient, centered.T @ (weight * (y - 0.5 - expected)), atol=2e-10)
+    np.testing.assert_allclose(forward_product(x, b, offset, weight), weight * expected, atol=2e-12)
+    np.testing.assert_allclose(adjoint_product(x, y, offset, weight), centered.T @ (weight * y), atol=2e-12)
+
+
 def test_metal_wide_hessian_vector_product_on_tail_tiles(rng):
     if not gpu_available():
         pytest.skip("Metal unavailable")

@@ -65,7 +65,8 @@ def _shifted_step():
 def shifted_gram_solver(gram, alpha, iterations):
     """Return an approximate inverse for a block of right-hand sides.
 
-    Inputs and results of the returned function are host double precision.
+    The initial cross moment can stay on Metal. Corrections and returned
+    coefficients use host double precision.
     Normalizing each right-hand side before narrowing preserves corrections
     that are too small to represent in the units of the original system.
     """
@@ -81,15 +82,20 @@ def shifted_gram_solver(gram, alpha, iterations):
     size = mx.array([side], dtype=mx.uint32)
 
     def solve(rhs, *, steps=iterations):
-        scale = np.max(np.abs(rhs), axis=0)
-        # A binary32 cross moment can overflow on finite double inputs.
-        # Let the existing candidate check send it to the host solver.
-        if not np.isfinite(scale).all():
-            return np.full_like(rhs, np.nan)
-        scale = np.where(scale > 0, scale, 1)
-        with mx.stream(mx.gpu), np.errstate(under="ignore", over="ignore"):
-            normalized = np.ascontiguousarray((rhs / scale).T, dtype=np.float32)
-            residual = mx.array(normalized)
+        with mx.stream(mx.gpu), np.errstate(under="ignore", over="ignore", invalid="ignore"):
+            if isinstance(rhs, mx.array):
+                # Keep the initial cross moment in the same command stream as
+                # the iterations. A nonfinite scale propagates to the returned
+                # candidate and the host independently recomputes the fit.
+                scale = mx.max(mx.abs(rhs), axis=0)
+                scale = mx.where(scale == 0, 1, scale)
+                residual = mx.contiguous((rhs / scale).T)
+            else:
+                scale = np.max(np.abs(rhs), axis=0)
+                if not np.isfinite(scale).all():
+                    return np.full_like(rhs, np.nan)
+                scale = np.where(scale > 0, scale, 1)
+                residual = mx.array(np.ascontiguousarray((rhs / scale).T, dtype=np.float32))
             solution = mx.zeros_like(residual)
             direction = residual * invdiag
             rr = mx.sum(residual * direction, axis=1)
@@ -99,9 +105,12 @@ def shifted_gram_solver(gram, alpha, iterations):
                 solution, residual, direction, rr = _shifted_step()(
                     inputs=[solution, residual, direction, product, invdiag, shifts, rr, stop, size],
                     grid=(256*k, 1, 1), threadgroup=(256, 1, 1),
-                    output_shapes=[normalized.shape] * 3 + [(k,)],
+                    output_shapes=[residual.shape] * 3 + [(k,)],
                     output_dtypes=[mx.float32] * 4, stream=mx.gpu,
                 )
+            if isinstance(scale, mx.array):
+                mx.eval(solution, scale)
+                scale = np.asarray(scale)
             return np.asarray(solution, dtype=np.float64).T * scale
 
     return solve

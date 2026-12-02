@@ -42,14 +42,38 @@ inline float read_x(device const uint *x, uint i, uint2 mean, bool center) {
 
 // Shape is (samples, features, center, weighted). Both pack variants write a
 // matrix whose rows are contiguous for all later normal-matrix products.
-#define PACK_ARGS device const uint *x [[buffer(0)]], device const uint2 *mean [[buffer(1)]], \
+#define PACK_ARGS(Storage) device const uint *x [[buffer(0)]], device const uint2 *mean [[buffer(1)]], \
     device const float *weight [[buffer(2)]], device const float *y [[buffer(3)]], \
-    device float *design [[buffer(4)]], device float2 *moments [[buffer(5)]], \
+    device Storage *design [[buffer(4)]], device float2 *moments [[buffer(5)]], \
     constant uint4 &s [[buffer(6)]], uint tid [[thread_index_in_threadgroup]], uint2 block [[threadgroup_position_in_grid]]
 
-template<bool Wide>
+template<typename Storage>
+inline void store_design(device Storage* dest, uint rows, uint columns, uint i, uint j, float value) {
+    dest[i*columns+j]=Storage(value);
+}
+
+// A lane group shares one scale. The appended scales preserve small and
+// large rows independently; both moments above and host residuals use the
+// original precision, so rounding here affects the iterative inverse only.
+inline void store_design(device short* dest, uint rows, uint columns, uint i, uint j, float value) {
+    float unit=simd_max(abs(value))/32767.f;
+    float quantized=(unit>0 && isfinite(unit))?rint(value/unit):0.f;
+    dest[i*columns+j]=short(clamp(quantized,-32767.f,32767.f));
+    if(j%32==0) {
+        device float* scales=reinterpret_cast<device float*>(dest+rows*columns);
+        scales[i*((columns+31)/32)+j/32]=unit;
+    }
+}
+
+// Preserve an overflow in the reported trace, including when an unsampled
+// row was the only value outside the binary16 range.
+template<typename Storage>
+inline bool packable(device Storage*, float value) { return true; }
+inline bool packable(device half*, float value) { return abs(value) <= 65504.f; }
+
+template<bool Wide, typename Storage>
 inline void pack_rows(device const uint *x, device const uint2 *mean, device const float *weight,
-                      device const float *y,device float *design,device float2 *moments,uint4 s,uint tid,uint2 block) {
+                      device const float *y,device Storage *design,device float2 *moments,uint4 s,uint tid,uint2 block) {
     uint j=block.x*128+tid;
     if(j>=s.y) return;
     uint2 off=s.z?mean[j]:uint2(0);
@@ -58,15 +82,16 @@ inline void pack_rows(device const uint *x, device const uint2 *mean, device con
         uint at=i*s.y+j;
         float a=read_x<Wide>(x,at,off,s.z);
         if(s.w) a*=weight[i];
-        design[at]=a;
+        store_design(design,s.x,s.y,i,j,a);
         m=fma(float2(a),float2(a,y[i]),m);
+        if (!packable(design,a)) m.x=INFINITY;
     }
     moments[block.y*s.y+j]=m;
 }
 
-template<bool Wide>
+template<bool Wide, typename Storage>
 inline void pack_cols(device const uint *x, device const uint2 *mean, device const float *weight,
-                      device float *design,device float2 *moments,uint4 s,uint tid,uint2 block,
+                      device Storage *design,device float2 *moments,uint4 s,uint tid,uint2 block,
                       threadgroup float (&tile)[32][65]) {
     uint lane=tid%32,group=tid/32,row0=32*block.y,col0=64*block.x;
     for(uint i=group;i<32;i+=8) {
@@ -89,15 +114,21 @@ inline void pack_cols(device const uint *x, device const uint2 *mean, device con
     uint row=row0+lane;
     for(uint j=group;j<64;j+=8) {
         uint col=col0+j;
-        if(row<s.x && col<s.y) design[col*s.x+row]=tile[lane][j];
+        if(row<s.x && col<s.y) store_design(design,s.y,s.x,col,row,tile[lane][j]);
     }
 }
 
 #define PACK(NAME,WIDE) \
-kernel void ridge_rows_##NAME(PACK_ARGS) { pack_rows<WIDE>(x,mean,weight,y,design,moments,s,tid,block); } \
-kernel void ridge_cols_##NAME(PACK_ARGS) { threadgroup float tile[32][65]; pack_cols<WIDE>(x,mean,weight,design,moments,s,tid,block,tile); }
+kernel void ridge_rows_##NAME(PACK_ARGS(float)) { pack_rows<WIDE>(x,mean,weight,y,design,moments,s,tid,block); } \
+kernel void ridge_cols_##NAME(PACK_ARGS(float)) { threadgroup float tile[32][65]; pack_cols<WIDE>(x,mean,weight,design,moments,s,tid,block,tile); }
+kernel void ridge_sketch_rows_f32(PACK_ARGS(half)) { pack_rows<false>(x,mean,weight,y,design,moments,s,tid,block); }
+kernel void ridge_sketch_rows_f64(PACK_ARGS(half)) { pack_rows<true>(x,mean,weight,y,design,moments,s,tid,block); }
 PACK(f32,false)
 PACK(f64,true)
+kernel void ridge_rows_i16(PACK_ARGS(short)) { pack_rows<false>(x,mean,weight,y,design,moments,s,tid,block); }
+kernel void ridge_cols_i16(PACK_ARGS(short)) {
+    threadgroup float tile[32][65]; pack_cols<false>(x,mean,weight,design,moments,s,tid,block,tile);
+}
 
 // cfg = (side, row panels, dual); one feature per thread.
 kernel void ridge_moments(device const float2 *part [[buffer(0)]], device const float *y [[buffer(1)]],
@@ -147,7 +178,7 @@ kernel void ridge_init(device const float *rhs [[buffer(0)]],device const float 
 // Each row's data remain in registers through both halves of A.T @ A @ p.
 // Fixed register bounds, chosen for the feature width, let one pipeline serve
 // many shapes with no runtime Metal compilation or function specialization.
-template<uint Tiles,uint Threads,uint Rows>
+template<uint Tiles,uint Threads,uint Rows,bool Compact=false>
 inline void hvp(device const float4 *a,device const float4 *p,device float4 *part,uint2 s,
                 uint t,uint block, threadgroup float *scratch) {
     uint width=s.y/4;
@@ -158,7 +189,16 @@ inline void hvp(device const float4 *a,device const float4 *p,device float4 *par
         float dotp=0;
         for(uint q=0;q<Tiles;++q) {
             uint j=t+q*Threads;
-            row[q]=j<width?a[i*width+j]:float4(0);
+            row[q]=0;
+            if(j<width) {
+                if(Compact) {
+                    device const short4* values=reinterpret_cast<device const short4*>(a);
+                    device const float* scales=reinterpret_cast<device const float*>(values+s.x*width);
+                    row[q]=float4(values[i*width+j])*scales[i*((s.y+31)/32)+j/8];
+                } else {
+                    row[q]=a[i*width+j];
+                }
+            }
             if(j<width) dotp+=dot(row[q],p[j]);
         }
         dotp=simd_sum(dotp);
@@ -174,17 +214,20 @@ inline void hvp(device const float4 *a,device const float4 *p,device float4 *par
         if(j<width) part[block*width+j]=acc[q];
     }
 }
-#define HVP(NAME,TILES,THREADS,ROWS) \
+#define HVP(NAME,TILES,THREADS,ROWS,COMPACT) \
 kernel void ridge_hvp_##NAME(device const float4*a [[buffer(0)]], device const float4*p [[buffer(1)]], \
         device float4*part [[buffer(2)]],constant uint2&s [[buffer(3)]],uint t [[thread_index_in_threadgroup]], \
         uint block [[threadgroup_position_in_grid]]) { threadgroup float scratch[THREADS/32]; \
-        hvp<TILES,THREADS,ROWS>(a,p,part,s,t,block,scratch); }
-HVP(512,1,128,16)
-HVP(1024,2,128,16)
-HVP(2048,4,128,32)
-HVP(4096,8,128,32)
-HVP(8192,8,256,64)
-HVP(16384,16,256,64)
+        hvp<TILES,THREADS,ROWS,COMPACT>(a,p,part,s,t,block,scratch); }
+HVP(512,1,128,16,false)
+HVP(1024,2,128,16,false)
+HVP(2048,4,128,32,false)
+HVP(4096,8,128,32,false)
+HVP(8192,8,256,64,false)
+HVP(16384,16,256,64,false)
+HVP(i16_1024,2,128,16,true)
+HVP(i16_2048,4,128,32,true)
+HVP(i16_4096,8,128,32,true)
 
 // A tile covers 32 consecutive features and 32 panel partials.
 kernel void ridge_reduce_chunks(device const float *part [[buffer(0)]],device float *down [[buffer(1)]],

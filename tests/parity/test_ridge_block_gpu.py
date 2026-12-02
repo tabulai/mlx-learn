@@ -110,3 +110,37 @@ def test_overflowing_block_moments_fall_back_to_double(x_scale, alpha, mixed_sig
         expected[:, 0] = 0
     assert model.execution_backend_ == "cpu"
     np.testing.assert_allclose(model.coef_, expected, rtol=1e-8, atol=1e-10 * coef)
+
+
+def test_resident_cross_moment_preserves_target_scales():
+    if not gpu_available():
+        pytest.skip("Metal unavailable")
+    import mlx.core as mx
+
+    from mlxlearn._kernels.ridge_gram_fast import shifted_gram_solver
+
+    # Each column is normalized separately. Both the original Metal RHS
+    # and double-precision host corrections must preserve its units.
+    rng = np.random.default_rng(315)
+    diagonal = np.linspace(1, 3, 129, dtype=np.float32)
+    shifts = np.geomspace(0.1, 20, 9)
+    unit = np.geomspace(1e-28, 1e28, len(shifts))
+    rhs = np.ascontiguousarray(rng.normal(size=(129, len(shifts))) * unit, dtype=np.float32)
+    rhs[:, 0] = 0
+    expected = rhs / (diagonal[:, None] + shifts)
+    with mx.stream(mx.gpu):
+        solve = shifted_gram_solver(mx.diag(mx.array(diagonal)), shifts, 4)
+        from_device = solve(mx.array(rhs))
+        from_host = solve(rhs.astype(np.float64))
+    for solution in (from_device, from_host):
+        np.testing.assert_allclose(solution / unit, expected / unit, rtol=3e-6, atol=1e-7)
+
+
+def test_block_gram_partial_depth_stays_within_direct_fallback_budget():
+    from mlxlearn._kernels.ridge_gram import _gram_layout, ridge_gram_depth
+
+    for n, d, dual in [(8193, 2049, False), (1024, 32769, True), (512, 4095, True)]:
+        extent, depth, _, span, parts = _gram_layout(n, d, dual, block_solve=True)
+        reduction = parts if depth >= 32768 and extent <= 1024 else 0
+        assert min(depth, span) + reduction <= ridge_gram_depth(n, d, dual=dual)
+        assert extent**2 * 4 * parts <= 64 * 1024**2

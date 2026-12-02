@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "_ridge_sketch_factor.h"
 
 namespace {
 using Buf = id<MTLBuffer>;
@@ -47,6 +48,37 @@ struct ReleaseGIL {
     ~ReleaseGIL() { PyEval_RestoreThread(state); }
 };
 
+// Open the device during the host's first validation/centering pass. The
+// worker touches no Python objects. Synchronous callers share the same open.
+static id<MTLDevice> first_device;
+static NSException *device_exception;
+
+dispatch_group_t opening_device() {
+    static dispatch_group_t group;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                @try {
+                    // On a single-GPU Mac the sole device is also the default.
+                    // Enumeration avoids the extra default-device lookup.
+                    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+                    first_device = devices.count == 1 && devices.firstObject.hasUnifiedMemory
+                        ? devices.firstObject : MTLCreateSystemDefaultDevice();
+                }
+                @catch(NSException *error) { device_exception = error; }
+            }
+        });
+    });
+    return group;
+}
+
+PyObject *prepare_device(PyObject*, PyObject*) {
+    opening_device();
+    Py_RETURN_NONE;
+}
+
 struct Library {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
@@ -70,8 +102,15 @@ std::shared_ptr<Library> library(const char *path) {
     static std::string key;
     static std::shared_ptr<Library> cached;
     if (cached && key==path) return cached;
+    {
+        ReleaseGIL released;
+        dispatch_group_wait(opening_device(), DISPATCH_TIME_FOREVER);
+    }
+    // A second fit can fill the cache while this thread waits for the device.
+    if (cached && key==path) return cached;
+    if (device_exception) @throw device_exception;
     auto result=std::make_shared<Library>();
-    result->dev=MTLCreateSystemDefaultDevice();
+    result->dev=first_device;
     if (!result->dev || !result->dev.hasUnifiedMemory) throw Unavailable{};
     NSString *name=[NSString stringWithUTF8String:path];
     if (!name) throw Unavailable{};
@@ -236,22 +275,29 @@ struct Session {
     float alpha;
     Pipe hvp,product,update,init,reduction=nil;
     Buf design,diag,inv,parts,x,r,p,hp,meta,chunks=nil;
+    Buf basis=nil, projection=nil, preconditioned=nil;
+
+    Pipe project=nil, apply_sketch=nil, direction=nil, step=nil;
+    uint32_t rank=0;
     std::mutex lock;
     bool reusable=false,finished=false;
     ~Session() { if(reusable && finished) design_cache.put(design); }
-    Session(std::shared_ptr<Library> library,uint32_t n_,uint32_t d_,bool dual_,float alpha_)
+    Session(std::shared_ptr<Library> library,uint32_t n_,uint32_t d_,bool dual_,float alpha_,
+            bool sketched=false,bool compressed=false)
       : lib(std::move(library)),n(n_),d(d_),side(dual_?n:d),depth(dual_?d:n),dual(dual_),alpha(alpha_) {
         uint32_t width=512;
         while (width<side) width*=2;
         threads=width<=4096 ? 128 : 256;
         const uint32_t rows=width<=1024 ? 16 : (width<=4096 ? 32 : 64);
         blocks=(depth+rows-1)/rows;
-        hvp=lib->pipeline([NSString stringWithFormat:@"ridge_hvp_%u",width]);
+        NSString *hvp_name=sketched ? @"ridge_sketch_hvp_%u" : (compressed ? @"ridge_hvp_i16_%u" : @"ridge_hvp_%u");
+        hvp=lib->pipeline([NSString stringWithFormat:hvp_name,width]);
         product=lib->pipeline(@"ridge_product");
         update=lib->pipeline(@"ridge_update");
         init=lib->pipeline(@"ridge_init");
         auto dev=lib->dev;
-        size_t bytes=size_t(n)*d*4;
+        size_t bytes=compressed ? size_t(n)*d*2+size_t(depth)*((side+31)/32)*sizeof(float)
+                                : size_t(n)*d*(sketched?2:4);
         design=design_cache.take(dev,bytes,reusable);
         if(!design) design=buffer(dev,bytes);
         diag=buffer(dev,side*4); inv=buffer(dev,side*4);
@@ -265,9 +311,54 @@ struct Session {
         x=buffer(dev,side*4,true); meta=buffer(dev,16,true);
         r=buffer(dev,side*4); p=buffer(dev,side*4); hp=buffer(dev,side*4);
     }
+    void configure_sketch(uint32_t count) {
+        rank = count;
+        project = lib->pipeline(@"ridge_sketch_project");
+        apply_sketch = lib->pipeline(@"ridge_sketch_apply");
+        direction = lib->pipeline(@"ridge_sketch_direction");
+        step = lib->pipeline(@"ridge_sketch_step");
+        basis = buffer(lib->dev,size_t(rank)*side*sizeof(float),true);
+        projection = buffer(lib->dev, rank * sizeof(float));
+        preconditioned = buffer(lib->dev, side * sizeof(float));
+    }
+    Buf gram_columns(Encoder e, Buf columns) {
+        auto gather = lib->pipeline(@"ridge_sketch_gather");
+        auto cross_product = lib->pipeline(@"ridge_sketch_cross");
+        auto reduce = lib->pipeline(@"ridge_sketch_cross_sum");
+        // Sample groups of eight consecutive rows for the 8x8 matrix tile.
+        uint32_t stride = std::max(1u, n / 4096);
+        uint32_t sample = (n / stride) / 8 * 8;
+        uint32_t panels = (sample + 511) / 512;
+        const uint32_t shape[] = {sample, side, rank, stride};
+        const uint32_t flat[] = {side * rank, panels};
+        auto landmarks = buffer(lib->dev, size_t(sample) * rank * sizeof(uint16_t));
+        auto partial = buffer(lib->dev, size_t(panels) * side * rank * sizeof(float));
+        auto cross = buffer(lib->dev, size_t(side) * rank * sizeof(float), true);
+        bind(e,design,0); bind(e,columns,1); bind(e,landmarks,2); constant(e,shape,3);
+        groups(e,gather,(size_t(sample)*rank+255)/256,1,256);
+        bind(e,design,0); bind(e,landmarks,1); bind(e,partial,2); constant(e,shape,3);
+        if (cross_product.maxTotalThreadsPerThreadgroup<128) throw Unsupported{};
+        [e setComputePipelineState:cross_product];
+        [e dispatchThreadgroups:MTLSizeMake(side/32,rank/32,panels)
+            threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        bind(e,partial,0); bind(e,cross,1); constant(e,flat,2);
+        groups(e,reduce,(size_t(side)*rank+255)/256,1,256);
+        return cross;
+    }
+    void sketch_direction(Encoder e, bool first) {
+        bind(e,basis,0); bind(e,r,1); bind(e,projection,2); constant(e,side,3);
+        groups(e,project,rank,1,256);
+        const uint32_t shape[] = {rank,side};
+        bind(e,basis,0); bind(e,projection,1); bind(e,r,2); bind(e,preconditioned,3); constant(e,shape,4);
+        groups(e,apply_sketch,(side+127)/128,1,128);
+        const uint32_t cfg[] = {side,uint32_t(first)};
+        bind(e,r,0); bind(e,preconditioned,1); bind(e,p,2); bind(e,meta,3); constant(e,cfg,4);
+        groups(e,direction,1,1,256);
+    }
     void iterations(Encoder e,Buf rhs,int steps) {
         bind(e,rhs,0);bind(e,inv,1);bind(e,diag,2);bind(e,x,3);bind(e,r,4);bind(e,p,5);bind(e,meta,6);
         constant(e,side,7); groups(e,init,1,1,256);
+        if (basis) sketch_direction(e,true);
         const uint32_t dim[]={depth,side}, work[]={side,blocks}, reduced[]={side,(blocks+31)/32};
         for(int it=0;it<steps;++it) {
             bind(e,design,0);bind(e,p,1);bind(e,parts,2);constant(e,dim,3);
@@ -281,8 +372,15 @@ struct Session {
             }
             bind(e,p,1);bind(e,hp,2);constant(e,alpha,4);
             groups(e,product,(side+127)/128,1,128);
-            bind(e,x,0);bind(e,r,1);bind(e,p,2);bind(e,hp,3);bind(e,inv,4);bind(e,meta,5);constant(e,side,6);
-            groups(e,update,1,1,256);
+            bind(e,x,0);bind(e,r,1);bind(e,p,2);bind(e,hp,3);
+            if (basis) {
+                bind(e,meta,4);constant(e,side,5);
+                groups(e,step,1,1,256);
+                if (it + 1 < steps) sketch_direction(e,false);
+            } else {
+                bind(e,inv,4);bind(e,meta,5);constant(e,side,6);
+                groups(e,update,1,1,256);
+            }
         }
     }
     PyObject *output() const {
@@ -322,9 +420,9 @@ template<class F> PyObject *metal_call(F &&fn) {
 }
 
 PyObject *cg_start(PyObject*,PyObject *args) {
-    PyObject *xo,*yo,*off,*yoff,*weight;
+    PyObject *xo,*yo,*off,*yoff,*weight,*basis=Py_None;
     int dual,steps; double penalty;const char *path;
-    if(!PyArg_ParseTuple(args,"OOOOOpdis",&xo,&yo,&off,&yoff,&weight,&dual,&penalty,&steps,&path)) return nullptr;
+    if(!PyArg_ParseTuple(args,"OOOOOpdis|O",&xo,&yo,&off,&yoff,&weight,&dual,&penalty,&steps,&path,&basis)) return nullptr;
     return metal_call([&]() -> PyObject* {
         reap_inputs();
         View xx,yy,mx,my,root;
@@ -342,10 +440,28 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         if(weight!=Py_None) root.vector(weight,n,true);
         auto library_ref=library(path);
         const bool wide=xx.b.itemsize==8;
+        const bool compressed=!wide && basis==Py_None && weight==Py_None &&
+                              side>512 && side<=4096 && std::max(n,d)>=2*side;
         NSString *pack_name=dual ? (wide?@"ridge_cols_f64":@"ridge_cols_f32")
                                  : (wide?@"ridge_rows_f64":@"ridge_rows_f32");
+        if (basis != Py_None) pack_name=wide?@"ridge_sketch_rows_f64":@"ridge_sketch_rows_f32";
+        if(compressed) pack_name=dual?@"ridge_cols_i16":@"ridge_rows_i16";
         Pipe pack=library_ref->pipeline(pack_name), moments=library_ref->pipeline(@"ridge_moments");
-        auto sess=std::make_unique<Session>(library_ref,uint32_t(n),uint32_t(d),bool(dual),float(penalty));
+        auto sess=std::make_unique<Session>(library_ref,uint32_t(n),uint32_t(d),bool(dual),float(penalty),
+                                            basis!=Py_None,compressed);
+        Buf columns=nil;
+        if (basis != Py_None) {
+            if (dual || n%8 || side%32 || side>4096 || n>131072 || !PyBytes_Check(basis)) throw Unsupported{};
+            const Py_ssize_t bytes=PyBytes_GET_SIZE(basis);
+            if (bytes<=0 || bytes>512*4 || bytes%(32*4)) throw Unsupported{};
+            uint32_t rank=uint32_t(bytes/4);
+            if (rank>side) throw Unsupported{};
+            columns=buffer(library_ref->dev,bytes,true);
+            std::memcpy(columns.contents,PyBytes_AS_STRING(basis),bytes);
+            const auto* indices=static_cast<const uint32_t*>(columns.contents);
+            for (uint32_t i=0;i<rank;++i) if (indices[i]>=d) throw Unsupported{};
+            sess->configure_sketch(rank);
+        }
         auto dev=library_ref->dev;
         auto input=input_buffer(dev,xx);
         Buf mean=buffer(dev,mx.b.obj?d*8:8,true);
@@ -382,8 +498,17 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         uint32_t cfg[]={uint32_t(side),panel_count,uint32_t(dual),0};
         bind(e,partial,0);bind(e,target,1);bind(e,rhs,2);bind(e,sess->inv,3);bind(e,sess->diag,4);
         constant(e,cfg,5);constant(e,sess->alpha,6);groups(e,moments,(side+127)/128,1,128);
+        if (columns) {
+            auto cross=sess->gram_columns(e,columns);
+            [e endEncoding];finish(cb,input.wrapped?&xx:nullptr);
+            if (!ridge_sketch_factor(static_cast<float*>(cross.contents),
+                    static_cast<const uint32_t*>(columns.contents),sess->side,sess->rank,
+                    sess->alpha/std::max(1u,sess->n/4096),static_cast<float*>(sess->basis.contents))) throw Unsupported{};
+            cb=[library_ref->queue commandBuffer]; e=[cb computeCommandEncoder];
+            if (!e) throw Unavailable{};
+        }
         sess->iterations(e,rhs,steps);
-        [e endEncoding];finish(cb,input.wrapped?&xx:nullptr);
+        [e endEncoding];finish(cb,!columns && input.wrapped?&xx:nullptr);
         sess->finished=true;
         const float *meta=static_cast<const float*>(sess->meta.contents);
         PyObject *sol=sess->output();
@@ -420,6 +545,7 @@ PyObject *cg_solve(PyObject*,PyObject *args) {
 }
 
 PyMethodDef methods[]={
+    {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
     {"cg_start",cg_start,METH_VARARGS,"Form the Ridge design, initialize PCG and return a reusable session."},
     {"cg_solve",cg_solve,METH_VARARGS,"Solve a new right-hand side on the resident design."},
     {nullptr,nullptr,0,nullptr}

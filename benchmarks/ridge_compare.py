@@ -35,12 +35,17 @@ def worker(provider, source):
         if command[0] == "load":
             _, key, dtype, seed = command
             x, y, query, weights, alpha = inputs(WORKLOADS[key], dtype, seed)
+            routes = []
             response = True
         elif command[0] == "fit":
             model = estimator(alpha=alpha)
             start = perf_counter_ns()
             model.fit(x, y, sample_weight=weights)
             response = (perf_counter_ns() - start) / 1e6
+            routes.append((getattr(model, "execution_backend_", "sklearn"),
+                           getattr(model, "ridge_method_", "sklearn")))
+        elif command[0] == "routes":
+            response = routes
         else:
             pred = model.predict(query)
             response = [getattr(model, "ridge_method_", "sklearn"), pred.tolist()]
@@ -82,17 +87,20 @@ def measure(workers, key, dtype, seed, pairs, cold, rng, names=None):
             workers[name].call("fit")
     samples = []
     # Rotate within the block so every provider occupies each timing position
-    # once in three pairs. The leading provider changes across seeds/cases.
+    # once per full rotation. The leading provider changes across seeds/cases.
     for i in range(1 if cold else pairs):
-        order = names[i % 3:] + names[:i % 3]
+        pos = i % len(names)
+        order = names[pos:] + names[:pos]
         samples.append({name: workers[name].call("fit") for name in order})
-    methods, predictions = {}, {}
+    methods, predictions, routes = {}, {}, {}
     for name in names:
         methods[name], predictions[name] = workers[name].call("predict")
+        routes[name] = workers[name].call("routes")[0 if cold else 1:]
     gaps = {name: prediction_gap(predictions["stock"], predictions[name], key, dtype)
-            for name in ("current", "previous")}
+            for name in names if name != "stock"}
     gaps["current_vs_previous"] = prediction_gap(predictions["previous"], predictions["current"], key, dtype)
-    row = {"case": key, "dtype": dtype, "seed": seed, "samples_ms": samples, "method": methods, "prediction_gap": gaps}
+    row = {"case": key, "dtype": dtype, "seed": seed, "samples_ms": samples,
+           "method": methods, "routes": routes, "prediction_gap": gaps}
     if cold:
         row["setup_ms"] = {name: w.setup_ms for name, w in workers.items()}
     return row
@@ -100,7 +108,7 @@ def measure(workers, key, dtype, seed, pairs, cold, rng, names=None):
 
 def start_workers(stack, sources, rng, names=None):
     if names is None:
-        names = list(PROVIDERS)
+        names = list(sources)
         rng.shuffle(names)
     workers = {}
     for name in names:
@@ -109,7 +117,7 @@ def start_workers(stack, sources, rng, names=None):
     return workers
 
 
-def cold_orders(content, reverse):
+def cold_orders(content, reverse, providers=PROVIDERS):
     panel = json.loads(content)
     if panel.get("cold") is not True:
         raise ValueError("Expected a cold first-fit timing panel.")
@@ -119,7 +127,7 @@ def cold_orders(content, reverse):
         if key in orders or len(row["samples_ms"]) != 1:
             raise ValueError(f"Expected one first-fit sample per case, dtype and seed: {key}")
         creation, fit = list(row["setup_ms"]), list(row["samples_ms"][0])
-        if set(creation) != set(PROVIDERS) or set(fit) != set(PROVIDERS):
+        if set(creation) != set(providers) or set(fit) != set(providers):
             raise ValueError(f"Incomplete provider order for {key}")
         orders[key] = (creation[::-1], fit[::-1]) if reverse else (creation, fit)
     return orders
@@ -128,6 +136,7 @@ def cold_orders(content, reverse):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--previous-src", type=Path, help="Built baseline src/ or installed wheel directory")
+    cli.add_argument("--anchor-src", type=Path, help="Optional second historical build for regression comparisons")
     cli.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "src")
     cli.add_argument("--cases", nargs="+", choices=WORKLOADS, default=list(CASES))
     cli.add_argument("--dtypes", nargs="+", choices=["float32", "float64"], default=["float32", "float64"])
@@ -138,7 +147,7 @@ def main():
     cli.add_argument("--cold-order-from", type=Path, help="Replay worker creation and load/fit order from a saved cold panel.")
     cli.add_argument("--reverse-order", action="store_true", help="Reverse both orders from --cold-order-from.")
     cli.add_argument("--output", type=Path, default=Path("ridge-comparison.json"))
-    cli.add_argument("--worker", choices=PROVIDERS, help=argparse.SUPPRESS)
+    cli.add_argument("--worker", choices=(*PROVIDERS, "anchor"), help=argparse.SUPPRESS)
     args = cli.parse_args()
     if args.worker:
         worker(args.worker, args.source.resolve())
@@ -151,6 +160,11 @@ def main():
     if previous == current or not all((p/"mlxlearn").is_dir() for p in (previous, current)):
         cli.error("Source roots must be distinct and each must contain the mlxlearn package.")
     sources = {"stock": current, "previous": previous, "current": current}
+    if args.anchor_src is not None:
+        anchor = args.anchor_src.resolve()
+        if anchor in (previous, current) or not (anchor/"mlxlearn").is_dir():
+            cli.error("The anchor must be a separate built package.")
+        sources["anchor"] = anchor
     rows = []
     data = {"platform": platform.platform(), "python": sys.version.split()[0], "cold": args.cold,
                 "versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")}, "runs": rows}
@@ -160,7 +174,7 @@ def main():
             cli.error("Cold order replay requires --cold and an output distinct from the source panel.")
         try:
             content = args.cold_order_from.read_bytes()
-            orders = cold_orders(content, args.reverse_order)
+            orders = cold_orders(content, args.reverse_order, sources)
             for seed in range(args.seed, args.seed + args.rounds):
                 for key in args.cases:
                     for dtype in args.dtypes:
