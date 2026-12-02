@@ -275,3 +275,73 @@ kernel void ridge_update(device float *x [[buffer(0)]],device float *r [[buffer(
     for(uint j=t;j<d;j+=256) p[j]=fma(beta,p[j],r[j]*inv[j]);
     if(t==0) meta[0]=float4(rr,m.yzw);
 }
+
+// Original-data residual for one in-command-buffer correction of a wide
+// double design. The two words retain roughly 48 significand bits for the
+// products. The independent CPU residual remains the acceptance test.
+inline float2 two_add(float2 a,float2 b) {
+    float h=a.x+b.x;
+    float b0=h-a.x;
+    float l=(a.x-(h-b0))+(b.x-b0)+(a.y+b.y);
+    float r=h+l;
+    return float2(r,l-(r-h));
+}
+// Split IEEE binary64 into two binary32 words directly in the normal branch.
+inline float2 two_read(uint2 a) {
+    uint e=(a.y>>20)&2047, lo=a.x, sign=a.y&0x80000000u;
+    if(e>=950 && e<=1150) {
+        uint keep=((a.y&0xfffffu)<<3)|(lo>>29),tail=lo&0x1fffffffu;
+        float hi=as_type<float>(sign|(((e-896u)<<23)+keep));
+        float low=float(tail)*as_type<float>(sign|((e-948u)<<23));
+        return float2(hi,low);
+    }
+    return float2(ridge_f32(a),0.);
+}
+inline float2 two_fma(float2 acc,float2 a,float2 b) {
+    float prod=a.x*b.x;
+    float err=fma(a.x,b.x,-prod)+(a.x*b.y+a.y*b.x);
+    float s=acc.x+prod, bp=s-acc.x;
+    return float2(s,acc.y+(err+(acc.x-(s-bp))+(prod-bp)));
+}
+kernel void ridge_dual_adj(device const uint2* a [[buffer(0)]], device const float* z [[buffer(1)]],
+    device const float4* meta [[buffer(2)]], device const float2* off [[buffer(3)]],
+    device float2* partial [[buffer(4)]],constant uint2& dims [[buffer(5)]],
+    uint2 block [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint col=block.x*128+tid,n=dims.x,d=dims.y;
+    if(col>=d)return;
+    float2 sum=0,mean=off[col];
+    for(uint i=block.y*32;i<min(n,block.y*32+32);++i) {
+        float2 x=two_add(two_read(a[i*d+col]),-mean);
+        float v=z[i]*meta[0].z;
+        sum=two_fma(sum,x,float2(v,0.));
+    }
+    partial[block.y*d+col]=sum;
+}
+kernel void ridge_dual_sum(device const float2* partial [[buffer(0)]],device float2* dest [[buffer(1)]],
+    constant uint2& shape [[buffer(2)]],uint j [[thread_position_in_grid]]) {
+    if(j>=shape.x)return;float2 s=0;
+    for(uint i=0;i<shape.y;++i)s=two_add(s,partial[i*shape.x+j]);dest[j]=s;
+}
+kernel void ridge_dual_fwd(device const uint2* a [[buffer(0)]],device const float2* coef [[buffer(1)]],
+    device const float2* off [[buffer(2)]],device const float2* y [[buffer(3)]],device const float* z [[buffer(4)]],
+    device const float4* meta [[buffer(5)]],device float* residual [[buffer(6)]],constant uint2& dims [[buffer(7)]],
+    constant float& alpha [[buffer(8)]],uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float2 tmp[4];uint d=dims.y;float2 acc=0;
+    for(uint j=tid;j<d;j+=128){
+        float2 x=two_add(two_read(a[group*d+j]),-off[j]);acc=two_fma(acc,x,coef[j]);
+    }
+    for(uint i=16;i>0;i/=2)acc=two_add(acc,simd_shuffle_down(acc,i));
+    if(tid%32==0)tmp[tid/32]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid==0){
+        float2 s=two_add(two_add(tmp[0],tmp[1]),two_add(tmp[2],tmp[3]));
+        float v=z[group]*meta[0].z;
+        float2 defect=two_fma(two_add(y[group],-s),float2(-alpha,0.),float2(v,0.));
+        residual[group]=defect.x+defect.y;
+    }
+}
+kernel void ridge_dual_project(device float* z [[buffer(0)]],constant uint& n [[buffer(1)]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    float a=0;for(uint i=tid;i<n;i+=256)a+=z[i];a=tg_sum(a,tid,tmp)/n;
+    for(uint i=tid;i<n;i+=256)z[i]-=a;
+}

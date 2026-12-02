@@ -133,7 +133,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
     )
     extensions.append(Extension(
         _RIDGE_LIBRARY,
-        sources=[str(_KERNELS / "_ridge_single.metal"), str(_KERNELS / "_ridge_sketch.metal")],
+        sources=[str(_KERNELS / name) for name in ("_ridge_single.metal", "_ridge_sketch.metal", "_ridge_gram.metal")],
     ))
     extensions.append(
         Extension(

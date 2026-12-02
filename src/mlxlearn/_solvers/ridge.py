@@ -513,7 +513,7 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                     return result(b, "cpu", "mixed-cholesky")
 
     if use_gpu and np.min(alpha) >= np.finfo(np.float32).tiny and np.max(alpha) <= np.finfo(np.float32).max:
-        from .._kernels.ridge_gram import ridge_cg_system, ridge_gram
+        from .._kernels.ridge_gram import precompiled_primal_gram, ridge_cg_system, ridge_gram
 
         def runtime_ready():
             if not deferred_device:
@@ -603,7 +603,9 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
         gram = rhs = None
         if direct_moments is not None:
             gram, rhs = direct_moments()
-        elif runtime_ready():
+        elif not dual and k == 1:
+            gram, rhs = precompiled_primal_gram(x, target, **offsets)
+        if gram is None and direct_moments is None and runtime_ready():
             gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
         if gram is not None and np.all(np.isfinite(gram)):
             try:

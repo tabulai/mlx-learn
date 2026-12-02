@@ -220,6 +220,34 @@ def _skinny_cross(x, y):
     return mx.sum(p, axis=0)[:, None]
 
 
+def precompiled_primal_gram(x, y, *, x_offset=None, y_offset=None, sqrt_weight=None):
+    """Try the native split-K product before initializing the MLX runtime."""
+    n, d = x.shape
+    if (not 32768 <= n <= 262144 or not 128 <= d <= 1024 or d % 8 or x.size >= 2**32
+            or y.size != n or not x.flags.c_contiguous or not x.flags.aligned
+            or x.dtype not in (np.float32, np.float64)):
+        return None, None
+    from .ridge_aot import _runtime
+
+    runtime = _runtime()
+    if runtime is None:
+        return None, None
+    native, path = runtime
+    if not hasattr(native, "gram"):
+        return None, None
+
+    def vector(a):
+        return None if a is None else np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
+
+    span = _gram_layout(n, d, False)[3]
+    out = native.gram(x, np.ascontiguousarray(y).reshape(-1), vector(x_offset),
+                      vector(y_offset), vector(sqrt_weight), span, path)
+    if out is None:
+        return None, None
+    gram, rhs = (np.frombuffer(raw, dtype=np.float32).astype(np.float64) for raw in out)
+    return gram.reshape(d, d), rhs.reshape(d, 1)
+
+
 def ridge_gram(X, Y=None, *, dual=False, x_offset=None, y_offset=None, sqrt_weight=None):
     """Form a symmetric Gram, and optionally the primal cross moment, on Metal.
 

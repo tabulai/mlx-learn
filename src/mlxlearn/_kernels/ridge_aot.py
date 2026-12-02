@@ -68,11 +68,25 @@ def single_system(x, y, penalties, dual, x_offset, y_offset, sqrt_weight, iterat
         rng = np.random.default_rng(7261)
         columns = rng.choice(d, sketch_rank, replace=False).astype(np.uint32)
         extra = (columns.tobytes(),)
-    state = native.cg_start(*args, iterations, path, *extra)
+    state = None
+    output_dtype = np.float32
+    refined = getattr(native, "cg_start_refined", None)
+    if (refined is not None and dual and x.dtype == y.dtype == np.float64 and x_offset is not None
+            and y_offset is not None and sqrt_weight is None and not sketch_rank
+            and 1024 <= n <= 2048 and 3*n <= d <= 6*n):
+        # Divide the convergence budget between an initial solve and a
+        # two-word original-data residual. Only the subsequent independent
+        # float64 certificate can accept the combined solution.
+        steps = min(iterations, int(np.ceil(2 * np.log(2e5) / np.log(d/n))))
+        state = refined(*args, steps, path)
+        if state is not None:
+            output_dtype = np.float64
+    if state is None:
+        state = native.cg_start(*args, iterations, path, *extra)
     if state is None:
         return None
     session, raw, trace, initial_scale = state
-    initial = np.frombuffer(raw, dtype=np.float32).reshape(side, 1).astype(np.float64)
+    initial = np.frombuffer(raw, dtype=output_dtype).reshape(side, 1).astype(np.float64, copy=False)
     if not np.isfinite(initial).all() or not np.isfinite(trace):
         return None
 

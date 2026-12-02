@@ -174,3 +174,86 @@ def test_concurrent_native_fits_keep_distinct_designs():
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(check, (127, 831)))
+
+
+@pytest.mark.parametrize("translated", [False, True])
+def test_wide_paired_refinement_matches_centered_dual(translated, monkeypatch):
+    runtime = ridge_aot._runtime()
+    if runtime is None or not hasattr(runtime[0], "cg_start_refined") or not gpu_available():
+        pytest.skip("Precompiled dual refinement unavailable")
+    from mlxlearn import config_context
+    from mlxlearn.linear_model import Ridge
+
+    refined = runtime[0].cg_start_refined
+    used = []
+
+    def record(*args):
+        state = refined(*args)
+        used.append(state is not None)
+        return state
+
+    monkeypatch.setattr(runtime[0], "cg_start_refined", record)
+    rng = np.random.default_rng(7501)
+    n, d = 1028, 3717  # partial tiles in both projections
+    x = rng.normal(size=(n, d))
+    if translated:
+        x += 46912496118442.586
+    y = rng.normal(size=n)
+    # Center the already-rounded input around an actual row in float64.
+    centered = x - x[0]
+    centered -= centered.mean(axis=0)
+    gram = centered @ centered.T
+    gram.flat[::n+1] += 2.5
+    expected = centered.T @ linalg.solve(gram, y-y.mean(), assume_a="pos")
+    with config_context(device="gpu"):
+        model = Ridge(alpha=2.5).fit(x, y)
+    assert used == [True]
+    assert model.ridge_method_ == "metal-cg"
+    assert linalg.norm(model.coef_ - expected) <= 2e-9 * linalg.norm(expected)
+
+
+@pytest.mark.parametrize("has_refined", [False, True])
+def test_dual_refinement_declines_to_existing_native_solver(monkeypatch, has_refined):
+    from types import SimpleNamespace
+
+    calls = []
+    native = SimpleNamespace(cg_start=lambda *args: calls.append("original"))
+    if has_refined:
+        native.cg_start_refined = lambda *args: calls.append("refined")
+    monkeypatch.setattr(ridge_aot, "_runtime", lambda: (native, "unused"))
+    x = np.empty((1024, 3072))
+    y = np.zeros((1024, 1))
+    assert ridge_aot.single_system(x, y, [1.0], True, np.zeros(3072), np.zeros(1), None, 24) is None
+    assert calls == (["refined", "original"] if has_refined else ["original"])
+
+
+def test_dual_pair_falls_back_for_differences_of_a_few_ulps(monkeypatch):
+    runtime = ridge_aot._runtime()
+    if runtime is None or not hasattr(runtime[0], "cg_start_refined") or not gpu_available():
+        pytest.skip("Precompiled dual refinement unavailable")
+    rng = np.random.default_rng(5771)
+    n, d = 1024, 3072
+    origin = 46912496118442.586
+    # The mean has a nonzero low significand. Splitting the absolute doubles
+    # separately can be less accurate than one ULP of their difference.
+    deviations = rng.integers(-3, 4, size=(n//2, d)) * np.spacing(origin)
+    a = np.concatenate((deviations, -deviations))
+    x = origin + a
+    y = rng.normal(size=n)
+    center = np.full(d, origin)
+    yoff = np.array([y.mean()])
+    alpha = 0.5
+    refined = runtime[0].cg_start_refined
+    declined = []
+
+    def record(*args):
+        state = refined(*args)
+        declined.append(state is None)
+        return state
+
+    monkeypatch.setattr(runtime[0], "cg_start_refined", record)
+    z, _ = ridge_aot.single_system(x, y, [alpha], True, center, yoff, None, 24)
+    assert declined == [True]
+    rhs = (y-yoff)[:, None]
+    defect = rhs - a @ (a.T @ z) - alpha*z
+    assert linalg.norm(defect) <= 2e-6 * linalg.norm(rhs)

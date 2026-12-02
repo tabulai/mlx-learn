@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -419,6 +420,82 @@ template<class F> PyObject *metal_call(F &&fn) {
     }
 }
 
+struct HostVectors {
+    Buf mean, target, weights;
+};
+
+HostVectors prepare_vectors(id<MTLDevice> dev, uint32_t n, uint32_t d, bool wide,
+                            const View &mx, const View &yy, const View &my, const View &root) {
+    Buf mean=buffer(dev,mx.b.obj?d*8:8,true);
+    if(mx.b.obj) {
+        if(wide) std::memcpy(mean.contents,mx.b.buf,d*8);
+        else {
+            auto *pairs=static_cast<float*>(mean.contents);
+            auto *v=static_cast<const double*>(mx.b.buf);
+            for(size_t j=0;j<d;++j) {
+                pairs[2*j]=float(v[j]);
+                pairs[2*j+1]=float(v[j]-double(pairs[2*j]));
+            }
+        }
+    }
+    const double *weights=static_cast<const double*>(root.b.buf);
+    const double center=my.b.obj?*static_cast<const double*>(my.b.buf):0.;
+    Buf target=buffer(dev,n*4,true),rw=buffer(dev,weights?n*4:4,true);
+    auto *yf=static_cast<float*>(target.contents),*wf=static_cast<float*>(rw.contents);
+    for(size_t i=0;i<n;++i) {
+        const double y=yy.b.itemsize==8 ? static_cast<const double*>(yy.b.buf)[i] : static_cast<const float*>(yy.b.buf)[i];
+        yf[i]=float(y-center);
+        if(weights) {wf[i]=float(weights[i]);yf[i]*=wf[i];}
+    }
+    return {mean,target,rw};
+}
+
+
+// Encode the dual residual using the original input, then improve the initial
+// coordinates before the CPU first synchronizes. Retain the two independently
+// scaled float vectors and add them in binary64 when returning the solution.
+void refine_dual(Session &s, Encoder e, const Borrowed &input, const View &offset,
+                 const View &target, const View &target_offset, int steps) {
+    auto dev=s.lib->dev;
+    const uint32_t dims[]={s.n,s.d}, panels=(s.n+31)/32, shape[]={s.d,panels};
+    auto mean=buffer(dev,size_t(s.d)*8,true), y=buffer(dev,size_t(s.n)*8,true);
+    auto split=[](float *out, double v) {
+        out[0]=float(v);
+        out[1]=float(v-double(out[0]));
+    };
+    auto *means=static_cast<float*>(mean.contents), *targets=static_cast<float*>(y.contents);
+    for(uint32_t j=0;j<s.d;++j) split(means+2*j,static_cast<const double*>(offset.b.buf)[j]);
+    const double yoff=*static_cast<const double*>(target_offset.b.buf);
+    for(uint32_t i=0;i<s.n;++i) split(targets+2*i,static_cast<const double*>(target.b.buf)[i]-yoff);
+    auto partial=buffer(dev,size_t(panels)*s.d*8), coef=buffer(dev,size_t(s.d)*8), residual=buffer(dev,size_t(s.n)*4);
+    bind(e,input.data,0,input.offset);bind(e,s.x,1);bind(e,s.meta,2);bind(e,mean,3);bind(e,partial,4);
+    constant(e,dims,5);groups(e,s.lib->pipeline(@"ridge_dual_adj"),(s.d+127)/128,panels,128);
+    bind(e,partial,0);bind(e,coef,1);constant(e,shape,2);
+    groups(e,s.lib->pipeline(@"ridge_dual_sum"),(s.d+127)/128,1,128);
+    bind(e,input.data,0,input.offset);bind(e,coef,1);bind(e,mean,2);bind(e,y,3);
+    bind(e,s.x,4);bind(e,s.meta,5);bind(e,residual,6);constant(e,dims,7);constant(e,s.alpha,8);
+    groups(e,s.lib->pipeline(@"ridge_dual_fwd"),s.n,1,128);
+    bind(e,residual,0);constant(e,s.n,1);
+    groups(e,s.lib->pipeline(@"ridge_dual_project"),1,1,256);
+    s.x=buffer(dev,s.n*4,true);s.meta=buffer(dev,16,true);
+    s.iterations(e,residual,steps);
+}
+
+PyObject *dual_output(const Session &s, Buf first, Buf first_meta) {
+    PyObject *out=PyBytes_FromStringAndSize(nullptr,s.side*8);
+    if(!out) return nullptr;
+    const auto *x=static_cast<const float*>(first.contents), *delta=static_cast<const float*>(s.x.contents);
+    const float initial=static_cast<const float*>(first_meta.contents)[2];
+    const float correction=static_cast<const float*>(s.meta.contents)[2];
+    for(uint32_t j=0;j<s.side;++j) {
+        // The shader used the rounded binary32 initial product in its residual.
+        const double value=double(x[j]*initial)+double(delta[j]*correction);
+        std::memcpy(PyBytes_AS_STRING(out)+size_t(j)*8,&value,8);
+    }
+    return out;
+}
+
+template<bool Refine=false>
 PyObject *cg_start(PyObject*,PyObject *args) {
     PyObject *xo,*yo,*off,*yoff,*weight,*basis=Py_None;
     int dual,steps; double penalty;const char *path;
@@ -438,8 +515,26 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         if(off!=Py_None) mx.vector(off,d,true);
         if(yoff!=Py_None) my.vector(yoff,1,true);
         if(weight!=Py_None) root.vector(weight,n,true);
-        auto library_ref=library(path);
         const bool wide=xx.b.itemsize==8;
+        if(Refine && (!dual || !wide || yy.b.itemsize!=8 || d<3*n || d>6*n || n<1024 || n>2048 ||
+                      !mx.b.obj || !my.b.obj || root.b.obj || basis!=Py_None)) throw Unsupported{};
+        if(Refine) {
+            // Separately rounded two-word operands can lose the local spread
+            // when large nearby values are subtracted. Bound the scale of
+            // this offset-dependent error against the regularization length
+            // before using that approximation. The regular pack subtracts
+            // nearby integer significands first and handles these shifts.
+            constexpr double u=0x1p-24;
+            const double per_entry=2e-9*std::sqrt(penalty)/(8*std::sqrt(double(n*d)));
+            const double limit=per_entry/(u*u), narrow_limit=per_entry/u;
+            const auto *means=static_cast<const double*>(mx.b.buf);
+            for(size_t j=0;j<d;++j) {
+                const double a=std::abs(means[j]);
+                // Subnormal two-word tails use the single-word conversion.
+                if(!(a<=(a<0x1p-73 ? narrow_limit : limit))) throw Unsupported{};
+            }
+        }
+        auto library_ref=library(path);
         const bool compressed=!wide && basis==Py_None && weight==Py_None &&
                               side>512 && side<=4096 && std::max(n,d)>=2*side;
         NSString *pack_name=dual ? (wide?@"ridge_cols_f64":@"ridge_cols_f32")
@@ -464,27 +559,7 @@ PyObject *cg_start(PyObject*,PyObject *args) {
         }
         auto dev=library_ref->dev;
         auto input=input_buffer(dev,xx);
-        Buf mean=buffer(dev,mx.b.obj?d*8:8,true);
-        if(mx.b.obj) {
-            if(wide) std::memcpy(mean.contents,mx.b.buf,d*8);
-            else {
-                auto *pairs=static_cast<float*>(mean.contents);
-                auto *v=static_cast<const double*>(mx.b.buf);
-                for(size_t j=0;j<d;++j) {
-                    pairs[2*j]=float(v[j]);
-                    pairs[2*j+1]=float(v[j]-double(pairs[2*j]));
-                }
-            }
-        }
-        const double *weights=static_cast<const double*>(root.b.buf);
-        const double center=my.b.obj?*static_cast<const double*>(my.b.buf):0.;
-        Buf target=buffer(dev,n*4,true),rw=buffer(dev,weights?n*4:4,true);
-        auto *yf=static_cast<float*>(target.contents),*wf=static_cast<float*>(rw.contents);
-        for(size_t i=0;i<n;++i) {
-            const double y=yy.b.itemsize==8 ? static_cast<const double*>(yy.b.buf)[i] : static_cast<const float*>(yy.b.buf)[i];
-            yf[i]=float(y-center);
-            if(weights) {wf[i]=float(weights[i]);yf[i]*=wf[i];}
-        }
+        auto [mean,target,rw]=prepare_vectors(dev,n,d,wide,mx,yy,my,root);
         uint32_t panel_count=(sess->depth+63)/64;
         Buf partial=buffer(dev,size_t(side)*panel_count*8),rhs=buffer(dev,side*4);
         id<MTLCommandBuffer> cb=[library_ref->queue commandBuffer];
@@ -508,10 +583,15 @@ PyObject *cg_start(PyObject*,PyObject *args) {
             if (!e) throw Unavailable{};
         }
         sess->iterations(e,rhs,steps);
+        Buf first=nil, first_meta=nil;
+        if(Refine) {
+            first=sess->x;first_meta=sess->meta;
+            refine_dual(*sess,e,input,mx,yy,my,steps);
+        }
         [e endEncoding];finish(cb,!columns && input.wrapped?&xx:nullptr);
         sess->finished=true;
         const float *meta=static_cast<const float*>(sess->meta.contents);
-        PyObject *sol=sess->output();
+        PyObject *sol=Refine ? dual_output(*sess,first,first_meta) : sess->output();
         if(!sol) return nullptr;
         PyObject *cap=PyCapsule_New(sess.get(),capsule_name,destroy_session);
         if(!cap) {Py_DECREF(sol);return nullptr;}
@@ -544,9 +624,77 @@ PyObject *cg_solve(PyObject*,PyObject *args) {
     });
 }
 
+PyObject *gram_moments(PyObject*,PyObject *args) {
+    PyObject *xo,*yo,*off,*yoff,*weight;
+    unsigned span;
+    const char *path;
+    if(!PyArg_ParseTuple(args,"OOOOOIs",&xo,&yo,&off,&yoff,&weight,&span,&path)) return nullptr;
+    return metal_call([&]() -> PyObject* {
+        reap_inputs();
+        View xx,yy,mx,my,root;
+        xx.get(xo);
+        if(xx.b.ndim!=2 || xx.b.shape[0]<32768 || xx.b.shape[0]>262144 ||
+           xx.b.shape[1]<128 || xx.b.shape[1]>1024 || xx.b.shape[1]%8) throw Unsupported{};
+        const uint32_t n=uint32_t(xx.b.shape[0]), d=uint32_t(xx.b.shape[1]);
+        if(xx.b.len!=Py_ssize_t(n)*d*xx.b.itemsize || span<16 || span%16 || span>n+15)
+            throw Unsupported{};
+        const uint32_t slices=(n+span-1)/span, rows=(n+63)/64, tiles=(d+63)/64;
+        const size_t cells=size_t(d)*d;
+        if(size_t(slices)*cells*sizeof(float) > 64ull*1024*1024) throw Unsupported{};
+        yy.vector(yo,n);
+        if(off!=Py_None) mx.vector(off,d,true);
+        if(yoff!=Py_None) my.vector(yoff,1,true);
+        if(weight!=Py_None) root.vector(weight,n,true);
+        auto lib=library(path);
+        const bool wide=xx.b.itemsize==8;
+        Pipe collect=lib->pipeline(@"ridge_gram_collect");
+        auto dev=lib->dev;
+        auto input=input_buffer(dev,xx);
+        // Aligned, unweighted binary32 can be centered in the Gram tile.
+        // The other cases reuse the precise centering and weighting pack.
+        const bool raw=!wide && weight==Py_None && input.offset%16==0;
+        Pipe prep_kernel=lib->pipeline(raw?@"ridge_gram_cross":(wide?@"ridge_rows_f64":@"ridge_rows_f32"));
+        Pipe product=lib->pipeline(raw?@"ridge_gram_raw":@"ridge_gram_tiles");
+        auto [mean,target,rw]=prepare_vectors(dev,n,d,wide,mx,yy,my,root);
+        bool reusable=false;
+        const size_t bytes=size_t(n)*d*sizeof(float);
+        Buf design=raw ? input.data : design_cache.take(dev,bytes,reusable);
+        if(!design) design=buffer(dev,bytes);
+        Buf moments=buffer(dev,size_t(rows)*d*2*sizeof(float));
+        Buf partial=buffer(dev,size_t(slices)*cells*sizeof(float));
+        Buf result=buffer(dev,cells*sizeof(float),true), rhs=buffer(dev,d*sizeof(float),true);
+        auto cmd=[lib->queue commandBuffer];
+        Encoder e=[cmd computeCommandEncoder];
+        if(!e) throw Unavailable{};
+        uint32_t prep[]={n,d,uint32_t(off!=Py_None),uint32_t(weight!=Py_None)};
+        const uint32_t dims[]={n,d,span,uint32_t(off!=Py_None)}, reduce[]={d,slices,rows,0};
+        if(raw) {
+            bind(e,input.data,0,input.offset);bind(e,target,1);bind(e,mean,2);bind(e,moments,3);constant(e,dims,4);
+            groups(e,prep_kernel,(d+127)/128,rows,128);
+        } else {
+            bind(e,input.data,0,input.offset);bind(e,mean,1);bind(e,rw,2);bind(e,target,3);
+            bind(e,design,4);bind(e,moments,5);constant(e,prep,6);
+            groups(e,prep_kernel,(d+127)/128,rows,128);
+        }
+        bind(e,design,0,raw?input.offset:0);bind(e,partial,1);constant(e,dims,2);bind(e,mean,3);
+        if(product.maxTotalThreadsPerThreadgroup<128) throw Unavailable{};
+        [e setComputePipelineState:product];
+        [e dispatchThreadgroups:MTLSizeMake(tiles,tiles,slices) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        bind(e,partial,0);bind(e,moments,1);bind(e,result,2);bind(e,rhs,3);constant(e,reduce,4);
+        groups(e,collect,(cells+127)/128,1,128);
+        [e endEncoding];
+        finish(cmd,input.wrapped?&xx:nullptr);
+        if(reusable) design_cache.put(design);
+        return Py_BuildValue("(y#y#)",result.contents,Py_ssize_t(cells*sizeof(float)),
+                             rhs.contents,Py_ssize_t(d*sizeof(float)));
+    });
+}
+
 PyMethodDef methods[]={
+    {"gram",gram_moments,METH_VARARGS,"Compute tall primal Gram and cross moment on Metal."},
     {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
-    {"cg_start",cg_start,METH_VARARGS,"Form the Ridge design, initialize PCG and return a reusable session."},
+    {"cg_start_refined",cg_start<true>,METH_VARARGS,"Solve and refine a centered wide double system before synchronization."},
+    {"cg_start",cg_start<false>,METH_VARARGS,"Form the Ridge design, initialize PCG and return a reusable session."},
     {"cg_solve",cg_solve,METH_VARARGS,"Solve a new right-hand side on the resident design."},
     {nullptr,nullptr,0,nullptr}
 };
