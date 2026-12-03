@@ -11,8 +11,10 @@ All notable changes to this project are documented here. The format follows
   precompiled Metal Gram product and check the dual gap on the original data.
   Wider dense fits can use a matrix-free Metal solve. Tall, moderate-width
   float32 fits use parallel CPU Gram products in automatic mode and can split
-  the product across CPU and Metal when the GPU is requested. Targeted linear
-  patches avoid importing unrelated estimator families. [Cold and warm benchmarks](docs/linear-family-correlated-performance.md)
+  the product across CPU and Metal on warm GPU fits. On the first eligible
+  GPU fit, Accelerate builds the Gram matrix during Metal startup. Metal then
+  computes part of the original-data dual-gap check. Targeted linear patches
+  avoid importing unrelated estimator families. [Cold and warm benchmarks](docs/linear-family-forced-metal-performance.md)
 - Accelerated LinearRegression with streaming moments and an exact Metal Gram
   path for eligible quantized data. The rank and singular-value checks still
   apply. [CPU and Metal benchmarks](docs/linear-family-performance.md)
