@@ -33,6 +33,69 @@ All notable changes to this project are documented here. The format follows
   with precompiled Metal kernels. Eligible tall and wide float64 fits compute a correction
   before the first GPU synchronization. [Cold and warm fit timings](docs/ridge-native-gram-performance.md)
 
+## [0.1.8] — 2026-12-01
+
+### Added
+
+- **Cost-based revival for `EMeans`** (`revival="cost"`, opt-in; the default
+  `revival="mass"` is unchanged). Every five mini-batches, the centroids that
+  are cheapest to remove (by the summed margin between their rows'
+  second-nearest and nearest centroids) move onto the clusters with the
+  longest axes, which are split at the Gaussian half-means along the axis. It
+  follows the reference's rule (facebookresearch/faiss#5915). Because
+  centroids keep moving during the last pass, its rows are sorted out before
+  the closing means are taken: the rows of a moved centroid are assigned
+  again, and the earlier rows of a split centroid go to the nearer half. On
+  five embedding datasets at 16,384 centroids, held-out error fell in all 45
+  seed-level comparisons: by 0.4–1.4% per dataset at one epoch and 0.2–0.7%
+  at two and three. The mass rule needs 1.3–1.7 epochs to match one epoch and
+  2.7 to more than 4 to match two. Fits take 6–11% longer at one epoch and
+  1–6% at two (M4 Max, M5 Ultra). With more centroids than well-separated
+  clusters the rule can end worse than the mass rule; the guide gives the
+  measurements. It works with every precision, assignment route and finalizer
+  and with spherical clustering. See the
+  [guide](docs/e-means.md#cost-based-revival) and the
+  [measurements](benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md).
+- The dense assignment kernels can return each row's margin, the distance to
+  its second-nearest centroid minus the distance to its nearest
+  (`assign(..., second=True)`), from the search they already do: the GEMM
+  argmin, the fused tile, and the streaming float32 and BF16 tiles keep the
+  second-smallest score next to the smallest. Labels and distances are
+  bit-identical to the plain call.
+- **Cost-based revival for `OMeans`** (`revival="cost"`, opt-in; the default
+  `revival="mass"` is unchanged). The rule is `EMeans`', with each row's
+  removal margin taken among the centroids its two-level search compared it
+  with, as the reference's IVF training takes it within the probed lists.
+  Moved centroids are linked from their donors like split children. The
+  closing rows are sorted out as in `EMeans` when training ends, for the
+  recency-weighted mean of a fit below two epochs as for the mean of the last
+  pass: the rows of a moved centroid are assigned again, with the search of
+  the fit, and the earlier rows of a split centroid go to the nearer half.
+  On five embedding datasets at 16,384 centroids, held-out error fell in 55
+  of 60 seed-level comparisons: by 0.5–0.9% at one epoch on four of them,
+  with no gain on FB-SSNPP below two epochs, and by 0.2–0.6% at two and three
+  epochs on all five. On those four the mass rule needs 1.2–1.8 epochs to
+  match one epoch. Fits take 14–18% longer at one epoch and 8–16% longer at
+  two (M5 Ultra), more at higher dimension. With more centroids than
+  well-separated clusters the outcome depends on the mixture and on the
+  search; the guide gives the measurements. See the
+  [guide](docs/o-means.md#cost-based-revival) and the
+  [measurements](benchmarks/experiments/omeans-cost-revival-2026-11-24/README.md).
+- The two-level search can return each row's margin
+  (`two_level_assign(..., second=True)`): the tiled scan and the scalar scan
+  keep the second-smallest score of every probed cell next to the smallest,
+  and the reduce step merges both over a row's probes and split links,
+  counting every centroid once. Labels and winning scores are bit-identical
+  to the plain call.
+- `reroute_stats` sorts out closing rows in one kernel pass over rows read in
+  place: a row with a twin goes to the nearer centroid, as `twin_route`
+  decides it, and a row whose centroid changed is moved from one centroid's
+  closing sums to the other's, as its offsets from the two centroids. Rows
+  that stay where they were counted are not read.
+
+- Loading an `EMeans` or `OMeans` estimator saved with 0.1.7 restores
+  `revival="mass"`, so the estimator can be cloned and fitted again.
+
 ## [0.1.7] — 2026-11-23
 
 ### Added
@@ -850,7 +913,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/tabulai/mlx-learn/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/tabulai/mlx-learn/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/tabulai/mlx-learn/compare/v0.1.4...v0.1.5

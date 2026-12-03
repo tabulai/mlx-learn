@@ -464,7 +464,7 @@ def test_estimator_parameters_clone_and_pickle():
     assert isinstance(model, EMeans)
     assert set(model.get_params()) == {
         "n_clusters", "max_iter", "batch_size", "alpha0", "batch_law", "n_cells", "n_probe",
-        "random_state", "init", "unused_threshold", "assignment", "precision",
+        "random_state", "init", "unused_threshold", "revival", "assignment", "precision",
         "assignment_batch_size", "compute_labels", "verbose"}
     copy = clone(model)
     assert copy.get_params() == model.get_params()

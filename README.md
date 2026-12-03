@@ -38,7 +38,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 ## Status
 
-**`0.1.7` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
+**`0.1.8` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
 
 | Estimator | Status |
 |---|---|
@@ -66,6 +66,15 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 [Forced Metal and automatic Lasso and ElasticNet timings](docs/linear-family-forced-metal-performance.md)
 
+- **Cost-based revival (0.1.8).** Set `revival="cost"` on `EMeans` or `OMeans` to
+  move centroids that contribute little to the fit and split elongated clusters.
+  The default is `revival="mass"`. Across five embedding datasets at 16,384
+  centroids on an M4 Max, cost-based revival reduced held-out mean squared error
+  in 45 of 45 `EMeans` comparisons and 55 of 60 `OMeans` comparisons. One-epoch
+  fits took 6–11% longer for `EMeans` (M4 Max and M5 Ultra) and 14–18% longer
+  for `OMeans` (M5 Ultra).
+  [E-means measurements](benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md) ·
+  [O-means measurements](benchmarks/experiments/omeans-cost-revival-2026-11-24/README.md)
 - **Radius neighbors (0.1.7).** On an M4 Max, repeated radius searches were
   4.42× faster than scikit-learn across 28 workloads, and repeated radius
   predictions were 3.51× faster across 12 workloads (geometric means).
@@ -226,7 +235,7 @@ CI tests only valid pairs — see [`docs/support_matrix.md`](docs/support_matrix
 pip install mlx-learn
 ```
 
-Version `0.1.7` provides Apple silicon wheels for Python 3.10–3.13 with Metal
+Version `0.1.8` provides Apple silicon wheels for Python 3.10–3.13 with Metal
 and C++ CPU extensions. Source builds can also include these optional extensions.
 The KNN CPU extension handles small workloads and is compiled at build time;
 fitting or querying never invokes the C++ compiler. A compatible wheel includes

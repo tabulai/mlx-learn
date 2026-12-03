@@ -122,7 +122,7 @@ def test_stock_twin_keeps_feature_names(rng):
     model = patched.NearestNeighbors(radius=1.0).fit(frame)
     query = pd.DataFrame(Q, columns=columns)
     radii = np.full(len(Q), 1.0)
-    with warnings.catch_warnings():
+    with config_context(fallback_policy="silent"), warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         model.radius_neighbors(query, radius=radii)  # delegated: per-query radii
     with pytest.raises(ValueError, match="feature names"):
