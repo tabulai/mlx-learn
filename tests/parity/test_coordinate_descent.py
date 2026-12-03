@@ -1,6 +1,10 @@
 """Elastic-net objectives, device paths and public sklearn compatibility."""
 
+import os
 import pickle
+import subprocess
+import sys
+from textwrap import dedent
 
 import numpy as np
 import pytest
@@ -265,6 +269,76 @@ def test_split_float32_gram_rejects_inaccurate_proposal(monkeypatch):
     ref = StockLasso(alpha=.055, tol=1e-10).fit(x.astype(np.float64), y.astype(np.float64))
     assert attempts == [x.shape] and fit.coordinate_method_ == "gram-coordinate-descent"
     np.testing.assert_allclose(fit.coef_, ref.coef_, rtol=2e-4, atol=3e-5)
+
+
+@pytest.mark.parametrize("estimator,reject", [("Lasso", False), ("ElasticNet", False), ("Lasso", True)])
+def test_first_explicit_metal_fit_checks_the_original_data(estimator, reject):
+    from mlxlearn._kernels import ridge_aot
+
+    runtime = ridge_aot._runtime()
+    if runtime is None or not hasattr(runtime[0], "coordinate_statistics_start") or not gpu_available():
+        pytest.skip("Precompiled Metal residual statistics unavailable")
+
+    code = dedent("""
+        import sys
+
+        import numpy as np
+        from sklearn import linear_model
+        from mlxlearn import config_context, patch_sklearn
+        from mlxlearn._kernels import ridge_aot
+
+        name, reject = sys.argv[1:]
+        stock = getattr(linear_model, name)
+        patch_sklearn([name])
+        assert not ridge_aot._runtime()[0].coordinate_metal_started()
+        attempt = []
+        if reject == "True":
+            collect = ridge_aot.coordinate_statistics
+
+            def invalidate(*args):
+                gradient, _ = collect(*args)
+                attempt.append(True)
+                return np.zeros_like(gradient), 0.
+
+            ridge_aot.coordinate_statistics = invalidate
+
+        rng = np.random.default_rng(3182)
+        x = rng.standard_normal((32781, 416), dtype=np.float32)
+        for j in range(0, x.shape[1], 16):
+            x[:, j:j+16] += .3*rng.standard_normal((len(x), 1), dtype=np.float32)
+        x += np.linspace(-.25, .25, x.shape[1], dtype=x.dtype)
+        y = x @ (.4*rng.standard_normal(x.shape[1], dtype=x.dtype)) + 1.5
+        x.flags.writeable = False
+        settings = {"alpha": .055, "tol": 1e-4}
+        if name == "ElasticNet":
+            settings["l1_ratio"] = .55
+        with config_context(device="gpu"):
+            fitted = getattr(linear_model, name)(**settings).fit(x, y)
+        assert fitted.execution_backend_ == "mlx"
+        assert "mlx.core" not in sys.modules
+        if reject == "True":
+            assert attempt == [True] and fitted.coordinate_method_ == "metal-hybrid-gram"
+        else:
+            assert fitted.coordinate_method_ == "metal-verified-gram"
+
+        design, target = x.astype(np.float64), y.astype(np.float64)
+        expected = stock(**(settings | {"tol": 1e-10})).fit(design, target)
+        np.testing.assert_allclose(fitted.coef_, expected.coef_, atol=3e-5, rtol=2e-4)
+        design -= design.mean(axis=0)
+        target -= target.mean()
+        coef = fitted.coef_.astype(np.float64)
+        residual = target - design @ coef
+        l1 = len(y) * fitted.alpha * fitted.l1_ratio
+        l2 = len(y) * fitted.alpha * (1 - fitted.l1_ratio)
+        energy = residual @ residual + l2 * (coef @ coef)
+        factor = l1 / max(l1, np.abs(design.T @ residual - l2*coef).max())
+        primal = .5*energy + l1*np.abs(coef).sum()
+        dual = factor*(target @ residual) - .5*factor**2*energy
+        np.testing.assert_allclose(fitted.dual_gap_, (primal-dual)/len(y), atol=1e-7)
+    """)
+    env = dict(os.environ)
+    env.pop("MLXLEARN_FORCE_BACKEND", None)
+    subprocess.run([sys.executable, "-c", code, estimator, str(reject)], env=env, check=True, timeout=50)
 
 
 @pytest.mark.parametrize("estimator,stock,dtype", [

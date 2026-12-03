@@ -8,6 +8,14 @@ import numpy as np
 
 @cache
 def _runtime():
+    from .ridge_host import _native
+
+    # Linking the Apple silicon CPU and GPU entry points together avoids a
+    # second native library load on the first GPU fit.
+    exports = getattr(_native, "metal_runtime", None)
+    if exports is not None:
+        library = Path(_native.__file__).with_name("_ridge.metallib")
+        return (exports(), str(library)) if library.is_file() else None
     try:
         from . import _ridge_metal_native as native
     except ImportError:
@@ -31,6 +39,49 @@ def prepare_fit():
         return False
     runtime[0].prepare_device()
     return True
+
+
+def start_coordinate_fit(x, y):
+    """Start CPU Gram panels and prepare Metal validation during the first fit."""
+    from .ridge_host import start_coordinate_gram
+
+    runtime = _runtime()
+    started = None if runtime is None else getattr(runtime[0], "coordinate_metal_started", None)
+    if started is None or started():
+        return None
+    metal = runtime[0].coordinate_statistics_start(x, y, runtime[1])
+    if metal is None:
+        return None
+    host = start_coordinate_gram(x)
+    if host is None:
+        cancel_coordinate_statistics(metal)
+        return None
+    return host, metal
+
+
+def coordinate_statistics(job, x, y, coef, xoff, yoff):
+    """Combine Metal's compensated partials with native float64 residuals."""
+    from .ridge_host import residual_statistics
+
+    state, rows = job
+    native = _runtime()[0]
+    shift = 0. if xoff is None else float(coef.astype(np.float64) @ xoff - yoff[0])
+    if not native.coordinate_statistics_signal(state, coef, shift):
+        return None
+    host_stats = residual_statistics(x[rows:], y[rows:], coef, xoff, yoff)
+    raw = native.coordinate_statistics_collect(state)
+    if host_stats is None or raw is None:
+        return None
+    host, energy = host_stats
+    gpu = np.frombuffer(raw, dtype=np.float64)
+    gradient = host + gpu[:-2]
+    if xoff is not None:
+        gradient -= xoff * gpu[-1]
+    return gradient, energy + gpu[-2]
+
+
+def cancel_coordinate_statistics(job):
+    _runtime()[0].coordinate_statistics_cancel(job[0])
 
 
 def coordinate_gram(x, xoff):

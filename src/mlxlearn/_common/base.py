@@ -130,6 +130,7 @@ class BackendMixin:
         crossover_detail: str = "",
         prefer_cpu: bool = False,
         native_gpu: Callable[[], bool] | None = None,
+        native_gpu_forced: bool = False,
         shape: tuple[int, ...] | None = None,
     ) -> Backend:
         """Choose the backend for a ``fit``, recording the decision.
@@ -153,6 +154,10 @@ class BackendMixin:
         native_gpu : callable, optional
             In auto mode the estimator can attempt its own GPU operation and
             resolve MLX availability if that operation declines the input.
+        native_gpu_forced : bool, default=False
+            Allow the same deferred check for an explicit GPU request. The
+            estimator must resolve the requested device if its native fit
+            fails to run on Metal.
         shape : tuple of int, optional
             ``(n_samples, n_features)``, recorded so a threshold decision can be
             audited later.
@@ -210,7 +215,8 @@ class BackendMixin:
         try:
             if prefer_cpu and config.device == "auto":
                 device = "cpu"
-            elif config.device == "auto" and native_gpu is not None and native_gpu():
+            elif (native_gpu is not None and (config.device == "auto" or
+                    (config.device == "gpu" and native_gpu_forced)) and native_gpu()):
                 # The fit's first native operation does the device check.
                 device = "gpu"
             else:

@@ -82,14 +82,14 @@ def objective(name, kwargs, model, design, y, weights):
     return loss
 
 
-def worker(name, provider):
+def worker(name, provider, device=None):
     start = perf_counter_ns()
     ctx = nullcontext()
     if provider != "stock":
         from mlxlearn import config_context, patch_sklearn
 
         patch_sklearn([name])
-        ctx = config_context(device="cpu" if provider == "cpu" else "auto")
+        ctx = config_context(device=device or ("cpu" if provider == "cpu" else "auto"))
     from sklearn import linear_model
 
     estimator = getattr(linear_model, name)
@@ -118,12 +118,15 @@ def worker(name, provider):
 
 
 class Worker:
-    def __init__(self, name, provider, source, force_metal=False):
+    def __init__(self, name, provider, source, force_metal=False, explicit_gpu=False):
         env = {**os.environ, "PYTHONPATH": str(source)}
-        if force_metal and provider == "current":
+        if force_metal:
             env["MLXLEARN_FORCE_BACKEND"] = "mlx"
+        args = ["--worker", provider, "--estimator", name]
+        if explicit_gpu:
+            args += ["--worker-device", "gpu"]
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "benchmarks.linear_family", "--worker", provider, "--estimator", name],
+            [sys.executable, "-m", "benchmarks.linear_family", *args],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         self.setup = self.read()
@@ -144,7 +147,7 @@ class Worker:
         return self.read()
 
 
-def panel(name, case, seed, sources, rng, force_metal=False):
+def panel(name, case, seed, sources, rng, forced=(), explicit_gpu=False):
     order = list(sources)
     rng.shuffle(order)
     cold, warm, setup = [], [], []
@@ -152,7 +155,8 @@ def panel(name, case, seed, sources, rng, force_metal=False):
         with ExitStack() as stack:
             workers = {}
             for provider in providers:
-                work = Worker(name, provider, sources[provider], force_metal)
+                work = Worker(name, provider, sources[provider], provider in forced,
+                              explicit_gpu and provider == "current")
                 stack.callback(work.close)
                 workers[provider] = work
             for work in workers.values():
@@ -179,20 +183,27 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--estimator", choices=CASES)
     cli.add_argument("--worker", choices=["stock", "cpu", "previous", "current"], help=argparse.SUPPRESS)
+    cli.add_argument("--worker-device", choices=["gpu"], help=argparse.SUPPRESS)
     cli.add_argument("--previous-src", type=Path, help="Built OLS baseline, if available")
     cli.add_argument("--previous-penalized-src", type=Path, help="Built Lasso and ElasticNet baseline")
     cli.add_argument("--cases", nargs="+", choices=sorted(OLS.keys() | PENALIZED.keys()))
     cli.add_argument("--output", type=Path, default=Path("linear-family.json"))
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--seed", type=int, default=97630)
-    cli.add_argument("--force-current-metal", action="store_true", help="Force the native GPU route for the current build")
+    device = cli.add_mutually_exclusive_group()
+    device.add_argument("--force-current-metal", action="store_true", help="Force the native GPU route for the current build")
+    device.add_argument("--current-gpu", action="store_true", help="Request device='gpu' for the current build")
+    cli.add_argument("--force-previous-metal", action="store_true", help="Force the native GPU route for the previous build")
     args = cli.parse_args()
     if args.worker:
-        worker(args.estimator, args.worker)
+        worker(args.estimator, args.worker, args.worker_device)
         return
     source = Path(__file__).resolve().parents[1]/"src"
+    force = tuple(p for p, selected in (("current", args.force_current_metal), ("previous", args.force_previous_metal))
+                  if selected)
     result = {"versions": {p: version(p) for p in ("numpy", "scipy", "mlx", "scikit-learn")},
-              "force_current_metal": args.force_current_metal, "runs": []}
+              "force_current_metal": args.force_current_metal, "force_previous_metal": args.force_previous_metal,
+              "current_gpu": args.current_gpu, "runs": []}
     for seed in range(args.seed, args.seed+args.rounds):
         rng = random.Random(seed)
         todo = [(name, case) for name, cases in CASES.items() if args.estimator in (None, name)
@@ -207,7 +218,7 @@ def main():
                 sources["previous"] = baseline.resolve()
             else:
                 sources["cpu"] = source
-            row = panel(name, case, seed, sources, rng, args.force_current_metal)
+            row = panel(name, case, seed, sources, rng, force, args.current_gpu)
             result["runs"].append(row)
             args.output.write_text(json.dumps(result, allow_nan=False) + "\n")
             cold = sum(s["stock"][0] for s in row["cold"])/sum(s["current"][0] for s in row["cold"])

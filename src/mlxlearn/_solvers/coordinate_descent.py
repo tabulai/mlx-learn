@@ -10,6 +10,7 @@ from scipy.linalg import blas
 
 from .._kernels.ridge_host import (
     adjoint_product,
+    collect_coordinate_gram,
     coordinate_sweeps,
     host_coordinate_gram,
     primal_moments,
@@ -121,7 +122,7 @@ def _gram(design):
 
 def solve_coordinate_descent(
     X, y, weights, initial, *, alpha, l1_ratio, fit_intercept, positive,
-    precompute, tol, max_iter, use_metal, force_metal, x_center=None, dense_metal=False,
+    precompute, tol, max_iter, use_metal, force_metal, x_center=None, dense_metal=False, first_fit=None,
 ):
     """Fit each target with an independent ℓ1/ℓ2 objective."""
     n, d = X.shape
@@ -180,6 +181,35 @@ def solve_coordinate_descent(
     backend, method = "cpu", "coordinate-descent"
     gram = cross = None
     original_rhs = None
+
+    if first_fit is not None:
+        from .._kernels.ridge_aot import cancel_coordinate_statistics, coordinate_statistics
+
+        host, metal = first_fit
+        if X.dtype == np.float32 and yanchor is None:
+            original_rhs = adjoint_product(X, work_target, xoff)
+            proposal = collect_coordinate_gram(host, X, xoff)
+            if (original_rhs is not None and np.isfinite(original_rhs).all() and np.isfinite(proposal).all()
+                    and np.min(proposal.diagonal()) >= 0):
+                values, count = _sweeps(proposal, original_rhs.ravel(), initial[0], l1, l2, tighter,
+                                        energy[0], min(24, max_iter), positive, True)
+                rounded = values.astype(dtype)
+                # Bound the uncentered dot-product scale before using the
+                # compensated GPU residual to check a centered problem.
+                signal = energy[0]/n
+                trace = np.trace(proposal)/n + (0. if xoff is None else xoff @ xoff)
+                shifted_y = 0. if yoff is None else abs(yoff[0])
+                if (1e-24 <= signal <= 1e24 and np.isfinite(rounded).all()
+                        and (values @ values)*trace <= 4096*signal and shifted_y <= 64*np.sqrt(signal)):
+                    stats = coordinate_statistics(metal, X, target, rounded, xoff, yoff)
+                    if stats is not None:
+                        gap = _dual_gap(rounded.astype(np.float64), *stats, l1, l2, positive)
+                        if gap <= .25*tol*energy[0]:
+                            coef[0] = rounded
+                            passes, gaps, converged = [count], [gap/n], [True]
+                            backend, method = "mlx", "metal-verified-gram"
+        if not passes:
+            cancel_coordinate_statistics(metal)
 
     if use_metal and dense_metal and k == 1 and weights is None and not precompute and not np.any(initial):
         from .._kernels.ridge_aot import proximal_solution

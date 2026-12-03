@@ -137,13 +137,15 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
     ))
     extensions.append(
         Extension(
-            "mlxlearn._kernels._ridge_metal_native",
-            [str(_KERNELS / "_ridge_metal_native.mm")],
+            "mlxlearn._kernels._ridge_cpu_native",
+            [str(_KERNELS / name) for name in ("_ridge_cpu_native.cpp", "_ridge_metal_native.mm")],
             depends=[str(_KERNELS / name) for name in (
-                "_ridge_pipeline.h", "_ridge_sketch_factor.h", "_coordinate_gram.h",
+                "_ridge_block.h", "_ridge_small.h", "_ridge_stream.h", "_coordinate_descent.h",
+                "_coordinate_gram.h", "_coordinate_metal.h", "_ridge_pipeline.h", "_ridge_sketch_factor.h",
             )],
             language="c++",
-            extra_compile_args=["-std=c++17", "-fobjc-arc"],
+            define_macros=[("MLXLEARN_LINKED_RIDGE_METAL", "1")],
+            extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off"],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal", "-framework", "Accelerate"],
             optional=True,
         )
@@ -173,7 +175,6 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         )
     )
     for module, source in (
-        ("mlxlearn._kernels._ridge_cpu_native", "src/mlxlearn/_kernels/_ridge_cpu_native.cpp"),
         ("mlxlearn._solvers._smo_native", "src/mlxlearn/_solvers/_smo_native.cpp"),
         ("mlxlearn._solvers._smo_block_native", "src/mlxlearn/_solvers/_smo_block_native.cpp"),
         ("mlxlearn._kernels._svc_cpu_native", "src/mlxlearn/_kernels/_svc_cpu_native.cpp"),
@@ -182,15 +183,10 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             Extension(
                 module,
                 [source],
-                depends=[str(_KERNELS / name) for name in (
-                    "_ridge_block.h", "_ridge_small.h", "_ridge_stream.h", "_coordinate_descent.h",
-                    "_coordinate_gram.h",
-                )]
-                if module == "mlxlearn._kernels._ridge_cpu_native" else [],
                 language="c++",
                 extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],
                 extra_link_args=["-framework", "Accelerate"]
-                if module in ("mlxlearn._kernels._svc_cpu_native", "mlxlearn._kernels._ridge_cpu_native") else [],
+                if module == "mlxlearn._kernels._svc_cpu_native" else [],
                 optional=True,
             )
         )

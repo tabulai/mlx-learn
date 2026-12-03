@@ -113,6 +113,17 @@ def host_coordinate_gram(x, xoff):
     return None if raw is None else np.frombuffer(raw, dtype=np.float64).reshape(d, d)
 
 
+def start_coordinate_gram(x):
+    start = getattr(_native, "coordinate_syrk_start", None)
+    return start(x) if start is not None else None
+
+
+def collect_coordinate_gram(job, x, xoff):
+    return np.frombuffer(_native.coordinate_syrk_collect(job, _vector(xoff)), dtype=np.float64).reshape(
+        x.shape[1], x.shape[1],
+    )
+
+
 def forward_product(x, b, xoff=None, root=None):
     """Multiply one vector by the centered and optionally row-scaled design."""
     if not _supported(x) or b.size != x.shape[1]:

@@ -55,10 +55,23 @@ class _CoordinateRegression(BackendMixin):
         config = get_config()
         tuning = get_tuning()
         small = (shape is None or shape[0]*shape[1] < 131_072 or shape[1] < 16)
+        plain_layout = sample_weight is None and dense_array_layout(X, y)
+        native_first_fit = (plain_layout and y.size == X.shape[0] and X.shape[1] % 8 == 0
+                            and isinstance(self.precompute, (bool, np.bool_)) and not self.precompute
+                            and self.l1_ratio > 0 and self.max_iter is not None and self.max_iter >= 20
+                            and self.tol >= 1e-5 and y.flags.c_contiguous and y.flags.aligned
+                            and coordinate_gram_available(X))
+        deferred_gpu = config.device == "gpu" and not tuning.force_backend and native_first_fit
+        native_probe = None
+        if deferred_gpu:
+            from .._kernels.ridge_aot import installed
+
+            native_probe = installed
         backend = self._select_backend(
             "fit", capability_check=lambda: self._check_capability(X, check_input),
             prefer_cpu=True, below_crossover=config.device == "auto" and small,
             crossover_detail="compact dense coordinate descent fit", shape=shape,
+            native_gpu=native_probe, native_gpu_forced=deferred_gpu,
         )
         if backend == "sklearn":
             super().fit(X, y, sample_weight=sample_weight, check_input=check_input)
@@ -68,7 +81,8 @@ class _CoordinateRegression(BackendMixin):
         use_metal = backend == "mlx" or (config.device == "auto" and not tuning.force_backend)
         dense_metal = False
         x_center = None
-        if sample_weight is None and dense_array_layout(X, y):
+        first_fit = None
+        if plain_layout:
             n, d = X.shape
             # Accelerate's parallel SYRK is faster in this float32 range
             # than opening Metal. Wider dense fits can use the Metal solver.
@@ -83,9 +97,12 @@ class _CoordinateRegression(BackendMixin):
                 with np.errstate(over="ignore", invalid="ignore"):
                     scale = probe.std() if self.fit_intercept else np.sqrt(np.mean(probe**2))
                 if np.isfinite(scale) and self.alpha*self.l1_ratio*np.sqrt(d) < .4*scale:
-                    from .._kernels.ridge_aot import prepare_fit
+                    from .._kernels.ridge_aot import prepare_fit, start_coordinate_fit
 
-                    dense_metal = prepare_fit()
+                    if backend == "mlx" and native_first_fit:
+                        first_fit = start_coordinate_fit(X, y)
+                    if first_fit is None:
+                        dense_metal = prepare_fit()
             if self.fit_intercept and np.isfinite(y).all():
                 from .._solvers.ridge import checked_center
 
@@ -112,8 +129,12 @@ class _CoordinateRegression(BackendMixin):
                 X, target, weights, initial, alpha=float(self.alpha), l1_ratio=float(self.l1_ratio),
                 fit_intercept=self.fit_intercept, positive=self.positive, precompute=self.precompute,
                 tol=float(self.tol), max_iter=int(self.max_iter), force_metal=backend == "mlx",
-                use_metal=use_metal, x_center=x_center, dense_metal=dense_metal,
+                use_metal=use_metal, x_center=x_center, dense_metal=dense_metal, first_fit=first_fit,
             )
+        if deferred_gpu and solution.backend != "mlx":
+            from .._common.device import resolve_device
+
+            resolve_device("gpu")
         self.coef_ = solution.coef[0] if k == 1 else solution.coef
         self.dual_gap_ = solution.gaps[0] if k == 1 else solution.gaps
         self.n_iter_ = solution.iterations[0] if k == 1 else solution.iterations

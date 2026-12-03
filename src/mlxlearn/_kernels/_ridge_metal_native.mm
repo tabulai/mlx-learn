@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 #include "_coordinate_gram.h"
 #include "_ridge_sketch_factor.h"
 
@@ -54,11 +56,13 @@ struct ReleaseGIL {
 // worker touches no Python objects. Synchronous callers share the same open.
 static id<MTLDevice> first_device;
 static NSException *device_exception;
+static std::atomic<bool> device_open_started{false};
 
 dispatch_group_t opening_device() {
     static dispatch_group_t group;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        device_open_started.store(true, std::memory_order_relaxed);
         group = dispatch_group_create();
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
@@ -88,7 +92,7 @@ struct Library {
     id<MTLBinaryArchive> archive;
     NSMutableDictionary<NSString*,id<MTLComputePipelineState>> *pipelines;
     Pipe pipeline(NSString *name) {
-        // Pipeline construction and cache access take place under the GIL.
+        // The caller serializes access to the library's pipeline cache.
         Pipe p=pipelines[name];
         if (p) return p;
         id<MTLFunction> f=[lib newFunctionWithName:name];
@@ -100,16 +104,7 @@ struct Library {
     }
 };
 
-std::shared_ptr<Library> library(const char *path) {
-    static std::string key;
-    static std::shared_ptr<Library> cached;
-    if (cached && key==path) return cached;
-    {
-        ReleaseGIL released;
-        dispatch_group_wait(opening_device(), DISPATCH_TIME_FOREVER);
-    }
-    // A second fit can fill the cache while this thread waits for the device.
-    if (cached && key==path) return cached;
+std::shared_ptr<Library> create_library(const char *path) {
     if (device_exception) @throw device_exception;
     auto result=std::make_shared<Library>();
     result->dev=first_device;
@@ -124,7 +119,24 @@ std::shared_ptr<Library> library(const char *path) {
     // Other driver versions can still create the pipelines from portable AIR.
     result->archive=ridgeArchive(result->dev,url);
     result->pipelines=[[NSMutableDictionary alloc] init];
-    key=path; cached=result;
+    return result;
+}
+
+// Access the shared cache under the GIL. A first fit may prepare its own
+// library without the GIL and publish it after the GPU submission.
+std::string library_path;
+std::shared_ptr<Library> library_cache;
+
+std::shared_ptr<Library> library(const char *path) {
+    if (library_cache && library_path==path) return library_cache;
+    {
+        ReleaseGIL released;
+        dispatch_group_wait(opening_device(), DISPATCH_TIME_FOREVER);
+    }
+    if (library_cache && library_path==path) return library_cache;
+    auto result=create_library(path);
+    library_path=path;
+    library_cache=result;
     return result;
 }
 
@@ -856,10 +868,17 @@ PyObject *coordinate_hybrid_gram(PyObject*, PyObject *args) {
     });
 }
 
+#include "_coordinate_metal.h"
+
 PyMethodDef methods[]={
     {"proximal_fit",proximal_fit,METH_VARARGS,"Propose penalized coefficients with a matrix-free Metal fit."},
     {"gram",gram_moments,METH_VARARGS,"Compute tall primal Gram and cross moment on Metal."},
     {"coordinate_hybrid_gram",coordinate_hybrid_gram,METH_VARARGS,"Split a float32 Gram across Metal and Accelerate."},
+    {"coordinate_metal_started",coordinate_metal_started,METH_NOARGS,"Whether native device startup has begun."},
+    {"coordinate_statistics_start",coordinate_statistics_start,METH_VARARGS,"Start the original-data Metal residual check."},
+    {"coordinate_statistics_signal",coordinate_statistics_signal,METH_VARARGS,"Supply the fitted coefficients to the GPU."},
+    {"coordinate_statistics_collect",coordinate_statistics_collect,METH_O,"Collect partial Metal residual statistics."},
+    {"coordinate_statistics_cancel",coordinate_statistics_cancel,METH_O,"Unblock a discarded residual calculation."},
     {"prepare_device",prepare_device,METH_NOARGS,"Begin opening the device for a Ridge fit."},
     {"cg_start_primal_refined",cg_start<true,true>,METH_VARARGS,"Solve and refine a centered tall double system before synchronization."},
     {"cg_start_refined",cg_start<true>,METH_VARARGS,"Solve and refine a centered wide double system before synchronization."},

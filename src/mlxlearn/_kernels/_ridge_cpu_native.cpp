@@ -5,6 +5,7 @@
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,10 @@
 #include <stdexcept>
 #include <vector>
 #include "_coordinate_gram.h"
+
+#ifdef MLXLEARN_LINKED_RIDGE_METAL
+PyMODINIT_FUNC PyInit__ridge_metal_native();
+#endif
 
 namespace {
 struct Buffer {
@@ -348,6 +353,44 @@ PyObject* lattice(PyObject*, PyObject* args) {
 #include "_ridge_stream.h"
 #include "_coordinate_descent.h"
 
+constexpr auto coordinate_job_name = "mlxlearn.coordinate.host_gram";
+
+struct CoordinateGramJob {
+    struct Panel {
+        coordinate_gram::Panels* panels;
+        size_t index;
+    };
+
+    Buffer data;
+    std::unique_ptr<coordinate_gram::Panels> panels;
+    std::array<Panel, coordinate_gram::Panels::count> jobs;
+    dispatch_group_t work = nullptr;
+
+    void wait() {
+        if (work && dispatch_group_wait(work, DISPATCH_TIME_NOW)) {
+            Py_BEGIN_ALLOW_THREADS
+            dispatch_group_wait(work, DISPATCH_TIME_FOREVER);
+            Py_END_ALLOW_THREADS
+        }
+    }
+    ~CoordinateGramJob() {
+        wait();
+        if (work) dispatch_release(work);
+    }
+};
+
+PyObject* centered_coordinate_gram(const coordinate_gram::Panels& panels, const double* mean) {
+    const size_t n = panels.rows, d = panels.columns;
+    std::unique_ptr<double[]> result(new double[d*d]);
+    Py_BEGIN_ALLOW_THREADS
+    for (size_t i=0; i<d; ++i) for (size_t j=0; j<=i; ++j) {
+        const double value = panels.value(i, j)-coordinate_gram::mean_product(mean, n, i, j);
+        result[i*d+j] = result[j*d+i] = value;
+    }
+    Py_END_ALLOW_THREADS
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(result.get()), d*d*sizeof(double));
+}
+
 PyObject* coordinate_syrk(PyObject*, PyObject* args) {
     PyObject *x, *offset;
     if (!PyArg_ParseTuple(args, "OO", &x, &offset)) return nullptr;
@@ -357,22 +400,66 @@ PyObject* coordinate_syrk(PyObject*, PyObject* args) {
     if (data.v.itemsize != 4 || !coordinate_gram::supported(n, d)) Py_RETURN_NONE;
     try {
         coordinate_gram::Panels panels(static_cast<const float*>(data.v.buf), n, d);
-        std::unique_ptr<double[]> result(new double[d*d]);
         Py_BEGIN_ALLOW_THREADS
         dispatch_apply_f(panels.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                          &panels, panels.multiply);
-        for (size_t i=0; i<d; ++i) for (size_t j=0; j<=i; ++j) {
-            const double value = panels.value(i, j)-coordinate_gram::mean_product(mean.doubles(), n, i, j);
-            result[i*d+j] = result[j*d+i] = value;
-        }
         Py_END_ALLOW_THREADS
-        return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(result.get()), d*d*sizeof(double));
+        return centered_coordinate_gram(panels, mean.doubles());
     } catch (const std::bad_alloc&) {
         return PyErr_NoMemory();
     }
 }
 
+PyObject* coordinate_syrk_start(PyObject*, PyObject* x) {
+    try {
+        auto job = std::make_unique<CoordinateGramJob>();
+        auto& data = job->data;
+        if (!data.get(x, 2)) return nullptr;
+        const size_t n = data.v.shape[0], d = data.v.shape[1];
+        if (data.v.itemsize != 4 || !coordinate_gram::supported(n, d)) Py_RETURN_NONE;
+        job->panels = std::make_unique<coordinate_gram::Panels>(static_cast<const float*>(data.v.buf), n, d);
+        job->work = dispatch_group_create();
+        const auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        for (size_t i=0; i<job->jobs.size(); ++i) {
+            job->jobs[i] = {job->panels.get(), i};
+            dispatch_group_async_f(job->work, queue, &job->jobs[i], [](void* context) {
+                const auto& panel = *static_cast<const CoordinateGramJob::Panel*>(context);
+                coordinate_gram::Panels::multiply(panel.panels, panel.index);
+            });
+        }
+        auto* capsule = PyCapsule_New(job.get(), coordinate_job_name, [](PyObject* input) {
+            delete static_cast<CoordinateGramJob*>(PyCapsule_GetPointer(input, coordinate_job_name));
+        });
+        if (capsule) job.release();
+        return capsule;
+    } catch (const std::bad_alloc&) {
+        return PyErr_NoMemory();
+    }
+}
+
+PyObject* coordinate_syrk_collect(PyObject*, PyObject* args) {
+    PyObject *capsule, *offset;
+    if (!PyArg_ParseTuple(args, "OO", &capsule, &offset)) return nullptr;
+    auto* job = static_cast<CoordinateGramJob*>(PyCapsule_GetPointer(capsule, coordinate_job_name));
+    if (!job) return nullptr;
+    Buffer mean;
+    if (!mean.optional(offset, job->panels->columns)) return nullptr;
+    try {
+        job->wait();
+        return centered_coordinate_gram(*job->panels, mean.doubles());
+    } catch (const std::bad_alloc&) {
+        return PyErr_NoMemory();
+    }
+}
+
+#ifdef MLXLEARN_LINKED_RIDGE_METAL
+PyObject* metal_runtime(PyObject*, PyObject*) { return PyInit__ridge_metal_native(); }
+#endif
+
 PyMethodDef methods[] = {
+#ifdef MLXLEARN_LINKED_RIDGE_METAL
+    {"metal_runtime", metal_runtime, METH_NOARGS, "Expose the linked Metal fit functions."},
+#endif
     {"block_product", block_product, METH_VARARGS, "Batched original-precision Ridge products."},
     {"stream_moments", stream_moments, METH_VARARGS, "Fused Gram, cross products and column sums."},
     {"small_fit", small_fit, METH_VARARGS, "Fit a small unweighted Ridge system."},
@@ -387,6 +474,8 @@ PyMethodDef methods[] = {
     {"ols_statistics", ols_statistics, METH_VARARGS, "Residual statistics with input-precision centering."},
     {"coordinate_descent", coordinate_descent, METH_VARARGS, "Dense penalized coordinate descent."},
     {"coordinate_syrk", coordinate_syrk, METH_VARARGS, "Float32 Gram with float64 centering."},
+    {"coordinate_syrk_start", coordinate_syrk_start, METH_O, "Start parallel coordinate Gram panels."},
+    {"coordinate_syrk_collect", coordinate_syrk_collect, METH_VARARGS, "Collect and center the Gram."},
     {"lattice", lattice, METH_VARARGS, "Check exact multiples of a fixed binary step."},
     {nullptr, nullptr, 0, nullptr}
 };

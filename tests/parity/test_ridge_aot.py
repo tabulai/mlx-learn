@@ -10,7 +10,9 @@ from mlxlearn._kernels import ridge_aot
 
 def test_stale_editable_extension_declines_before_device_setup(monkeypatch):
     from mlxlearn import _kernels
+    from mlxlearn._kernels import ridge_host
 
+    monkeypatch.setattr(ridge_host, "_native", None)
     monkeypatch.setattr(_kernels, "_ridge_metal_native", object(), raising=False)
     assert ridge_aot._runtime.__wrapped__() is None
 

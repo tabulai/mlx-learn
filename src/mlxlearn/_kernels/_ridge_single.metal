@@ -396,6 +396,47 @@ kernel void ridge_primal_##WIDTH##_##TS##_##ROWS(device const uint2* x [[buffer(
 PRIMAL_ENTRY(1024,128,32)
 PRIMAL_ENTRY(2048,256,16)
 
+// Leave the stored binary32 design and response intact. A two-word
+// residual retains the intercept's low bits before the adjoint reduction.
+kernel void ridge_coordinate_statistics(device const float *x [[buffer(0)]],
+        device const float *y [[buffer(1)]], device const float *coef [[buffer(2)]],
+        device float2 *partial [[buffer(3)]], constant uint &d [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float2 shared[4];
+    constexpr uint slots=6, rows=8;
+    float2 adjoint[slots]={}, energy=0, sum=0;
+    float b[slots];
+    for (uint k=0;k<slots;++k) {
+        const uint j=tid+128*k;
+        b[k]=j<d ? coef[j] : 0.f;
+    }
+    const float2 shift=float2(coef[d],coef[d+1]);
+    for (uint i=group*rows;i<(group+1)*rows;++i) {
+        float2 dot=0;
+        float values[slots];
+        for (uint k=0;k<slots;++k) {
+            const uint j=tid+128*k;
+            values[k]=j<d ? x[i*d+j] : 0.f;
+            dot=two_fma(dot,float2(values[k],0.f),float2(b[k],0.f));
+        }
+        const float2 residual=two_add(two_add(float2(y[i],0.f),shift),-ridge_sum_pair(dot,tid,128,shared));
+        for (uint k=0;k<slots;++k) adjoint[k]=two_fma(adjoint[k],float2(values[k],0.f),residual);
+        if (tid==0) {
+            energy=two_fma(energy,residual,residual);
+            sum=two_add(sum,residual);
+        }
+    }
+    device float2 *out=partial+group*(d+2);
+    for (uint k=0;k<slots;++k) {
+        const uint j=tid+128*k;
+        if (j<d) out[j]=adjoint[k];
+    }
+    if (tid==0) {
+        out[d]=energy;
+        out[d+1]=sum;
+    }
+}
+
 kernel void ridge_primal_collect(device const float2* partial [[buffer(0)]],device const float* coef [[buffer(1)]],
     device const float4* meta [[buffer(2)]],device float* rhs [[buffer(3)]],constant uint2& shape [[buffer(4)]],
     constant float2& alpha [[buffer(5)]],uint tid [[thread_index_in_threadgroup]],uint g [[threadgroup_position_in_grid]]) {
