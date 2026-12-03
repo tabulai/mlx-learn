@@ -1,6 +1,6 @@
 # Dense Ridge on an M4 Max
 
-This unreleased implementation fits dense, unconstrained Ridge models on Apple silicon.
+Version 0.1.9 adds dense, unconstrained Ridge fits on Apple silicon.
 It supports float32 and float64 inputs, multiple targets with shared or distinct
 penalties, sample weights, and an unpenalized intercept.
 

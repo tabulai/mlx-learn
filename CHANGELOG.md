@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.9] — 2026-12-03
+
+### Added
+
 - Added dense Lasso and ElasticNet, including sklearn patching, weighted and
   multi-target fits, positivity, and warm starts. Eligible fits use Ridge's
   precompiled Metal Gram product and check the dual gap on the original data.
@@ -13,12 +17,8 @@ All notable changes to this project are documented here. The format follows
   float32 fits use parallel CPU Gram products in automatic mode and can split
   the product across CPU and Metal on warm GPU fits. On the first eligible
   GPU fit, Accelerate builds the Gram matrix during Metal startup. Metal then
-  computes part of the original-data dual-gap check. Targeted linear patches
-  avoid importing unrelated estimator families. [Cold and warm benchmarks](docs/linear-family-forced-metal-performance.md)
-- Accelerated LinearRegression with streaming moments and an exact Metal Gram
-  path for eligible quantized data. The rank and singular-value checks still
-  apply. [CPU and Metal benchmarks](docs/linear-family-performance.md)
-
+  computes part of the original-data dual-gap check.
+  [Cold and warm benchmarks](docs/linear-family-forced-metal-performance.md)
 - Added dense `mlxlearn.linear_model.Ridge` and support for `patch_sklearn(["Ridge"])`.
   Large fits can use Metal matrix products and iterative corrections. The solver
   checks the result against the weighted training data in double precision.
@@ -32,6 +32,13 @@ All notable changes to this project are documented here. The format follows
   preconditioner on the GPU. Tall fits can form the Gram matrix and cross product
   with precompiled Metal kernels. Eligible tall and wide float64 fits compute a correction
   before the first GPU synchronization. [Cold and warm fit timings](docs/ridge-native-gram-performance.md)
+
+### Changed
+
+- Accelerated LinearRegression with streaming CPU moments and an exact Metal Gram
+  path for eligible quantized data. The solver certifies rank and singular values.
+  [CPU and Metal benchmarks](docs/linear-family-performance.md)
+- Targeted linear-model patches avoid importing unrelated estimator families.
 
 ## [0.1.8] — 2026-12-01
 
@@ -913,7 +920,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/tabulai/mlx-learn/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/tabulai/mlx-learn/compare/v0.1.5...v0.1.6

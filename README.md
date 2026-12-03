@@ -38,7 +38,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 ## Status
 
-**`0.1.8` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
+**`0.1.9` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
 
 | Estimator | Status |
 |---|---|
@@ -48,24 +48,28 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.neighbors.RadiusNeighborsClassifier` | 0.1.7 |
 | `mlxlearn.neighbors.RadiusNeighborsRegressor` | 0.1.7 |
 | `mlxlearn.linear_model.LogisticRegression` | 0.1.0 |
-| `mlxlearn.linear_model.LinearRegression` | 0.1.7, certified dense OLS. Unreleased streaming and exact Metal paths |
+| `mlxlearn.linear_model.LinearRegression` | 0.1.7, certified dense OLS. Streaming CPU and exact Metal paths since 0.1.9 |
+| `mlxlearn.linear_model.Ridge` | 0.1.9, [dense CPU and Metal solvers](docs/ridge-performance.md) |
+| `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | 0.1.9, dense CPU and Metal fits with dual-gap checks |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
-| `mlxlearn.linear_model.Ridge` | unreleased, [dense CPU and Metal solvers](docs/ridge-performance.md) and [cold and warm Metal benchmarks against stock scikit-learn](docs/ridge-native-gram-performance.md) |
-| `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | unreleased, dense CPU and Metal fits with dual-gap checks |
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
 | tree ensembles | out of scope |
 
 ## Recent benchmark highlights
 
-[Cold and warm LinearRegression, Lasso and ElasticNet timings](docs/linear-family-cold-performance.md)
-
-[Forced Metal and automatic Lasso and ElasticNet timings](docs/linear-family-forced-metal-performance.md)
-
+- **Dense regression (0.1.9).** On an M4 Max, cold `LinearRegression` fits ran
+  5.35–17.10× as fast across five workloads. On a 65,536 × 512 correlated
+  float32 design with `device="gpu"`, cold `Lasso` and `ElasticNet` fits ran
+  5.39× and 5.27× as fast, respectively, and warm fits ran about 9× as fast.
+  These ratios compare fit times with stock scikit-learn 1.9.1. The reports
+  include setup time and results for smaller workloads.
+  [LinearRegression and coordinate-descent timings](docs/linear-family-forced-metal-performance.md) ·
+  [Ridge timings](docs/ridge-native-gram-performance.md)
 - **Cost-based revival (0.1.8).** Set `revival="cost"` on `EMeans` or `OMeans` to
   move centroids that contribute little to the fit and split elongated clusters.
   The default is `revival="mass"`. Across five embedding datasets at 16,384
@@ -235,7 +239,7 @@ CI tests only valid pairs — see [`docs/support_matrix.md`](docs/support_matrix
 pip install mlx-learn
 ```
 
-Version `0.1.8` provides Apple silicon wheels for Python 3.10–3.13 with Metal
+Version `0.1.9` provides Apple silicon wheels for Python 3.10–3.13 with Metal
 and C++ CPU extensions. Source builds can also include these optional extensions.
 The KNN CPU extension handles small workloads and is compiled at build time;
 fitting or querying never invokes the C++ compiler. A compatible wheel includes
