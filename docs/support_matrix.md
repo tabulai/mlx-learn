@@ -67,8 +67,8 @@ The latest release benchmarks use MLX 0.32.4.
 | `neighbors.RadiusNeighborsRegressor` | 0.1.7 | exact Euclidean radius search, uniform or distance-weighted means | same as the radius classifier |
 | `linear_model.LogisticRegression` | 0.1.0 | L-BFGS, L2 / unpenalized | `l1`/`elasticnet`, non-`lbfgs` solvers, `dual=True`, sparse, `warm_start` |
 | `linear_model.LinearRegression` | 0.1.7 | dense OLS with rank certification, multi-output, weights, and Metal for eligible quantized data | `positive=True`, sparse inputs, and automatic patched fits outside the [measured size and dtype ranges](linear-regression-2026-11-22.md#routing) |
-| `linear_model.Ridge` | unreleased | dense unconstrained fits, single or per-target penalties, sample weights, Metal and host solvers | sparse inputs, `positive=True`, and explicit solvers other than `cholesky` |
-| `linear_model.Lasso`, `linear_model.ElasticNet` | unreleased | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
+| `linear_model.Ridge` | 0.1.9 | dense unconstrained fits, single or per-target penalties, sample weights, Metal and host solvers | sparse inputs, `positive=True`, and explicit solvers other than `cholesky` |
+| `linear_model.Lasso`, `linear_model.ElasticNet` | 0.1.9 | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 

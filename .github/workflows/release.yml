@@ -90,6 +90,7 @@ jobs:
           import sklearn.linear_model
           import sklearn.neighbors
           stock_ridge = sklearn.linear_model.Ridge
+          stock_coordinate = (sklearn.linear_model.Lasso, sklearn.linear_model.ElasticNet)
           original = sklearn.decomposition.PCA
           mlxlearn.patch_sklearn()
           assert sklearn.decomposition.PCA is not original
@@ -101,6 +102,14 @@ jobs:
               np.testing.assert_allclose(linear.predict(X[:4]), y[:4], atol=1e-12)
               ridge = sklearn.linear_model.Ridge().fit(X, y)
               np.testing.assert_allclose(ridge.coef_, stock_ridge().fit(X, y).coef_, rtol=1e-10, atol=1e-12)
+              for stock in stock_coordinate:
+                  patched = getattr(sklearn.linear_model, stock.__name__)
+                  assert patched is not stock
+                  options = dict(alpha=0.1, tol=1e-10)
+                  model = patched(**options).fit(X, y)
+                  assert model.execution_backend_ == "cpu"
+                  expected = stock(**options).fit(X, y)
+                  np.testing.assert_allclose(model.predict(X), expected.predict(X), rtol=1e-8, atol=1e-8)
               points = np.arange(4, dtype=np.float32).reshape(-1, 1)
               queries = np.array([[0.5], [2.5]], dtype=np.float32)
               classifier = sklearn.neighbors.RadiusNeighborsClassifier(radius=0.5).fit(points, [0, 0, 1, 1])
@@ -110,6 +119,8 @@ jobs:
               assert classifier.last_query_backend_ == regressor.last_query_backend_ == "cpu"
           mlxlearn.unpatch_sklearn()
           assert sklearn.decomposition.PCA is original
+          for stock in stock_coordinate:
+              assert getattr(sklearn.linear_model, stock.__name__) is stock
           X32 = X.astype(np.float32)
           for estimator in (
               KMeans(n_clusters=4, n_init=1, max_iter=2, random_state=0),
