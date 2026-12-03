@@ -162,6 +162,10 @@ class Tuning:
     linreg_wide_max_features: int = 4_096  # 0 disables the patched wide tier
     linreg_max_target_ratio: float = 1.0  # n_targets <= ratio * n_features for tall fits
     linreg_threads: int = 0  # host threads for OLS row passes; 0 chooses automatically
+    # Narrow fits use the native host kernels. Start Metal device discovery
+    # only at the dimension where the dense Ridge solver can use it.
+    ridge_min_dimension: int = 192
+    ridge_min_work: int = 2_000_000  # elements in the dense design
     #
     # SVC is the same story again, and worse -- but the axis that matters is
     # *width*, not height. Over a 64-configuration grid at d in {10, 20} mlxlearn

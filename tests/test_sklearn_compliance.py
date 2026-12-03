@@ -26,7 +26,7 @@ import pytest
 from sklearn.utils.estimator_checks import check_estimator
 
 from mlxlearn.decomposition import PCA
-from mlxlearn.linear_model import LinearRegression, LogisticRegression
+from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
     KNeighborsRegressor,
@@ -46,6 +46,7 @@ from mlxlearn.svm import SVC
 #: test below re-derives it from scikit-learn when that module is importable, so
 #: this list cannot silently drift out of date.
 INHERITED_FAILURES: dict[str, set[str]] = {
+    "Ridge": {"check_non_transformer_estimators_n_iter"},
     "LogisticRegression": {
         "check_sample_weight_equivalence_on_dense_data",
         "check_sample_weight_equivalence_on_sparse_data",
@@ -73,6 +74,7 @@ LAYER1 = [
     RadiusNeighborsRegressor,
     LinearRegression,
     LogisticRegression,
+    Ridge,
     PCA,
     SVC,
 ]
@@ -84,6 +86,7 @@ LAYER2 = [
     patched.RadiusNeighborsRegressor,
     patched.LinearRegression,
     patched.LogisticRegression,
+    patched.Ridge,
     patched.PCA,
     patched.SVC,
 ]
@@ -147,7 +150,8 @@ def test_inherited_failures_match_what_sklearn_declares():
     import sklearn.linear_model
     import sklearn.svm
 
-    for base, name in ((sklearn.svm.SVC, "SVC"), (sklearn.linear_model.LogisticRegression, "LogisticRegression")):
+    for base, name in ((sklearn.svm.SVC, "SVC"), (sklearn.linear_model.LogisticRegression, "LogisticRegression"),
+                       (sklearn.linear_model.Ridge, "Ridge")):
         declared = set(get_expected(base()))
         assert INHERITED_FAILURES[name] == declared, (
             f"scikit-learn's expected failures for {name} changed to {sorted(declared)}; "

@@ -208,8 +208,11 @@ def test_registry_contains_only_gated_estimators():
         "sklearn.neighbors.KNeighborsRegressor",
         "sklearn.neighbors.RadiusNeighborsClassifier",
         "sklearn.neighbors.RadiusNeighborsRegressor",
+        "sklearn.linear_model.ElasticNet",
+        "sklearn.linear_model.Lasso",
         "sklearn.linear_model.LinearRegression",
         "sklearn.linear_model.LogisticRegression",
+        "sklearn.linear_model.Ridge",
         "sklearn.decomposition.PCA",
         "sklearn.svm.SVC",
     }
@@ -346,3 +349,30 @@ def test_patched_estimator_works_in_grid_search(classification_data):
         cv=2,
     ).fit(X[:1500], y[:1500])
     assert search.best_params_["n_neighbors"] in (3, 5)
+
+
+def test_targeted_linear_patch_loads_only_its_estimator_family():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", """
+import sys
+from mlxlearn import patch_sklearn, unpatch_sklearn
+from sklearn import linear_model
+
+originals = linear_model.Lasso, linear_model.ElasticNet
+patch_sklearn(["Lasso", "ElasticNet"])
+assert all(cls.__module__.startswith("mlxlearn") for cls in (linear_model.Lasso, linear_model.ElasticNet))
+assert not {"mlx.core", "mlxlearn.neighbors", "mlxlearn.decomposition", "mlxlearn.svm"} & sys.modules.keys()
+unpatch_sklearn(["Lasso", "ElasticNet"])
+assert (linear_model.Lasso, linear_model.ElasticNet) == originals
+"""], check=True)
+
+
+def test_patched_linear_classes_resolve_from_the_previous_pickle_module():
+    import pickle
+
+    from mlxlearn.patching._linear import ElasticNet, Lasso
+
+    assert pickle.loads(b"cmlxlearn.patching._estimators\nLasso\n.") is Lasso
+    assert pickle.loads(b"cmlxlearn.patching._estimators\nElasticNet\n.") is ElasticNet

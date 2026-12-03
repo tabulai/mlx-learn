@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Added dense Lasso and ElasticNet, including sklearn patching, weighted and
+  multi-target fits, positivity, and warm starts. Eligible fits use Ridge's
+  precompiled Metal Gram product and check the dual gap on the original data.
+  Wider dense fits can use a matrix-free Metal solve. Tall, moderate-width
+  float32 fits use parallel CPU Gram products in automatic mode and can split
+  the product across CPU and Metal on warm GPU fits. On the first eligible
+  GPU fit, Accelerate builds the Gram matrix during Metal startup. Metal then
+  computes part of the original-data dual-gap check. Targeted linear patches
+  avoid importing unrelated estimator families. [Cold and warm benchmarks](docs/linear-family-forced-metal-performance.md)
+- Accelerated LinearRegression with streaming moments and an exact Metal Gram
+  path for eligible quantized data. The rank and singular-value checks still
+  apply. [CPU and Metal benchmarks](docs/linear-family-performance.md)
+
+- Added dense `mlxlearn.linear_model.Ridge` and support for `patch_sklearn(["Ridge"])`.
+  Large fits can use Metal matrix products and iterative corrections. The solver
+  checks the result against the weighted training data in double precision.
+  It supports an unpenalized intercept, sample weights and a penalty per target.
+  Fused Metal kernels prepare the design and solve multiple target penalties
+  against a shared Gram matrix. [M4 Max benchmarks and numerical checks](docs/ridge-fusion-performance.md)
+  The Apple silicon wheel includes precompiled pipelines for single-target fits.
+  [Precompiled pipeline benchmarks](docs/ridge-precompiled-performance.md)
+  First fits overlap Metal device selection with validation. Eligible single-target fits
+  use a compact working design, and correlated designs can build a Nyström
+  preconditioner on the GPU. Tall fits can form the Gram matrix and cross product
+  with precompiled Metal kernels. Eligible tall and wide float64 fits compute a correction
+  before the first GPU synchronization. [Cold and warm fit timings](docs/ridge-native-gram-performance.md)
+
 ## [0.1.8] — 2026-12-01
 
 ### Added

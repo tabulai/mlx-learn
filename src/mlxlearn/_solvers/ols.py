@@ -218,6 +218,7 @@ def solve_ols(
     *,
     sample_weight: np.ndarray | None = None,
     config: OLSConfig,
+    use_metal: bool = False,
 ) -> OLSSolution:
     """Fit ordinary least squares.
 
@@ -237,6 +238,8 @@ def solve_ols(
         for ``X``. With ``fit_intercept=True`` the weights must not sum to zero
         (the weighted means are undefined).
     config : OLSConfig
+    use_metal : bool, default=False
+        Allow an exact Metal Gram for inputs on a bounded binary lattice.
 
     Returns
     -------
@@ -297,7 +300,9 @@ def solve_ols(
         if single_feature:
             out = _solve_one_feature(X, prep)
         elif n_samples >= n_features:
-            out = _solve_tall(X, prep, sw, rcond, eps, threads)
+            out, moments = _streamed_tall(X, prep, rcond, eps, use_metal) if sw is None else (None, None)
+            if out is None:
+                out = _solve_tall(X, prep, sw, rcond, eps, threads, moments=moments)
         else:
             out = _solve_wide(X, prep, sw, rcond, eps, threads)
         if out is None:
@@ -698,10 +703,10 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_pool_after_fork)
 
 
-def _check_process() -> None:
+def _check_process(estimator: str = "LinearRegression") -> None:
     if _FORKED_MACOS_CHILD:
         raise RuntimeError(
-            "LinearRegression inherited the macOS numerical runtime after fork. "
+            f"{estimator} inherited the macOS numerical runtime after fork. "
             "Use multiprocessing's 'spawn' start method for this operation."
         )
 
@@ -902,7 +907,7 @@ def _stock_block(X, prep, a, b, out):
     out[:, d:] = yb
 
 
-def _prepare_tall(X, prep, threads):
+def _prepare_tall(X, prep, threads, *, moments=None):
     """Stock's centred, weighted augmented design A = [Xc | yc] and its chunked Gram.
 
     Returns ``(A, M, depth, top)``: ``M`` holds ``X^T X`` and ``X^T Y``, and
@@ -910,7 +915,8 @@ def _prepare_tall(X, prep, threads):
     :func:`_targets_out_of_range`, gathered while the chunk is in cache). With
     few targets one SYRK on the augmented block is cheapest; with many, the
     k x k target block would dominate, so ``X^T X`` and ``X^T Y`` are separate
-    products.
+    products. A rejected streamed host solve can reuse its computed moments
+    while the row panels are assembled for a rank-sensitive fallback.
     """
     n, d = X.shape
     k = prep.k
@@ -926,26 +932,31 @@ def _prepare_tall(X, prep, threads):
     augmented = k <= max(8, d // 4)
 
     def fill(chunks):
-        M = np.zeros((width, width) if augmented else (d, c))
+        M = np.zeros((width, width) if augmented else (d, c)) if moments is None else None
         top = np.zeros(k)
         for a, b in chunks:
             block = A[a:b]
             _stock_block(X, prep, a, b, block)
-            if augmented:
-                full = store[a:b]
-                M += full.T @ full
-            else:
-                xb = block[:, :d]
-                M[:d, :d] += xb.T @ xb
-                M[:d, d:c] += xb.T @ block[:, d:]
+            if M is not None:
+                if augmented:
+                    full = store[a:b]
+                    M += full.T @ full
+                else:
+                    xb = block[:, :d]
+                    M[:d, :d] += xb.T @ xb
+                    M[:d, d:c] += xb.T @ block[:, d:]
             np.maximum(top, np.max(np.abs(block[:, d:]), axis=0), out=top)
         return M, top
 
     M = None
     top = None
     for part, part_top in _map(fill, groups, threads):
-        M = part if M is None else M + part
+        if part is not None:
+            M = part if M is None else M + part
         top = part_top if top is None else np.maximum(top, part_top)
+    if moments is not None:
+        matrix, depth = moments
+        return A, matrix, depth, top
     # Rows per chunk inside one product, then the chunk and thread sums.
     depth = min(rows, n) + n_chunks + len(groups)
     return A, M[:d, :c], depth, top
@@ -1221,9 +1232,116 @@ def _refine(residual, gradient, apply, b, smax, kappa, dim, steps_cap=_MAX_STEPS
 # --------------------------------------------------------------------------- tall solve
 
 
-def _solve_tall(X, prep, sw, rcond, eps, threads):
+def _exact_metal_moments(X, prep):
+    """Use the precompiled product when every FP32 Gram sum is exact."""
+    from .._kernels.ridge_gram import precompiled_gram_layout, precompiled_primal_gram
+    from .._kernels.ridge_host import on_lattice
+
+    if not precompiled_gram_layout(X, prep.y):
+        return None
+    n, _ = X.shape
+    bound = math.isqrt((1 << 24) // n)
+    probes = X[np.linspace(0, n-1, 8, dtype=int)].astype(np.float64)
+    peak = float(np.max(np.abs(probes)))
+    if not 2.**-20 <= peak <= 2.**20:
+        return None
+    exponent = math.ceil(math.log2(peak / bound))
+    step = math.ldexp(1., exponent)
+    scaled = probes / step
+    if np.any(scaled != np.trunc(scaled)):
+        return None
+    while np.any(scaled) and np.all(np.remainder(scaled, 2) == 0):
+        step *= 2
+        scaled *= .5
+    if prep.x_off is not None and X.dtype == np.float32:
+        # Center after the product only if this gives the same entries as
+        # subtracting in float32, for every possible value of each column.
+        shifted = np.arange(-bound, bound+1)[:, None] * step - prep.x_off64
+        if np.any(shifted != shifted.astype(np.float32)):
+            return None
+    if not on_lattice(X, step, bound):
+        return None
+    gram, rhs = precompiled_primal_gram(X, prep.y, y_offset=prep.y_off64)
+    if gram is None:
+        return None
+    raw_trace = float(np.trace(gram))
+    if prep.x_off is not None:
+        gram -= n * np.outer(prep.x_off64, prep.x_off64)
+    # Uncentered columns are exact on this lattice, including their sums.
+    # In double precision, centering and the rank-one subtraction add
+    # O(u) error relative to the raw energy, including for large offsets.
+    return gram, rhs, 32 * _U * raw_trace
+
+
+def _streamed_tall(X, prep, rcond, eps, use_metal):
+    """Certify the fast full-rank solve before allocating a centered design."""
     n, d = X.shape
-    A, M, depth, top = _prepare_tall(X, prep, threads)
+    host_moments = None
+    if n < 8192 or d < 16 or prep.k != 1 or not X.flags.c_contiguous:
+        return None, host_moments
+    from .._kernels.ridge_host import ols_moments, residual_statistics
+
+    moments = _exact_metal_moments(X, prep) if use_metal else None
+    if moments is not None:
+        gram, rhs, error = moments
+        method = "metal-gram"
+    else:
+        moments = ols_moments(X, prep.y, prep.x_off64, prep.y_off64)
+        if moments is None:
+            return None, host_moments
+        gram, rhs = moments[:d, :d], moments[:d, d:]
+        stride = (d+8)//8*8  # one additional target column
+        rows = max(128, min(1024, 65536//stride))
+        parts = min(12, n, (n*d+32767)//32768)
+        panels = (n + parts*rows - 1)//(parts*rows)
+        depth = 2*rows+panels+parts+8
+        error = _gamma(depth) * float(np.trace(gram))
+        host_moments = (moments[:d], depth)
+        method = "gram"
+    trace = float(np.trace(gram))
+    if not (1e-250 < trace < 1e250 and np.isfinite(rhs).all() and np.isfinite(gram).all()):
+        return None, None
+    if _targets_out_of_range(_stock_targets(prep.y, prep.y_off, None), trace):
+        return None, host_moments
+    lam = _eigvalsh(gram)
+    smallest, largest = float(lam[0]), float(lam[-1])
+    error += 4*d*_U*max(largest, 0.)
+    # Bound the error in every singular value, then clear the installed
+    # sklearn cutoff on both ends including its LAPACK rounding band.
+    if not smallest > max(5e7 * error, _RHO * largest):
+        return None, host_moments
+    smax = math.sqrt(largest + error)
+    smin = math.sqrt(smallest - error)
+    band = _rounding_band(eps, n, d, smax, math.sqrt(trace))
+    if smin - band <= rcond * (smax + band):
+        return None, host_moments
+    try:
+        factor = linalg.cho_factor(gram, lower=True, check_finite=False)
+    except linalg.LinAlgError:
+        return None, host_moments
+
+    def apply(gradient):
+        return linalg.cho_solve(factor, gradient, check_finite=False)
+
+    def residual(coef):
+        stats = residual_statistics(X, prep.y, coef, prep.x_off, prep.y_off, stock_rounding=True)
+        if stats is None:
+            return _Pass(np.full_like(rhs, np.nan), np.inf)
+        grad, energy = stats
+        if not math.isfinite(energy):
+            return _Pass(np.full_like(rhs, np.nan), np.inf)
+        return _Pass(grad[:, None], math.sqrt(energy))
+
+    coef, ok = _refine(residual, lambda r: r.gradient, apply, apply(rhs), smax, smax/smin, d,
+                       steps_cap=6)
+    if not ok or not np.isfinite(coef).all():
+        return None, host_moments
+    return (coef, d, np.sqrt(lam[::-1]), method), None
+
+
+def _solve_tall(X, prep, sw, rcond, eps, threads, *, moments=None):
+    n, d = X.shape
+    A, M, depth, top = _prepare_tall(X, prep, threads, moments=moments)
     # The centred design is stock's own (same offsets, same rounding), so the
     # band only has to cover gelsd's backward error.
     frob = math.sqrt(max(float(np.trace(M[:d, :d])), 0.0))

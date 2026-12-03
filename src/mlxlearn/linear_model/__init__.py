@@ -1,16 +1,28 @@
-"""Linear models, accelerated with MLX and the host.
-
-:class:`LogisticRegression` covers one solver: L-BFGS on the L2-penalized (or
-unpenalized) multinomial/binomial log-loss, on Metal. :class:`LinearRegression`
-covers dense ordinary least squares, including multi-output targets and sample
-weights, with a host solver that certifies scikit-learn's rank decisions.
-``positive=True`` raises rather than being quietly ignored — non-negative least
-squares is a different solver.
-"""
+"""Linear classifiers and regressors with Metal and host solvers."""
 
 from __future__ import annotations
 
-from ._linear import LinearRegression
-from ._logistic import LogisticRegression
+from typing import TYPE_CHECKING
 
-__all__ = ["LinearRegression", "LogisticRegression"]
+from ._coordinate_descent import ElasticNet, Lasso
+from ._linear import LinearRegression
+from ._ridge import Ridge
+
+if TYPE_CHECKING:
+    from ._logistic import LogisticRegression
+
+__all__ = ["ElasticNet", "Lasso", "LinearRegression", "LogisticRegression", "Ridge"]
+
+
+
+def __getattr__(name: str):
+    if name == "LogisticRegression":
+        from ._logistic import LogisticRegression
+
+        globals()[name] = LogisticRegression
+        return LogisticRegression
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
