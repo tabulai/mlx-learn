@@ -92,6 +92,7 @@ jobs:
       - name: GPU numerical and subinterpreter regressions
         run: >-
           python -m pytest -q
+          tests/parity/test_decision_tree_metal.py
           tests/unit/test_native_log1p.py
           tests/unit/test_device_seeded_tolerance.py
           tests/unit/test_hessian_sketch.py
@@ -149,7 +150,8 @@ jobs:
               assert any(n.endswith("/_metal_loop.abi3.so") for n in wheel.namelist())
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
-              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
+              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native",
+                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           print(name)
@@ -177,9 +179,13 @@ jobs:
               assert not any(n.endswith(".metallib") for n in archive.getnames())
               assert any(n.endswith("/src/mlxlearn/_solvers/_metal_loop.mm") for n in archive.getnames())
               assert any(n.endswith("/src/mlxlearn/_kernels/_neighbors_cpu_native.cpp") for n in archive.getnames())
-              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
+              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native",
+                             "_kernels/_ridge_cpu_native", "_kernels/_tree_cpu_native"):
                   source = "/src/mlxlearn/" + module + ".cpp"
                   assert any(n.endswith(source) for n in archive.getnames()), source
+              for source in ("_tree_builder.h", "_tree_fit_shaders.h", "_tree_fit_metal.mm",
+                             "_tree_hist_metal.mm", "_tree_metal_query.mm"):
+                  assert any(n.endswith("/_kernels/" + source) for n in archive.getnames()), source
           wheels = list(pathlib.Path("/tmp/sdist-wheel").glob("*.whl"))
           assert len(wheels) == 1 and wheels[0].name.endswith("_arm64.whl"), wheels
           tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
@@ -188,7 +194,8 @@ jobs:
               assert any(n.endswith("/_metal_loop.abi3.so") for n in wheel.namelist())
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
-              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native"):
+              for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native",
+                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           PY
