@@ -1,0 +1,3915 @@
+{
+  "environment": {
+    "python": "3.13.11 (main, Dec  9 2025, 20:26:22) [Clang 21.1.4 ]",
+    "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "cores": 36,
+    "device": "mlx 0.32.5 on gpu (512 GiB)",
+    "mlxlearn": "0.1.7"
+  },
+  "logical_cpus": 36,
+  "host_start": {
+    "utc": "2026-12-02T11:26:55.828976+00:00",
+    "load_1m_5m_15m": [
+      7.8896484375,
+      23.3876953125,
+      28.341796875
+    ],
+    "cpu_ticks": [
+      9530088,
+      1716833,
+      275444094,
+      0
+    ]
+  },
+  "seed": 42,
+  "rounds": 5,
+  "protocol": "One newly launched Python interpreter per case/variant/round, inputs fully loaded, public estimator imported, fresh estimator before each fit. Timed fits include native/MLX lazy imports, validation, synchronization and fitted state construction. Cold is first fit in that interpreter, warm is the immediate second fit. Auto also records a natural third fit and cumulative wall time for the sequence. GPU-ready auto is timed separately after a successful GPU fit in the same process; workers explicitly prime the GPU only when all three auto fits used CPU. Public cold auto ends when its model is ready and background preparation may continue. No predictions between timed fits. Normal persistent macOS/Metal driver cache and filesystem cache, no simulated machine reboot.",
+  "order": "Randomized, balanced cyclic positions per group of five independent process rounds",
+  "benchmark_sha256": "39f22b5a04cad6a26ac6f6d2be8c4e43220e8cc2083b374e5792bf38bf2be2b0",
+  "previous_reference_sha256": "23b4b5ddd71e66a5022d04fa5e9d6160c365696fcd71c110ca18a776c67f889a",
+  "candidate_build_script_sha256": "b3a5fafe43a93f69f5fc5d109161a7794fd83988519e415378cfb2ac01488ee8",
+  "cpu_reference_sha256": "4bc024abaa2bca167f2bca21d0b09ac27aac26eaa47cef646f54d29fc557446b",
+  "candidate_sha256": {
+    "_kernels/_tree_builder.h": "fa84202e82da44dfd1966caad49413f608a9c732d5ad94e0ab9679f099c8def5",
+    "_kernels/_tree_cpu_native.cpp": "98036a0e2802041b3783a55a981f2c7cf8d7b0d7e9d20848780acdf3eaebc9f9",
+    "_kernels/_tree_cpu_native.cpython-313-darwin.so": "5fb914e56cbe7eee6c5fff75f6d8d833e456ce39a9292a27dc28fb95f79743bd",
+    "_kernels/_tree_fit_metal.cpython-313-darwin.so": "bddfd1db16abda6a95555bd1a95a7491af2db9ac7a145cda2bcb85965f097686",
+    "_kernels/_tree_fit_metal.mm": "b7dd360b22fa41e23fc56cf87a0a42f3150b7c8ccb7b5c5727ca61f33fcfa52b",
+    "_kernels/_tree_fit_shaders.h": "8a0d1d651e64690f9e140f99a703cce1a6adf30a60c47d69c6f1f12bc206cbfc",
+    "_kernels/_tree_hist_metal.mm": "61aebcf8ccb8dc5fa5d5f83e3652ae4487dcd9122b9fd334a6f4897b0a89e402",
+    "_kernels/_tree_metal_query.cpython-313-darwin.so": "50bd2182712edcd1bb6d16fce849bcf19a03faaab7cfeeca66d48c368b49c87c",
+    "_kernels/_tree_metal_query.mm": "bf69bf7a64efef8a25e71b281dc21902da0fab44bbf2d380f0a2502cbde64994",
+    "tree/__init__.py": "3f3523db2f6abf5a3ceaacf50d090b900986667015ad99f1a492276af14a9f70",
+    "tree/_classification.py": "7164e319173d157ea3089082aa4b6d618a353f2561ad9f657c44833eb5a35224",
+    "tree/_structure.py": "170f00403bd8a3e84bf75ec832979b2e031c4fabf8872f1c1f011201d6e82af3",
+    "_common/device.py": "6047bb085bfff513714d8fe8ea05ecf4656df5787ac18b5468e17d78458ee094",
+    "_common/config.py": "cc8605aed5005b819e701b549ae612a07020e165685f747bebcf0aa7f3745ecf"
+  },
+  "control_binaries_sha256": {
+    "cpu": "5e195791bc34dd00241c309ff93fb6c9ee780d59e11aef04bcdb97e10874d34b",
+    "previous_gpu": {
+      "_kernels/_tree_cpu_native.cpython-313-darwin.so": "1638928d3742f8df6cbbcb6f869447507905df12f7942cf9b168a56261cec310",
+      "_kernels/_tree_fit_metal.cpython-313-darwin.so": "066dfba87e6b477e724c07e9af7272dce1d4c5fa33e6db23c7b96f509f41ca39",
+      "_kernels/_tree_metal_query.cpython-313-darwin.so": "6845b9b493a705c3e4bf6007d225f027d2440da8b19612b540c52d23f32a82bd"
+    }
+  },
+  "cpu_matches_original_binary": true,
+  "previous_gpu_matches_original_binaries": true,
+  "cases": [
+    {
+      "name": "medium",
+      "seed": 42,
+      "train_shape": [
+        25000,
+        32
+      ],
+      "query_shape": [
+        8192,
+        32
+      ],
+      "params": {
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "dtype": "float32",
+      "train_input_sha256": "7f3452914c13e8c9b032e2e86172e0ade6291ab2ebe15b503e6cb78ace4e11e9",
+      "query_input_sha256": "37fb53563bad2e56007d6cb938e01eb6fc21ce6a0e87711f9d85159476e82848",
+      "train_labels_sha256": "9c5903cb8172ef72870fdb345608b69b0710886ccc591296b8864eb8033fe73a",
+      "test_labels_sha256": "2fba019bbc343ec2a874cfee4a220e597d7d2956d19681185235c4ad9058d63c",
+      "orders": [
+        [
+          "auto",
+          "cpu",
+          "sklearn",
+          "gpu",
+          "previous_gpu"
+        ],
+        [
+          "previous_gpu",
+          "auto",
+          "gpu",
+          "cpu",
+          "sklearn"
+        ],
+        [
+          "gpu",
+          "sklearn",
+          "auto",
+          "previous_gpu",
+          "cpu"
+        ],
+        [
+          "cpu",
+          "gpu",
+          "previous_gpu",
+          "sklearn",
+          "auto"
+        ],
+        [
+          "sklearn",
+          "previous_gpu",
+          "cpu",
+          "auto",
+          "gpu"
+        ]
+      ],
+      "summary": {
+        "cold": {
+          "median_ms": {
+            "cpu": 9.985292,
+            "sklearn": 285.781583,
+            "previous_gpu": 71.792125,
+            "gpu": 48.250292,
+            "auto": 12.068333
+          },
+          "iqr_ms": {
+            "cpu": 0.3834169999999997,
+            "sklearn": 0.5686240000000566,
+            "previous_gpu": 0.8435420000000136,
+            "gpu": 1.169125000000001,
+            "auto": 1.2802919999999993
+          },
+          "auto_speedup_vs_cpu": 0.8273961283633786,
+          "auto_speedup_vs_sklearn": 23.680286498557837,
+          "gpu_speedup_vs_previous_gpu": 1.4879106845612458,
+          "gpu_speedup_vs_cpu": 0.20694780458530695,
+          "auto_routes": [
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            }
+          ]
+        },
+        "warm": {
+          "median_ms": {
+            "cpu": 7.950834,
+            "sklearn": 284.682125,
+            "previous_gpu": 6.100917,
+            "gpu": 6.178708,
+            "auto": 8.311417
+          },
+          "iqr_ms": {
+            "cpu": 0.9811670000000001,
+            "sklearn": 3.23191700000001,
+            "previous_gpu": 0.7481659999999994,
+            "gpu": 0.028124000000000038,
+            "auto": 0.9626660000000005
+          },
+          "auto_speedup_vs_cpu": 0.9566159416619332,
+          "auto_speedup_vs_sklearn": 34.2519362221869,
+          "gpu_speedup_vs_previous_gpu": 0.9874098274267047,
+          "gpu_speedup_vs_cpu": 1.2868117412248645,
+          "auto_routes": [
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            }
+          ]
+        },
+        "auto_gpu_ready": {
+          "median_ms": 6.634584,
+          "routes": [
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            }
+          ],
+          "speedup_vs_warm_cpu": 1.1983922428293923,
+          "speedup_vs_warm_sklearn": 42.908813122269606
+        },
+        "natural_auto_cumulative_median_ms": [
+          12.099667,
+          20.220291,
+          28.606459
+        ],
+        "import_plus_cold_fit_median_ms": {
+          "cpu": 416.950375,
+          "sklearn": 685.906291,
+          "previous_gpu": 477.250292,
+          "gpu": 460.47783300000003,
+          "auto": 420.856958
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "pid": 26829,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 406.706458,
+            "estimator_import_plus_cold_fit_ms": 416.950375,
+            "cold": {
+              "ms": 10.243917,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 6.950625,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:56.400727+00:00",
+                "load_1m_5m_15m": [
+                  7.8896484375,
+                  23.3876953125,
+                  28.341796875
+                ],
+                "cpu_ticks": [
+                  9530495,
+                  1716853,
+                  275445715,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:56.928106+00:00",
+                "load_1m_5m_15m": [
+                  7.8896484375,
+                  23.3876953125,
+                  28.341796875
+                ],
+                "cpu_ticks": [
+                  9530862,
+                  1716870,
+                  275447229,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20231822971548996
+            }
+          },
+          {
+            "pid": 26840,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 407.274542,
+            "estimator_import_plus_cold_fit_ms": 417.135042,
+            "cold": {
+              "ms": 9.8605,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 7.950834,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:00.893084+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9533674,
+                  1717009,
+                  275458540,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:01.421000+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9534102,
+                  1717034,
+                  275459991,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.23792016806722693
+            }
+          },
+          {
+            "pid": 26864,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 406.232208,
+            "estimator_import_plus_cold_fit_ms": 416.21750000000003,
+            "cold": {
+              "ms": 9.985292,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 8.46625,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:05.317172+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536854,
+                  1717153,
+                  275471141,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:05.839412+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537218,
+                  1717167,
+                  275472640,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20138518913159298
+            }
+          },
+          {
+            "pid": 26865,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 397.596292,
+            "estimator_import_plus_cold_fit_ms": 407.20050000000003,
+            "cold": {
+              "ms": 9.604208,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 7.485083,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:05.839597+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537219,
+                  1717167,
+                  275472640,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:06.357672+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537575,
+                  1717197,
+                  275474122,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20663811563169165
+            }
+          },
+          {
+            "pid": 26925,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 491.057875,
+            "estimator_import_plus_cold_fit_ms": 502.86404100000004,
+            "cold": {
+              "ms": 11.806166,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 10.568417,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:10.918718+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9540140,
+                  1717324,
+                  275485397,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:11.565254+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9542103,
+                  1717471,
+                  275488052,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.4428121720881427
+            }
+          }
+        ],
+        "sklearn": [
+          {
+            "pid": 26830,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 398.114375,
+            "estimator_import_plus_cold_fit_ms": 683.8959580000001,
+            "cold": {
+              "ms": 285.781583,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 287.71225,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "5013325fc9374988d10203469862ad146095da261b5965823c9c56972f7f4a5f",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:56.928275+00:00",
+                "load_1m_5m_15m": [
+                  7.8896484375,
+                  23.3876953125,
+                  28.341796875
+                ],
+                "cpu_ticks": [
+                  9530862,
+                  1716870,
+                  275447230,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:58.002219+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9531611,
+                  1716891,
+                  275450328,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.1990692864529473
+            }
+          },
+          {
+            "pid": 26843,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 399.169541,
+            "estimator_import_plus_cold_fit_ms": 684.450791,
+            "cold": {
+              "ms": 285.28125,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 284.682125,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "5013325fc9374988d10203469862ad146095da261b5965823c9c56972f7f4a5f",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:01.421179+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9534102,
+                  1717034,
+                  275459991,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:02.494798+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9534863,
+                  1717056,
+                  275463075,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20248254460822346
+            }
+          },
+          {
+            "pid": 26852,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 399.575791,
+            "estimator_import_plus_cold_fit_ms": 687.645582,
+            "cold": {
+              "ms": 288.069791,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 285.396042,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "5013325fc9374988d10203469862ad146095da261b5965823c9c56972f7f4a5f",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:03.074090+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9535267,
+                  1717077,
+                  275464733,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:04.149887+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536024,
+                  1717109,
+                  275467815,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20382330147248773
+            }
+          },
+          {
+            "pid": 26869,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 399.864583,
+            "estimator_import_plus_cold_fit_ms": 685.906291,
+            "cold": {
+              "ms": 286.041708,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 282.164125,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "5013325fc9374988d10203469862ad146095da261b5965823c9c56972f7f4a5f",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:07.536655+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9538403,
+                  1717243,
+                  275477486,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:08.607940+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9539140,
+                  1717261,
+                  275480581,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.1961038961038961
+            }
+          },
+          {
+            "pid": 26873,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 404.74025,
+            "estimator_import_plus_cold_fit_ms": 690.213334,
+            "cold": {
+              "ms": 285.473084,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 279.575,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "5013325fc9374988d10203469862ad146095da261b5965823c9c56972f7f4a5f",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:09.168058+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9539489,
+                  1717290,
+                  275482230,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:10.239972+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9540139,
+                  1717324,
+                  275485396,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.17766233766233763
+            }
+          }
+        ],
+        "previous_gpu": [
+          {
+            "pid": 26833,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 405.458167,
+            "estimator_import_plus_cold_fit_ms": 477.250292,
+            "cold": {
+              "ms": 71.792125,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 5.432375,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:58.572872+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532010,
+                  1716910,
+                  275451960,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:59.165598+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532426,
+                  1716932,
+                  275453657,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20515222482435602
+            }
+          },
+          {
+            "pid": 26834,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 405.20075,
+            "estimator_import_plus_cold_fit_ms": 475.1845,
+            "cold": {
+              "ms": 69.98375,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 6.682333,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:59.165810+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532426,
+                  1716933,
+                  275453657,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:59.758199+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532842,
+                  1716953,
+                  275455358,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20402433317735147
+            }
+          },
+          {
+            "pid": 26863,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 405.464708,
+            "estimator_import_plus_cold_fit_ms": 476.80116599999997,
+            "cold": {
+              "ms": 71.336458,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 5.934167,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:04.724141+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536435,
+                  1717135,
+                  275469441,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:05.316978+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536854,
+                  1717153,
+                  275471141,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20449227889564814
+            }
+          },
+          {
+            "pid": 26868,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 406.45825,
+            "estimator_import_plus_cold_fit_ms": 478.63825,
+            "cold": {
+              "ms": 72.18,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 6.100917,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:06.939512+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537985,
+                  1717223,
+                  275475775,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:07.536454+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9538403,
+                  1717243,
+                  275477486,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20381572824569572
+            }
+          },
+          {
+            "pid": 26887,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 451.89175,
+            "estimator_import_plus_cold_fit_ms": 532.526584,
+            "cold": {
+              "ms": 80.634834,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 7.579667,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:10.240154+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9540140,
+                  1717324,
+                  275485397,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:10.918445+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9540140,
+                  1717324,
+                  275485397,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": null
+            }
+          }
+        ],
+        "gpu": [
+          {
+            "pid": 26832,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 406.140375,
+            "estimator_import_plus_cold_fit_ms": 453.904708,
+            "cold": {
+              "ms": 47.764333,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 6.178708,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:58.002412+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9531611,
+                  1716891,
+                  275450328,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:58.572675+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532010,
+                  1716910,
+                  275451960,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.2039024390243902
+            }
+          },
+          {
+            "pid": 26836,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 406.247334,
+            "estimator_import_plus_cold_fit_ms": 454.497626,
+            "cold": {
+              "ms": 48.250292,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 6.199333,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:00.321489+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9533245,
+                  1716981,
+                  275456947,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:00.892898+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9533674,
+                  1717009,
+                  275458540,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.22292682926829266
+            }
+          },
+          {
+            "pid": 26845,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 413.859209,
+            "estimator_import_plus_cold_fit_ms": 460.758168,
+            "cold": {
+              "ms": 46.898959,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 5.968917,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:02.494976+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9534864,
+                  1717056,
+                  275463075,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:03.073882+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9535267,
+                  1717077,
+                  275464731,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.2038461538461539
+            }
+          },
+          {
+            "pid": 26866,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 411.544375,
+            "estimator_import_plus_cold_fit_ms": 460.47783300000003,
+            "cold": {
+              "ms": 48.933458,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 6.171209,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:06.357864+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537575,
+                  1717197,
+                  275474123,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:06.939320+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9537985,
+                  1717223,
+                  275475775,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20881226053639845
+            }
+          },
+          {
+            "pid": 26927,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 488.040833,
+            "estimator_import_plus_cold_fit_ms": 541.21225,
+            "cold": {
+              "ms": 53.171417,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 7.058667,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:12.258824+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9543300,
+                  1717556,
+                  275489267,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:12.951049+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9544530,
+                  1717601,
+                  275490478,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5128720836685439
+            }
+          }
+        ],
+        "auto": [
+          {
+            "pid": 26828,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 408.651583,
+            "estimator_import_plus_cold_fit_ms": 421.686916,
+            "cold": {
+              "ms": 13.035333,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 8.311417,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 8.201041,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              13.066917,
+              21.401709,
+              29.624292
+            ],
+            "priming_solver": "metal-split",
+            "auto_gpu_ready": {
+              "ms": 6.566417,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:55.830294+00:00",
+                "load_1m_5m_15m": [
+                  7.8896484375,
+                  23.3876953125,
+                  28.341796875
+                ],
+                "cpu_ticks": [
+                  9530088,
+                  1716833,
+                  275444097,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:26:56.400530+00:00",
+                "load_1m_5m_15m": [
+                  7.8896484375,
+                  23.3876953125,
+                  28.341796875
+                ],
+                "cpu_ticks": [
+                  9530495,
+                  1716853,
+                  275445715,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.20880195599022
+            }
+          },
+          {
+            "pid": 26835,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 403.50775,
+            "estimator_import_plus_cold_fit_ms": 415.576083,
+            "cold": {
+              "ms": 12.068333,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 7.984,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 8.478416,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              12.099667,
+              20.106625,
+              28.606459
+            ],
+            "priming_solver": "metal-split",
+            "auto_gpu_ready": {
+              "ms": 7.107292,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:26:59.758377+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9532842,
+                  1716953,
+                  275455358,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:00.321305+00:00",
+                "load_1m_5m_15m": [
+                  7.8984375,
+                  23.1318359375,
+                  28.22216796875
+                ],
+                "cpu_ticks": [
+                  9533245,
+                  1716981,
+                  275456947,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.21336633663366333
+            }
+          },
+          {
+            "pid": 26862,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 409.101917,
+            "estimator_import_plus_cold_fit_ms": 420.856958,
+            "cold": {
+              "ms": 11.755041,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 7.601041,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 7.835625,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              11.787708,
+              19.412583,
+              27.269166
+            ],
+            "priming_solver": "metal-split",
+            "auto_gpu_ready": {
+              "ms": 6.634584,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:04.150068+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536024,
+                  1717109,
+                  275467815,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:04.723880+00:00",
+                "load_1m_5m_15m": [
+                  7.826171875,
+                  22.86376953125,
+                  28.09765625
+                ],
+                "cpu_ticks": [
+                  9536434,
+                  1717135,
+                  275469441,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.21144519883608148
+            }
+          },
+          {
+            "pid": 26872,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 403.400708,
+            "estimator_import_plus_cold_fit_ms": 414.61625000000004,
+            "cold": {
+              "ms": 11.215542,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 8.946666,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 8.30625,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              11.24925,
+              20.220291,
+              28.5455
+            ],
+            "priming_solver": "metal-split",
+            "auto_gpu_ready": {
+              "ms": 5.804292,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:08.608126+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9539140,
+                  1717261,
+                  275480581,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:09.167858+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9539488,
+                  1717290,
+                  275482229,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.1861728395061728
+            }
+          },
+          {
+            "pid": 26926,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 494.53225,
+            "estimator_import_plus_cold_fit_ms": 508.292416,
+            "cold": {
+              "ms": 13.760166,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 9.572375,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 9.73575,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              13.796333,
+              23.402042,
+              33.167833
+            ],
+            "priming_solver": "metal-split",
+            "auto_gpu_ready": {
+              "ms": 7.375792,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+              "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+              "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+              "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+            },
+            "nodes": 435,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:11.565467+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9542103,
+                  1717471,
+                  275488053,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:12.258644+00:00",
+                "load_1m_5m_15m": [
+                  7.6796875,
+                  22.58349609375,
+                  27.9677734375
+                ],
+                "cpu_ticks": [
+                  9543300,
+                  1717556,
+                  275489267,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5136217948717949
+            }
+          }
+        ]
+      },
+      "exact_trees_leaves_probabilities_and_labels_vs_fused_cpu": true,
+      "agreement_with_sklearn": 1.0,
+      "accuracy": {
+        "cpu": 0.8721923828125,
+        "sklearn": 0.8721923828125,
+        "previous_gpu": 0.8721923828125,
+        "gpu": 0.8721923828125,
+        "auto": 0.8721923828125
+      }
+    },
+    {
+      "name": "binary",
+      "seed": 42,
+      "train_shape": [
+        100000,
+        32
+      ],
+      "query_shape": [
+        65536,
+        32
+      ],
+      "params": {
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "dtype": "float32",
+      "train_input_sha256": "af6520da7c01d33c60d32b0887b289386246dfee57219edc79af582d54ad76b8",
+      "query_input_sha256": "5498cc56d17efc6c69609c4275900f924d0f6a7a5b85e28b799206507dd60b0a",
+      "train_labels_sha256": "494b1ed13a4d6f204b1e4d77c90efc1037a04f248ada68d2c5aaf65a71751f62",
+      "test_labels_sha256": "15cd810f6f6853b326a2244d2ba172470b483bc878e0ab48606d54feba62f5f9",
+      "orders": [
+        [
+          "auto",
+          "gpu",
+          "cpu",
+          "previous_gpu",
+          "sklearn"
+        ],
+        [
+          "sklearn",
+          "auto",
+          "previous_gpu",
+          "gpu",
+          "cpu"
+        ],
+        [
+          "cpu",
+          "sklearn",
+          "gpu",
+          "auto",
+          "previous_gpu"
+        ],
+        [
+          "gpu",
+          "previous_gpu",
+          "sklearn",
+          "cpu",
+          "auto"
+        ],
+        [
+          "previous_gpu",
+          "cpu",
+          "auto",
+          "sklearn",
+          "gpu"
+        ]
+      ],
+      "summary": {
+        "cold": {
+          "median_ms": {
+            "cpu": 24.791333,
+            "sklearn": 1456.08975,
+            "previous_gpu": 85.09,
+            "gpu": 57.85825,
+            "auto": 28.27275
+          },
+          "iqr_ms": {
+            "cpu": 0.3759590000000017,
+            "sklearn": 14.108833000000004,
+            "previous_gpu": 0.6452910000000003,
+            "gpu": 2.088708000000004,
+            "auto": 1.480708
+          },
+          "auto_speedup_vs_cpu": 0.8768631632932772,
+          "auto_speedup_vs_sklearn": 51.50152532031727,
+          "gpu_speedup_vs_previous_gpu": 1.470663215703897,
+          "gpu_speedup_vs_cpu": 0.42848397592391757,
+          "auto_routes": [
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            }
+          ]
+        },
+        "warm": {
+          "median_ms": {
+            "cpu": 22.107625,
+            "sklearn": 1463.832125,
+            "previous_gpu": 15.231042,
+            "gpu": 14.9695,
+            "auto": 22.273708
+          },
+          "iqr_ms": {
+            "cpu": 0.3667090000000002,
+            "sklearn": 13.415083000000095,
+            "previous_gpu": 1.0738330000000005,
+            "gpu": 0.9125829999999997,
+            "auto": 0.6742080000000001
+          },
+          "auto_speedup_vs_cpu": 0.992543540572589,
+          "auto_speedup_vs_sklearn": 65.7201811660636,
+          "gpu_speedup_vs_previous_gpu": 1.017471659040048,
+          "gpu_speedup_vs_cpu": 1.4768445839874411,
+          "auto_routes": [
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            },
+            {
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native"
+            }
+          ]
+        },
+        "auto_gpu_ready": {
+          "median_ms": 14.807292,
+          "routes": [
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            },
+            {
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split"
+            }
+          ],
+          "speedup_vs_warm_cpu": 1.4930228295626236,
+          "speedup_vs_warm_sklearn": 98.85886798207261
+        },
+        "natural_auto_cumulative_median_ms": [
+          28.315583,
+          51.269416,
+          71.626166
+        ],
+        "import_plus_cold_fit_median_ms": {
+          "cpu": 491.36429100000004,
+          "sklearn": 1910.929834,
+          "previous_gpu": 547.1995420000001,
+          "gpu": 520.015666,
+          "auto": 489.85004299999997
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "pid": 26952,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 466.840208,
+            "estimator_import_plus_cold_fit_ms": 491.36429100000004,
+            "cold": {
+              "ms": 24.524083,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 23.634125,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:14.364327+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9546962,
+                  1717714,
+                  275493016,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:15.009327+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9546962,
+                  1717714,
+                  275493016,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": null
+            }
+          },
+          {
+            "pid": 27377,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 477.787667,
+            "estimator_import_plus_cold_fit_ms": 502.472,
+            "cold": {
+              "ms": 24.684333,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 22.107625,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:24.722356+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9566046,
+                  1718267,
+                  275510627,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:25.375204+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9567367,
+                  1718303,
+                  275511624,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5764655904842821
+            }
+          },
+          {
+            "pid": 27381,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 474.98775,
+            "estimator_import_plus_cold_fit_ms": 500.048042,
+            "cold": {
+              "ms": 25.060292,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 21.867375,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:25.375413+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9567369,
+                  1718303,
+                  275511624,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:26.024223+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9568665,
+                  1718334,
+                  275512622,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.570752688172043
+            }
+          },
+          {
+            "pid": 27401,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 461.500583,
+            "estimator_import_plus_cold_fit_ms": 488.204583,
+            "cold": {
+              "ms": 26.704,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 22.234084,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:36.505031+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9589088,
+                  1718645,
+                  275529590,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:37.131389+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9590288,
+                  1718675,
+                  275530613,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5459387483355527
+            }
+          },
+          {
+            "pid": 27406,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 457.815833,
+            "estimator_import_plus_cold_fit_ms": 482.607166,
+            "cold": {
+              "ms": 24.791333,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 21.677667,
+              "route": {
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:38.486746+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9592937,
+                  1718743,
+                  275532772,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:39.113020+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9594151,
+                  1718770,
+                  275533793,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5486295313881521
+            }
+          }
+        ],
+        "sklearn": [
+          {
+            "pid": 27136,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 457.569125,
+            "estimator_import_plus_cold_fit_ms": 1910.929834,
+            "cold": {
+              "ms": 1453.360709,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 1455.995459,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "a228066b4771a4f52e0e4e252f2a10be00c521bbfa4a04d78fbbd0f4d10171e2",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:15.704622+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9549304,
+                  1717894,
+                  275495307,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:19.199096+00:00",
+                "load_1m_5m_15m": [
+                  9.50634765625,
+                  22.48193359375,
+                  27.86865234375
+                ],
+                "cpu_ticks": [
+                  9555737,
+                  1718093,
+                  275501242,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5277313599108777
+            }
+          },
+          {
+            "pid": 27353,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 434.461917,
+            "estimator_import_plus_cold_fit_ms": 1888.6292090000002,
+            "cold": {
+              "ms": 1454.167292,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 1450.691917,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "a228066b4771a4f52e0e4e252f2a10be00c521bbfa4a04d78fbbd0f4d10171e2",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:19.199302+00:00",
+                "load_1m_5m_15m": [
+                  9.50634765625,
+                  22.48193359375,
+                  27.86865234375
+                ],
+                "cpu_ticks": [
+                  9555737,
+                  1718093,
+                  275501245,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:22.668632+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9561978,
+                  1718154,
+                  275507427,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5048061518743993
+            }
+          },
+          {
+            "pid": 27382,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 464.473584,
+            "estimator_import_plus_cold_fit_ms": 1959.878126,
+            "cold": {
+              "ms": 1495.404542,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 1481.090291,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "a228066b4771a4f52e0e4e252f2a10be00c521bbfa4a04d78fbbd0f4d10171e2",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:26.024464+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9568665,
+                  1718334,
+                  275512622,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:29.600768+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9575880,
+                  1718422,
+                  275518186,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.567575969534468
+            }
+          },
+          {
+            "pid": 27395,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 447.348542,
+            "estimator_import_plus_cold_fit_ms": 1915.624667,
+            "cold": {
+              "ms": 1468.276125,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 1469.410542,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "a228066b4771a4f52e0e4e252f2a10be00c521bbfa4a04d78fbbd0f4d10171e2",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:32.991055+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9582407,
+                  1718575,
+                  275523704,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:36.504796+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9589088,
+                  1718645,
+                  275529590,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5342248951491652
+            }
+          },
+          {
+            "pid": 27408,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 447.672916,
+            "estimator_import_plus_cold_fit_ms": 1903.762666,
+            "cold": {
+              "ms": 1456.08975,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "warm": {
+              "ms": 1463.832125,
+              "route": {
+                "backend": "sklearn",
+                "solver": "best"
+              }
+            },
+            "fingerprints": {
+              "tree": "a228066b4771a4f52e0e4e252f2a10be00c521bbfa4a04d78fbbd0f4d10171e2",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:39.780930+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9595448,
+                  1718798,
+                  275534860,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:43.279259+00:00",
+                "load_1m_5m_15m": [
+                  13.83935546875,
+                  22.45849609375,
+                  27.70361328125
+                ],
+                "cpu_ticks": [
+                  9602110,
+                  1718887,
+                  275540698,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5362618158709984
+            }
+          }
+        ],
+        "previous_gpu": [
+          {
+            "pid": 27050,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 461.790792,
+            "estimator_import_plus_cold_fit_ms": 547.1995420000001,
+            "cold": {
+              "ms": 85.40875,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 16.218292,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:15.009548+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9546962,
+                  1717714,
+                  275493016,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:15.704391+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9549304,
+                  1717894,
+                  275495307,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5239975067525452
+            }
+          },
+          {
+            "pid": 27369,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 470.332583,
+            "estimator_import_plus_cold_fit_ms": 555.064916,
+            "cold": {
+              "ms": 84.732333,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 15.231042,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:23.350238+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9563288,
+                  1718202,
+                  275508515,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:24.050252+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9564690,
+                  1718246,
+                  275509590,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5735819119397065
+            }
+          },
+          {
+            "pid": 27392,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 458.894291,
+            "estimator_import_plus_cold_fit_ms": 543.984291,
+            "cold": {
+              "ms": 85.09,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 14.377625,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:30.951906+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9578490,
+                  1718494,
+                  275520368,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:31.642355+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9579818,
+                  1718519,
+                  275521502,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5440289505428226
+            }
+          },
+          {
+            "pid": 27394,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 461.982833,
+            "estimator_import_plus_cold_fit_ms": 547.557542,
+            "cold": {
+              "ms": 85.574709,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 15.585708,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:32.299879+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9581079,
+                  1718548,
+                  275522576,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:32.990822+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9582407,
+                  1718575,
+                  275523704,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5457108336689489
+            }
+          },
+          {
+            "pid": 27405,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 454.5935,
+            "estimator_import_plus_cold_fit_ms": 539.356959,
+            "cold": {
+              "ms": 84.763459,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 14.511875,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:37.804648+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9591625,
+                  1718715,
+                  275531663,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:38.486512+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9592937,
+                  1718743,
+                  275532771,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5473856209150327
+            }
+          }
+        ],
+        "gpu": [
+          {
+            "pid": 26933,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 490.682916,
+            "estimator_import_plus_cold_fit_ms": 548.716999,
+            "cold": {
+              "ms": 58.034083,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 14.156459,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:13.670176+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9544535,
+                  1717602,
+                  275490483,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:14.364139+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9546962,
+                  1717714,
+                  275493015,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5006901991717609
+            }
+          },
+          {
+            "pid": 27376,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 462.920958,
+            "estimator_import_plus_cold_fit_ms": 521.907958,
+            "cold": {
+              "ms": 58.987,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 14.9695,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:24.050528+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9564690,
+                  1718246,
+                  275509590,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:24.722136+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9566046,
+                  1718267,
+                  275510627,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5704225352112676
+            }
+          },
+          {
+            "pid": 27389,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 462.157416,
+            "estimator_import_plus_cold_fit_ms": 520.015666,
+            "cold": {
+              "ms": 57.85825,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 15.420041,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:29.600988+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9575881,
+                  1718422,
+                  275518186,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:30.269602+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9577162,
+                  1718454,
+                  275519283,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5448132780082988
+            }
+          },
+          {
+            "pid": 27393,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 462.462917,
+            "estimator_import_plus_cold_fit_ms": 518.139375,
+            "cold": {
+              "ms": 55.676458,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 14.36975,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:31.642591+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9579819,
+                  1718519,
+                  275521503,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:32.299644+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9581079,
+                  1718548,
+                  275522576,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5457239627434378
+            }
+          },
+          {
+            "pid": 27452,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 458.98625,
+            "estimator_import_plus_cold_fit_ms": 514.9316249999999,
+            "cold": {
+              "ms": 55.945375,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "warm": {
+              "ms": 15.282333,
+              "route": {
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:43.279489+00:00",
+                "load_1m_5m_15m": [
+                  13.83935546875,
+                  22.45849609375,
+                  27.70361328125
+                ],
+                "cpu_ticks": [
+                  9602110,
+                  1718887,
+                  275540698,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:43.943882+00:00",
+                "load_1m_5m_15m": [
+                  13.83935546875,
+                  22.45849609375,
+                  27.70361328125
+                ],
+                "cpu_ticks": [
+                  9603398,
+                  1718915,
+                  275541768,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5515507124895223
+            }
+          }
+        ],
+        "auto": [
+          {
+            "pid": 26929,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 489.220791,
+            "estimator_import_plus_cold_fit_ms": 515.178791,
+            "cold": {
+              "ms": 25.958,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 21.278917,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 20.552,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              25.998458,
+              47.311917,
+              67.897875
+            ],
+            "auto_gpu_ready": {
+              "ms": 15.172459,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:12.954385+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9544535,
+                  1717602,
+                  275490483,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:13.669995+00:00",
+                "load_1m_5m_15m": [
+                  8.505859375,
+                  22.50732421875,
+                  27.9091796875
+                ],
+                "cpu_ticks": [
+                  9544535,
+                  1717602,
+                  275490483,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": null
+            }
+          },
+          {
+            "pid": 27357,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 460.506334,
+            "estimator_import_plus_cold_fit_ms": 489.85004299999997,
+            "cold": {
+              "ms": 29.343709,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 22.273708,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 19.901542,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              29.386041,
+              51.691708,
+              71.626166
+            ],
+            "auto_gpu_ready": {
+              "ms": 14.807292,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:22.668821+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9561978,
+                  1718154,
+                  275507427,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:23.349992+00:00",
+                "load_1m_5m_15m": [
+                  10.18603515625,
+                  22.4072265625,
+                  27.810546875
+                ],
+                "cpu_ticks": [
+                  9563288,
+                  1718202,
+                  275508515,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5551921504497138
+            }
+          },
+          {
+            "pid": 27390,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 463.666042,
+            "estimator_import_plus_cold_fit_ms": 491.938792,
+            "cold": {
+              "ms": 28.27275,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 22.919916,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 20.995,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              28.315583,
+              51.269416,
+              72.292833
+            ],
+            "auto_gpu_ready": {
+              "ms": 14.431541,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:30.269800+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9577162,
+                  1718454,
+                  275519283,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:30.951694+00:00",
+                "load_1m_5m_15m": [
+                  11.6923828125,
+                  22.5166015625,
+                  27.8173828125
+                ],
+                "cpu_ticks": [
+                  9578490,
+                  1718494,
+                  275520368,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5576844679983693
+            }
+          },
+          {
+            "pid": 27403,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 459.759041,
+            "estimator_import_plus_cold_fit_ms": 488.583499,
+            "cold": {
+              "ms": 28.824458,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 23.09125,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 19.983791,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              28.862959,
+              51.98725,
+              72.000042
+            ],
+            "auto_gpu_ready": {
+              "ms": 14.928375,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:37.131603+00:00",
+                "load_1m_5m_15m": [
+                  12.357421875,
+                  22.474609375,
+                  27.771484375
+                ],
+                "cpu_ticks": [
+                  9590288,
+                  1718675,
+                  275530613,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:37.804436+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9591625,
+                  1718714,
+                  275531663,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5671887881286067
+            }
+          },
+          {
+            "pid": 27407,
+            "prefit_runtime": {
+              "mlx_imported": false,
+              "native_metal_imported": false
+            },
+            "estimator_import_ms": 457.712834,
+            "estimator_import_plus_cold_fit_ms": 485.056584,
+            "cold": {
+              "ms": 27.34375,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "warm": {
+              "ms": 22.245708,
+              "route": {
+                "backend": "cpu",
+                "reason": "preparing-metal",
+                "solver": "presorted-native"
+              }
+            },
+            "third": {
+              "ms": 18.434584,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "cumulative_fit_sequence_ms": [
+              27.380375,
+              49.6605,
+              68.1235
+            ],
+            "auto_gpu_ready": {
+              "ms": 14.143167,
+              "route": {
+                "backend": "mlx",
+                "reason": "warm-crossover",
+                "solver": "metal-split"
+              }
+            },
+            "fingerprints": {
+              "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+              "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+              "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+              "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+            },
+            "nodes": 433,
+            "depth": 8,
+            "host": {
+              "start": {
+                "utc": "2026-12-02T11:27:39.113208+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9594151,
+                  1718770,
+                  275533793,
+                  0
+                ]
+              },
+              "end": {
+                "utc": "2026-12-02T11:27:39.780711+00:00",
+                "load_1m_5m_15m": [
+                  13.12939453125,
+                  22.46630859375,
+                  27.7373046875
+                ],
+                "cpu_ticks": [
+                  9595448,
+                  1718798,
+                  275534860,
+                  0
+                ]
+              },
+              "busy_fraction_including_worker": 0.5539297658862876
+            }
+          }
+        ]
+      },
+      "exact_trees_leaves_probabilities_and_labels_vs_fused_cpu": true,
+      "agreement_with_sklearn": 1.0,
+      "accuracy": {
+        "cpu": 0.8912811279296875,
+        "sklearn": 0.8912811279296875,
+        "previous_gpu": 0.8912811279296875,
+        "gpu": 0.8912811279296875,
+        "auto": 0.8912811279296875
+      }
+    }
+  ],
+  "host_end": {
+    "utc": "2026-12-02T11:27:43.945912+00:00",
+    "load_1m_5m_15m": [
+      13.83935546875,
+      22.45849609375,
+      27.70361328125
+    ],
+    "cpu_ticks": [
+      9603404,
+      1718915,
+      275541773,
+      0
+    ]
+  }
+}

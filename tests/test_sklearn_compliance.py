@@ -36,6 +36,7 @@ from mlxlearn.neighbors import (
 )
 from mlxlearn.patching import _estimators as patched
 from mlxlearn.svm import SVC
+from mlxlearn.tree import DecisionTreeClassifier
 
 #: Checks scikit-learn declares as expected failures for these estimators, copied
 #: from ``sklearn.utils._test_common.instance_generator``. Both are the same
@@ -77,6 +78,7 @@ LAYER1 = [
     Ridge,
     PCA,
     SVC,
+    DecisionTreeClassifier,
 ]
 LAYER2 = [
     patched.NearestNeighbors,

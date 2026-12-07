@@ -12,6 +12,24 @@ a source file carries an upstream copyright header that is not accounted for her
 
 ## 1. Copied or derived source
 
+### scikit-learn decision tree feature ordering
+
+The seeded feature permutations in `src/mlxlearn/_kernels/_tree_builder.h`
+and `src/mlxlearn/_kernels/tree_reference.py` adapt the constant-feature
+ordering from scikit-learn 1.9.1,
+`sklearn/tree/_splitter.pyx`, and its random draws from
+`sklearn/utils/_random.pxd`. Both source files carry the header
+`Authors: The scikit-learn developers` and `SPDX-License-Identifier: BSD-3-Clause`.
+The BSD 3-Clause license is reproduced in section 2 below. The adaptation
+on 2026-12-01 retains the reference feature order for the parallel native
+split search and the portable NumPy splitter.
+The source-only timing controls in
+`benchmarks/reference/decision-tree-pre-fusion-2026-12-01.zip`,
+`benchmarks/reference/decision-tree-fused-cpu-2026-12-01.zip`,
+`benchmarks/reference/decision-tree-previous-metal-2026-12-01.zip`, and
+`benchmarks/reference/decision-tree-pre-startup-2026-12-01.zip` include
+the earlier native splitters, their retained headers, and the corresponding notices.
+
 ### MLX Steel fragment layout and vector loads
 
 `src/mlxlearn/_kernels/e_means_bf16.py` derives SIMD matrix fragment coordinate
@@ -114,7 +132,7 @@ recorded in section 1 above.
 ```
 BSD 3-Clause License
 
-Copyright (c) 2007-2024 The scikit-learn developers.
+Copyright (c) 2007-2026 The scikit-learn developers.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without

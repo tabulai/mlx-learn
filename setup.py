@@ -33,6 +33,8 @@ class MetalBuildExt(build_ext):
         return super().get_ext_filename(fullname)
 
     def build_extension(self, ext):
+        if ext.name == "mlxlearn._kernels._tree_fit_metal":
+            self._embed_tree_library(ext)
         if ext.name != _RIDGE_LIBRARY:
             return super().build_extension(ext)
         out = Path(self.get_ext_fullpath(ext.name))
@@ -101,6 +103,45 @@ class MetalBuildExt(build_ext):
             # Strict editable mode links each declared output into its package tree.
             mapping = {out: src for out, src in mapping.items() if not out.endswith("/_ridge.metallib")}
         return mapping
+
+    def _embed_tree_library(self, extension):
+        """Compile both training shaders to portable AIR when Xcode provides Metal."""
+        directory = Path(self.build_temp, "tree-metallib").resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        programs = (("_tree_fit_shaders.h", "METAL"), ("_tree_hist_metal.mm", "MSL"))
+        objects = []
+        try:
+            for name, delimiter in programs:
+                # The raw C++ literals also serve as the runtime compiler fallback.
+                source = (_KERNELS / name).read_text().split(f'R"{delimiter}(', 1)[1].split(f'){delimiter}"', 1)[0]
+                shader = directory / (Path(name).stem + ".metal")
+                obj = shader.with_suffix(".air")
+                shader.write_text(source)
+                subprocess.run(
+                    ["xcrun", "-sdk", "macosx", "metal", "-std=macos-metal2.3", "-mmacosx-version-min=11.0",
+                     "-fno-fast-math", "-c", str(shader), "-o", str(obj)],
+                    check=True, capture_output=True,
+                )
+                objects.append(str(obj))
+            library = directory / "tree.metallib"
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", *objects, "-o", str(library)],
+                           check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, "stderr", b"")
+            self.warn(f"Building tree kernels with runtime MSL compilation: {detail.decode().strip() or exc}")
+            return
+        # Keeping the AIR in the extension works for editable installs, ordinary
+        # wheels and installations without an on-machine Metal command-line tool.
+        data = library.read_bytes()
+        chunks = ('"' + ''.join(f'\\x{byte:02x}' for byte in data[i:i+32]) + '"'
+                  for i in range(0, len(data), 32))
+        header = directory / "_tree_metallib.h"
+        contents = "static const char tree_metallib[] =\n" + "\n".join(chunks) + ";\n"
+        if not header.exists() or header.read_text() != contents:
+            header.write_text(contents)
+        extension.include_dirs.append(str(directory))
+        extension.depends.append(str(header))
+        extension.define_macros.append(("MLX_TREE_EMBEDDED_LIBRARY", "1"))
 
 
 extensions = []
@@ -175,6 +216,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         )
     )
     for module, source in (
+        ("mlxlearn._kernels._tree_cpu_native", "src/mlxlearn/_kernels/_tree_cpu_native.cpp"),
         ("mlxlearn._solvers._smo_native", "src/mlxlearn/_solvers/_smo_native.cpp"),
         ("mlxlearn._solvers._smo_block_native", "src/mlxlearn/_solvers/_smo_block_native.cpp"),
         ("mlxlearn._kernels._svc_cpu_native", "src/mlxlearn/_kernels/_svc_cpu_native.cpp"),
@@ -183,6 +225,8 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             Extension(
                 module,
                 [source],
+                depends=["src/mlxlearn/_kernels/_radius_common.h", "src/mlxlearn/_kernels/_tree_builder.h"]
+                if module == "mlxlearn._kernels._tree_cpu_native" else [],
                 language="c++",
                 extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],
                 extra_link_args=["-framework", "Accelerate"]
@@ -190,6 +234,21 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
                 optional=True,
             )
         )
+    for module, sources, headers in (
+        ("_tree_fit_metal", ["_tree_fit_metal.mm", "_tree_hist_metal.mm"],
+         ["_tree_builder.h", "_tree_fit_shaders.h"]),
+        ("_tree_metal_query", ["_tree_metal_query.mm"], []),
+    ):
+        directory = "src/mlxlearn/_kernels/"
+        extensions.append(Extension(
+            f"mlxlearn._kernels.{module}",
+            [directory + source for source in sources],
+            depends=[directory + header for header in ["_radius_common.h", *headers]],
+            language="c++",
+            extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off"],
+            extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
+            optional=True,
+        ))
     # The CPU module uses Py_buffer, including on Python 3.10. Its wheel must
     # carry the actual CPython ABI tag, even though the Metal module is abi3.
 
