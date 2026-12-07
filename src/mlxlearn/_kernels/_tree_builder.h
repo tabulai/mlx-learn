@@ -99,47 +99,98 @@ inline double gini(std::int64_t sum_squares, double n) {
 // Exact division-free Gini threshold scoring (packed and unpacked)
 // ---------------------------------------------------------------------------
 
-inline Split packed_binary_best_threshold(const Entry* __restrict entries, int n,
-                                          const Index* __restrict total, int min_leaf,
-                                          unsigned shift) {
+inline Split packed_binary_best_threshold_bounded(const Entry* __restrict entries, int n,
+                                                  const Index* __restrict total, int min_leaf,
+                                                  unsigned shift, double* bound_io) {
     Split best;
     if (n < 2 * min_leaf) return best;
-    const std::int64_t t0 = total[0], t1 = total[1];
+    const std::int64_t t0 = total[0], t1 = total[1], nn = n;
     std::int64_t left0 = 0;
-    std::int64_t det = 0;  // n * left0 - p * t0
-    for (int p = 1; p < min_leaf; ++p) {
-        const bool is0 = (std::uint32_t(entries[p - 1].row) >> shift) == 0u;
-        left0 += is0;
-        det += is0 ? t1 : -t0;
-    }
-    double bound = -1.;
+    for (int p = 1; p < min_leaf; ++p)
+        left0 += ((std::uint32_t(entries[p - 1].row) >> shift) == 0u);
+    double bound = bound_io ? *bound_io : -1.;
     const double error = 64. * eps * double(n) * double(n);
     const int limit = n - min_leaf;
-    for (int p = min_leaf; p <= limit; ++p) {
+    int p = min_leaf;
+
+    // Exact 16-row block monotonicity bound: for pj in [p0, p1],
+    // left0_start <= left0(pj) <= left0_end and det(pj) = n*left0(pj) - pj*t0 lies in
+    // [n*left0_start - p1*t0, n*left0_end - p0*t0]; p*(n-p) is concave so its min is at p0 or p1.
+    constexpr int B = 16;
+    if (limit - p + 1 >= 64) {
+        for (; p + B - 1 <= limit; p += B) {
+            const int p0 = p, p1 = p + B - 1;
+            const Entry* __restrict ep = entries + (p0 - 1);
+            int b0 = 0;
+            for (int j = 0; j < B; ++j) b0 += int((std::uint32_t(ep[j].row) >> shift) == 0u);
+            const std::int64_t l0_end = left0 + b0;
+            const std::int64_t det_min = nn * left0 - std::int64_t(p1) * t0;
+            const std::int64_t det_max = nn * l0_end - std::int64_t(p0) * t0;
+            const double d_hi = std::max(std::abs(double(det_min)), std::abs(double(det_max)));
+            const double den_lo = std::min(double(p0) * double(n - p0), double(p1) * double(n - p1));
+            if (__builtin_expect(d_hi * d_hi >= bound * den_lo, 0)) {
+                std::int64_t cl0 = left0;
+                std::int64_t det = nn * left0 - std::int64_t(p0 - 1) * t0;
+                double dp = double(p0), dq = double(n - p0);
+                for (int j = 0; j < B; ++j, dp += 1., dq -= 1.) {
+                    const bool is0 = (std::uint32_t(ep[j].row) >> shift) == 0u;
+                    cl0 += is0;
+                    det += is0 ? t1 : -t0;
+                    const double d = double(det);
+                    const double sq = d * d, den = dp * dq;
+                    if (__builtin_expect(sq >= bound * den, 0)) {
+                        if (ep[j + 1].value <= ep[j].value + feature_tolerance) continue;
+                        const int pj = p0 + j;
+                        const std::int64_t l1 = pj - cl0, r0 = t0 - cl0, r1 = t1 - l1;
+                        const double li = gini(cl0 * cl0 + l1 * l1, dp),
+                                     ri = gini(r0 * r0 + r1 * r1, dq);
+                        const double score = std::fma(-dq, ri, -dp * li);
+                        if (score > best.score) {
+                            best = {score, pj, li, ri};
+                            const double nb = sq / den - error;
+                            if (nb > bound) bound = nb;
+                        }
+                    }
+                }
+            }
+            left0 = l0_end;
+        }
+    }
+
+    std::int64_t det = nn * left0 - std::int64_t(p - 1) * t0;
+    double dp = double(p), dq = double(n - p);
+    for (; p <= limit; ++p, dp += 1., dq -= 1.) {
         const bool is0 = (std::uint32_t(entries[p - 1].row) >> shift) == 0u;
         left0 += is0;
         det += is0 ? t1 : -t0;
-        const int q = n - p;
         const double d = double(det);
-        const double square = d * d, denom = double(p) * double(q);
+        const double square = d * d, denom = dp * dq;
         if (__builtin_expect(square >= bound * denom, 0)) {
             if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
             const std::int64_t left1 = p - left0, right0 = t0 - left0, right1 = t1 - left1;
-            const double li = gini(left0 * left0 + left1 * left1, p),
-                         ri = gini(right0 * right0 + right1 * right1, q);
-            const double score = std::fma(-double(q), ri, -double(p) * li);
+            const double li = gini(left0 * left0 + left1 * left1, dp),
+                         ri = gini(right0 * right0 + right1 * right1, dq);
+            const double score = std::fma(-dq, ri, -dp * li);
             if (score > best.score) {
                 best = {score, p, li, ri};
-                bound = square / denom - error;
+                const double nb = square / denom - error;
+                if (nb > bound) bound = nb;
             }
         }
     }
+    if (bound_io && bound > *bound_io) *bound_io = bound;
     return best;
 }
 
-inline Split binary_best_threshold(const Entry* __restrict entries, int n,
-                                   const Index* __restrict y, const Index* __restrict total,
-                                   int min_leaf) {
+inline Split packed_binary_best_threshold(const Entry* __restrict entries, int n,
+                                          const Index* __restrict total, int min_leaf,
+                                          unsigned shift) {
+    return packed_binary_best_threshold_bounded(entries, n, total, min_leaf, shift, nullptr);
+}
+
+inline Split binary_best_threshold_bounded(const Entry* __restrict entries, int n,
+                                           const Index* __restrict y, const Index* __restrict total,
+                                           int min_leaf, double* bound_io) {
     Split best;
     if (n < 2 * min_leaf) return best;
     const std::int64_t t0 = total[0], t1 = total[1];
@@ -154,111 +205,298 @@ inline Split binary_best_threshold(const Entry* __restrict entries, int n,
     // n*left0 - p*total0. This determinant fits in int64 for int32
     // row counts. D^2/(p*q) <= n^2; the margin covers conversion,
     // multiplication, division and roundoff in the canonical Gini score.
-    double bound = -1.;
+    double bound = bound_io ? *bound_io : -1.;
     const double error = 64. * eps * double(n) * double(n);
     const int limit = n - min_leaf;
-    for (int p = min_leaf; p <= limit; ++p) {
+    double dp = double(min_leaf), dq = double(n - min_leaf);
+    for (int p = min_leaf; p <= limit; ++p, dp += 1., dq -= 1.) {
         const bool is0 = (y[entries[p - 1].row] == 0);
         left0 += is0;
         det += is0 ? t1 : -t0;
-        const int q = n - p;
         const double d = double(det);
-        const double square = d * d, denom = double(p) * double(q);
+        const double square = d * d, denom = dp * dq;
         if (__builtin_expect(square >= bound * denom, 0)) {
             if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
             const std::int64_t left1 = p - left0, right0 = t0 - left0, right1 = t1 - left1;
-            const double li = gini(left0 * left0 + left1 * left1, p),
-                         ri = gini(right0 * right0 + right1 * right1, q);
-            const double score = std::fma(-double(q), ri, -double(p) * li);
+            const double li = gini(left0 * left0 + left1 * left1, dp),
+                         ri = gini(right0 * right0 + right1 * right1, dq);
+            const double score = std::fma(-dq, ri, -dp * li);
             if (score > best.score) {
                 best = {score, p, li, ri};
-                bound = square / denom - error;
+                const double nb = square / denom - error;
+                if (nb > bound) bound = nb;
             }
         }
     }
+    if (bound_io && bound > *bound_io) *bound_io = bound;
     return best;
+}
+
+inline Split binary_best_threshold(const Entry* __restrict entries, int n,
+                                   const Index* __restrict y, const Index* __restrict total,
+                                   int min_leaf) {
+    return binary_best_threshold_bounded(entries, n, y, total, min_leaf, nullptr);
 }
 
 template <int MaxK, bool Packed>
 inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
                                      const Index* __restrict y, int classes,
                                      const Index* __restrict total, std::int64_t squares,
-                                     int min_leaf, unsigned shift) {
+                                     int min_leaf, unsigned shift, double* bound_io = nullptr) {
     Split best;
     if (size < 2 * min_leaf) return best;
+    double bound = bound_io ? *bound_io : -1.;
+    const double error = 64. * eps * double(size);
+    const int limit = size - min_leaf;
+
+    // K <= 4, size < 128: SWAR 4x16-bit packed (2*left[k]+1) in one uint64_t register.
+    // Eliminates stack store-to-load forwarding stalls (2*size - 1 <= 253 << 65535).
+    if constexpr (MaxK == 4) {
+        if (size < 128) {
+            std::uint64_t pleft = 0x0001000100010001ull;
+            const std::uint64_t ptt =
+                std::uint64_t(2 * total[0]) |
+                ((classes > 1) ? (std::uint64_t(2 * total[1]) << 16) : 0ull) |
+                ((classes > 2) ? (std::uint64_t(2 * total[2]) << 32) : 0ull) |
+                ((classes > 3) ? (std::uint64_t(2 * total[3]) << 48) : 0ull);
+            std::int64_t lsq = 0, rsq = squares;
+            for (int p = 1; p < min_leaf; ++p) {
+                const unsigned k = Packed ? (std::uint32_t(entries[p - 1].row) >> shift)
+                                          : unsigned(y[entries[p - 1].row]);
+                const unsigned s = k << 4;
+                const std::int64_t d = std::int64_t((pleft >> s) & 0xffffu);
+                const std::int64_t tt = std::int64_t((ptt >> s) & 0xffffu);
+                pleft += (2ull << s);
+                lsq += d;
+                rsq += d - tt;
+            }
+            double dp = double(min_leaf), dq = double(size - min_leaf);
+            for (int p = min_leaf; p <= limit; ++p, dp += 1., dq -= 1.) {
+                const unsigned k = Packed ? (std::uint32_t(entries[p - 1].row) >> shift)
+                                          : unsigned(y[entries[p - 1].row]);
+                const unsigned s = k << 4;
+                const std::int64_t d = std::int64_t((pleft >> s) & 0xffffu);
+                const std::int64_t tt = std::int64_t((ptt >> s) & 0xffffu);
+                pleft += (2ull << s);
+                lsq += d;
+                rsq += d - tt;
+                const double num = std::fma(dq, double(lsq), dp * double(rsq));
+                const double den = dp * dq;
+                if (__builtin_expect(num >= bound * den, 0)) {
+                    if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
+                    const double l = gini(lsq, dp), r = gini(rsq, dq);
+                    const double sc = std::fma(-dq, r, -dp * l);
+                    if (sc > best.score) {
+                        best = {sc, p, l, r};
+                        const double nb = num / den - error;
+                        if (nb > bound) bound = nb;
+                    }
+                }
+            }
+            if (bound_io && bound > *bound_io) *bound_io = bound;
+            return best;
+        }
+    }
+
+    // K <= 4 or K <= 8, size >= 128: exact 16-row block monotonicity upper-bound skip
+    // with single-word SWAR block histograms (4x16-bit or 8x8-bit, max lane count 16).
+    // For all pj in [p0, p1] (q1 = size - p1): lsq(pj) <= lsq(p1), rsq(pj) <= rsq(p0-1),
+    // so proxy(pj) <= (q1*lsq_end + p0*rsq_start) / (p0*q1). If fl(hi_num) < fl(bound*lo_den),
+    // since bound <= size, H/D < bound + 5*eps*size < proxy(p*) - 55*eps*size strictly.
+    if constexpr (MaxK == 4 || MaxK == 8) {
+        if (limit - min_leaf + 1 >= 64) {
+            constexpr int B = 16;
+            Index left[MaxK]{};
+            Index tot[MaxK]{};
+            for (int c = 0; c < classes; ++c) tot[c] = total[c];
+            std::int64_t lsq = 0, rsq = squares;
+            for (int p = 1; p < min_leaf; ++p) {
+                const int k = Packed ? int(std::uint32_t(entries[p - 1].row) >> shift)
+                                     : y[entries[p - 1].row];
+                const Index count = left[k]++;
+                const std::int64_t d = 2LL * count + 1;
+                lsq += d;
+                rsq += d - 2LL * tot[k];
+            }
+            int p = min_leaf;
+            for (; p + B - 1 <= limit; p += B) {
+                const int p0 = p, p1 = p + B - 1, q1 = size - p1;
+                const Entry* __restrict ep = entries + (p0 - 1);
+                std::uint64_t blk = 0ull;
+                constexpr unsigned lane_shift = (MaxK == 4) ? 4u : 3u;
+                for (int j = 0; j < B; ++j) {
+                    const unsigned k = Packed ? (std::uint32_t(ep[j].row) >> shift)
+                                              : unsigned(y[ep[j].row]);
+                    blk += (1ull << (k << lane_shift));
+                }
+                std::int64_t nl[MaxK];
+                std::int64_t lsq_end = 0, rsq_end = 0;
+                constexpr std::uint64_t lane_mask = (MaxK == 4) ? 0xffffull : 0xffull;
+                constexpr unsigned lane_bits = (MaxK == 4) ? 16u : 8u;
+                for (int c = 0; c < MaxK; ++c) {
+                    const std::int64_t v = std::int64_t(left[c]) +
+                                           std::int64_t((blk >> (unsigned(c) * lane_bits)) & lane_mask);
+                    const std::int64_t rv = std::int64_t(tot[c]) - v;
+                    nl[c] = v;
+                    lsq_end += v * v;
+                    rsq_end += rv * rv;
+                }
+                const double hi_num = std::fma(double(q1), double(lsq_end), double(p0) * double(rsq));
+                const double lo_den = double(p0) * double(q1);
+                if (__builtin_expect(hi_num >= bound * lo_den, 0)) {
+                    std::int64_t clsq = lsq, crsq = rsq;
+                    Index cl[MaxK];
+                    for (int c = 0; c < MaxK; ++c) cl[c] = left[c];
+                    double dp = double(p0), dq = double(size - p0);
+                    for (int j = 0; j < B; ++j, dp += 1., dq -= 1.) {
+                        const int k = Packed ? int(std::uint32_t(ep[j].row) >> shift)
+                                             : y[ep[j].row];
+                        const Index count = cl[k]++;
+                        const std::int64_t d = 2LL * count + 1;
+                        clsq += d;
+                        crsq += d - 2LL * tot[k];
+                        const double num = std::fma(dq, double(clsq), dp * double(crsq));
+                        const double den = dp * dq;
+                        if (__builtin_expect(num >= bound * den, 0)) {
+                            if (ep[j + 1].value <= ep[j].value + feature_tolerance) continue;
+                            const double l = gini(clsq, dp), r = gini(crsq, dq);
+                            const double sc = std::fma(-dq, r, -dp * l);
+                            if (sc > best.score) {
+                                best = {sc, p0 + j, l, r};
+                                const double nb = num / den - error;
+                                if (nb > bound) bound = nb;
+                            }
+                        }
+                    }
+                }
+                for (int c = 0; c < MaxK; ++c) left[c] = Index(nl[c]);
+                lsq = lsq_end;
+                rsq = rsq_end;
+            }
+            double dp = double(p), dq = double(size - p);
+            for (; p <= limit; ++p, dp += 1., dq -= 1.) {
+                const int k = Packed ? int(std::uint32_t(entries[p - 1].row) >> shift)
+                                     : y[entries[p - 1].row];
+                const Index count = left[k]++;
+                const std::int64_t d = 2LL * count + 1;
+                lsq += d;
+                rsq += d - 2LL * tot[k];
+                const double num = std::fma(dq, double(lsq), dp * double(rsq));
+                const double den = dp * dq;
+                if (__builtin_expect(num >= bound * den, 0)) {
+                    if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
+                    const double l = gini(lsq, dp), r = gini(rsq, dq);
+                    const double sc = std::fma(-dq, r, -dp * l);
+                    if (sc > best.score) {
+                        best = {sc, p, l, r};
+                        const double nb = num / den - error;
+                        if (nb > bound) bound = nb;
+                    }
+                }
+            }
+            if (bound_io && bound > *bound_io) *bound_io = bound;
+            return best;
+        }
+    }
+
     Index left_local[MaxK > 0 ? MaxK : 32]{};
-    Index tot_local[MaxK > 0 ? MaxK : 1]{};
+    std::int64_t two_tot_local[MaxK > 0 ? MaxK : 1]{};
     std::vector<Index> extra;
     Index* __restrict left = left_local;
-    const Index* __restrict tot = total;
     if constexpr (MaxK > 0) {
-        for (int c = 0; c < classes; ++c) tot_local[c] = total[c];
-        tot = tot_local;
+        for (int c = 0; c < classes; ++c) two_tot_local[c] = 2LL * total[c];
     } else if (classes > 32) {
         extra.resize(std::size_t(classes), 0);
         left = extra.data();
     }
     std::int64_t left_sq = 0, right_sq = squares;
-    for (int p = 1; p < min_leaf; ++p) {
-        const int k = Packed ? int(std::uint32_t(entries[p - 1].row) >> shift)
-                             : y[entries[p - 1].row];
+    const Entry* __restrict ptr = entries;
+    for (int p = 1; p < min_leaf; ++p, ++ptr) {
+        const int k = Packed ? int(std::uint32_t(ptr->row) >> shift) : y[ptr->row];
         const Index count = left[k]++;
-        left_sq += 2LL * count + 1;
-        right_sq -= 2LL * (tot[k] - count) - 1;
+        const std::int64_t delta = 2LL * count + 1;
+        const std::int64_t tt = (MaxK > 0) ? two_tot_local[k] : (2LL * total[k]);
+        left_sq += delta;
+        right_sq += delta - tt;
     }
-    // Canonical CART Gini score satisfies score + size == (q*left_sq + p*right_sq)/(p*q)
-    // in exact arithmetic, bounded in [0, size]. Multiply-only screening skips divisions
-    // and threshold checks whenever a position cannot beat the incumbent even under
-    // worst-case IEEE 754 float64 rounding.
-    double bound = -1.;
-    const double error = 64. * eps * double(size);
-    const int limit = size - min_leaf;
-    for (int p = min_leaf; p <= limit; ++p) {
-        const int k = Packed ? int(std::uint32_t(entries[p - 1].row) >> shift)
-                             : y[entries[p - 1].row];
+    double dp = double(min_leaf), dq = double(size - min_leaf);
+    for (int p = min_leaf; p <= limit; ++p, ++ptr, dp += 1., dq -= 1.) {
+        const int k = Packed ? int(std::uint32_t(ptr->row) >> shift) : y[ptr->row];
         const Index count = left[k]++;
-        left_sq += 2LL * count + 1;
-        right_sq -= 2LL * (tot[k] - count) - 1;
-        const int q = size - p;
-        const double num = double(q) * double(left_sq) + double(p) * double(right_sq);
-        const double den = double(p) * double(q);
+        const std::int64_t delta = 2LL * count + 1;
+        const std::int64_t tt = (MaxK > 0) ? two_tot_local[k] : (2LL * total[k]);
+        left_sq += delta;
+        right_sq += delta - tt;
+        const double num = std::fma(dq, double(left_sq), dp * double(right_sq));
+        const double den = dp * dq;
         if (__builtin_expect(num >= bound * den, 0)) {
-            if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
-            const double l = gini(left_sq, p), r = gini(right_sq, q);
-            // The arm64 scikit-learn wheels round the left product, then fuse the
-            // right product and subtraction. This also resolves roundoff-only ties.
-            const double score = std::fma(-double(q), r, -double(p) * l);
+            if (ptr[1].value <= ptr[0].value + feature_tolerance) continue;
+            const double l = gini(left_sq, dp), r = gini(right_sq, dq);
+            const double score = std::fma(-dq, r, -dp * l);
             if (score > best.score) {
                 best = {score, p, l, r};
-                bound = num / den - error;
+                const double nb = num / den - error;
+                if (nb > bound) bound = nb;
             }
         }
     }
+    if (bound_io && bound > *bound_io) *bound_io = bound;
     return best;
+}
+
+inline double atomic_load_double(const std::atomic<std::uint64_t>& slot) noexcept {
+    const std::uint64_t bits = slot.load(std::memory_order_relaxed);
+    double v;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+inline void atomic_max_double(std::atomic<std::uint64_t>& slot, double val) noexcept {
+    std::uint64_t cur_bits = slot.load(std::memory_order_relaxed);
+    double cur;
+    std::memcpy(&cur, &cur_bits, sizeof(cur));
+    while (val > cur) {
+        std::uint64_t new_bits;
+        std::memcpy(&new_bits, &val, sizeof(new_bits));
+        if (slot.compare_exchange_weak(cur_bits, new_bits, std::memory_order_relaxed)) break;
+        std::memcpy(&cur, &cur_bits, sizeof(cur));
+    }
+}
+
+inline Split packed_best_threshold_bounded(const Entry* entries, int size, int classes,
+                                           const Index* total, std::int64_t squares, int min_leaf,
+                                           unsigned shift, double* bound_io) {
+    if (classes <= 4)
+        return multiclass_divfree_impl<4, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+    if (classes <= 8)
+        return multiclass_divfree_impl<8, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+    if (classes <= 16)
+        return multiclass_divfree_impl<16, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+    return multiclass_divfree_impl<0, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
 }
 
 inline Split packed_best_threshold(const Entry* entries, int size, int classes,
                                    const Index* total, std::int64_t squares, int min_leaf,
                                    unsigned shift) {
+    return packed_best_threshold_bounded(entries, size, classes, total, squares, min_leaf, shift, nullptr);
+}
+
+inline Split divfree_best_threshold_bounded(const Entry* entries, int size, const Index* y, int classes,
+                                            const Index* total, std::int64_t squares, int min_leaf,
+                                            double* bound_io) {
+    if (classes == 2) return binary_best_threshold_bounded(entries, size, y, total, min_leaf, bound_io);
     if (classes <= 4)
-        return multiclass_divfree_impl<4, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift);
+        return multiclass_divfree_impl<4, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
     if (classes <= 8)
-        return multiclass_divfree_impl<8, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift);
+        return multiclass_divfree_impl<8, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
     if (classes <= 16)
-        return multiclass_divfree_impl<16, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift);
-    return multiclass_divfree_impl<0, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift);
+        return multiclass_divfree_impl<16, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
+    return multiclass_divfree_impl<0, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
 }
 
 inline Split divfree_best_threshold(const Entry* entries, int size, const Index* y, int classes,
                                     const Index* total, std::int64_t squares, int min_leaf) {
-    if (classes == 2) return binary_best_threshold(entries, size, y, total, min_leaf);
-    if (classes <= 4)
-        return multiclass_divfree_impl<4, false>(entries, size, y, classes, total, squares, min_leaf, 0u);
-    if (classes <= 8)
-        return multiclass_divfree_impl<8, false>(entries, size, y, classes, total, squares, min_leaf, 0u);
-    if (classes <= 16)
-        return multiclass_divfree_impl<16, false>(entries, size, y, classes, total, squares, min_leaf, 0u);
-    return multiclass_divfree_impl<0, false>(entries, size, y, classes, total, squares, min_leaf, 0u);
+    return divfree_best_threshold_bounded(entries, size, y, classes, total, squares, min_leaf, nullptr);
 }
 
 // Moving a single observation of class k changes sum(count**2) by
@@ -819,7 +1057,7 @@ inline void partition_ids_branchless(const Index* __restrict in, int size,
     }
 }
 
-inline void partition_ids_parallel(const Index* __restrict in, int size, int left_size,
+inline void partition_ids_parallel(const Index* __restrict in, int size, int /*left_size*/,
                                    const unsigned char* __restrict goes_left,
                                    std::uint32_t row_mask,
                                    Index* __restrict out_left,
@@ -850,7 +1088,6 @@ inline void partition_ids_parallel(const Index* __restrict in, int size, int lef
         lp += lcounts[ci];
         rp += (end - begin) - lcounts[ci];
     }
-    (void)left_size;
     parallel_for(std::size_t(chunks), workers, double(size) * 3., [&](std::size_t ci) {
         const int begin = int(std::int64_t(ci) * size / chunks);
         const int end = int(std::int64_t(ci + 1) * size / chunks);
@@ -1673,7 +1910,9 @@ public:
             }
 
             // Small-subtree local row renumbering (L1D-resident <= 4 KB goes_left).
-            if (!backend && bin_cols.empty() && rows > 4096 && t.size <= 4096 &&
+            // Larger tied nodes (size >= 256) split first so mini-BFS can parallelize
+            // their untied descendants across cores instead of running serially.
+            if (!backend && bin_cols.empty() && rows > 4096 && t.size < 256 &&
                 !is_last_active_level(t, max_depth, min_split, min_leaf)) {
                 finish_small_subtree(t, node, f, known, split);
                 continue;
@@ -1964,23 +2203,25 @@ private:
         return node;
     }
 
-    void score_feature(Task& task, int feature, const Entry* entries, const Index* y_ptr) const {
+    void score_feature(Task& task, int feature, const Entry* entries, const Index* y_ptr,
+                       double* bound_io = nullptr) const {
         if (is_constant(entries, task.size)) {
             task.candidates[std::size_t(feature)].cut = -1;
         } else if (packing.enabled) {
             if (classes == 2) {
-                task.candidates[std::size_t(feature)] = packed_binary_best_threshold(
-                    entries, task.size, task.total.data(), min_leaf, packing.shift);
+                task.candidates[std::size_t(feature)] = packed_binary_best_threshold_bounded(
+                    entries, task.size, task.total.data(), min_leaf, packing.shift, bound_io);
             } else {
-                task.candidates[std::size_t(feature)] = packed_best_threshold(
-                    entries, task.size, classes, task.total.data(), task.squares, min_leaf, packing.shift);
+                task.candidates[std::size_t(feature)] = packed_best_threshold_bounded(
+                    entries, task.size, classes, task.total.data(), task.squares, min_leaf,
+                    packing.shift, bound_io);
             }
         } else if (classes == 2) {
-            task.candidates[std::size_t(feature)] = binary_best_threshold(
-                entries, task.size, y_ptr, task.total.data(), min_leaf);
+            task.candidates[std::size_t(feature)] = binary_best_threshold_bounded(
+                entries, task.size, y_ptr, task.total.data(), min_leaf, bound_io);
         } else {
-            task.candidates[std::size_t(feature)] = divfree_best_threshold(
-                entries, task.size, y_ptr, classes, task.total.data(), task.squares, min_leaf);
+            task.candidates[std::size_t(feature)] = divfree_best_threshold_bounded(
+                entries, task.size, y_ptr, classes, task.total.data(), task.squares, min_leaf, bound_io);
         }
     }
 
@@ -1992,7 +2233,8 @@ private:
                                     const Index* __restrict y_ptr,
                                     int feature,
                                     Task& l, Entry* __restrict out_left, NoWriteScratch* l_nw,
-                                    Task& r, Entry* __restrict out_right, NoWriteScratch* r_nw) const {
+                                    Task& r, Entry* __restrict out_right, NoWriteScratch* r_nw,
+                                    double* l_bound = nullptr, double* r_bound = nullptr) const {
         const bool l_active = !l.candidates.empty();
         const bool r_active = !r.candidates.empty();
         const bool l_stream = l_active && l_nw && l_nw->enabled;
@@ -2002,14 +2244,14 @@ private:
         if (!l_stream && !r_stream) {
             if (l_active && r_active) {
                 partition_branchless(in, parent_size, route_ptr, mask, out_left, out_right);
-                score_feature(l, feature, out_left, y_ptr);
-                score_feature(r, feature, out_right, y_ptr);
+                score_feature(l, feature, out_left, y_ptr, l_bound);
+                score_feature(r, feature, out_right, y_ptr, r_bound);
             } else if (l_active) {
                 partition_branchless_single<true>(in, parent_size, route_ptr, mask, out_left);
-                score_feature(l, feature, out_left, y_ptr);
+                score_feature(l, feature, out_left, y_ptr, l_bound);
             } else if (r_active) {
                 partition_branchless_single<false>(in, parent_size, route_ptr, mask, out_right);
-                score_feature(r, feature, out_right, y_ptr);
+                score_feature(r, feature, out_right, y_ptr, r_bound);
             }
             return;
         }
@@ -2210,7 +2452,7 @@ private:
         std::vector<Slice> slices;
         std::vector<Batch> batches;
 
-        for (int step = 0; !wave.empty() && step < 48; ++step) {
+        for (int step = 0; !wave.empty() && step < 64; ++step) {
             const int cur_depth = plan[std::size_t(wave[0])].task.depth;
             const Entry* src_bank = (cur_depth & 1) ? second_bank : first_bank;
             Entry* dst_bank = (cur_depth & 1) ? first_bank : second_bank;
@@ -2222,7 +2464,7 @@ private:
             for (int id : wave) {
                 auto& parent = plan[std::size_t(id)];
                 auto& t = parent.task;
-                if (t.size < 8 || t.saved_id >= 0 ||
+                if (t.size < 4 || t.saved_id >= 0 ||
                     plan.size() + 2 >= 2000000u || live_plan_nodes + 2 > max_live_plan)
                     continue;
                 const int f = unique_best_feature(t.candidates);
@@ -2399,8 +2641,8 @@ private:
                     const std::int64_t work = std::int64_t(j.parent_size) * j.cont_len;
                     const int ns = int(std::clamp<std::int64_t>(work / target, 1, j.cont_len));
                     for (int s = 0; s < ns; ++s) {
-                        const int fb = j.cont_off + s * j.cont_len / ns;
-                        const int fe = j.cont_off + (s + 1) * j.cont_len / ns;
+                        const int fb = j.cont_off + int(std::int64_t(s) * j.cont_len / ns);
+                        const int fe = j.cont_off + int(std::int64_t(s + 1) * j.cont_len / ns);
                         slices.push_back({ji, fb, fe});
                     }
                 }
@@ -2420,6 +2662,16 @@ private:
                 if (bstart < int(slices.size())) batches.push_back({bstart, int(slices.size())});
 
                 const Index* y_ptr = labels.data();
+                const std::uint64_t neg_one_bits = mlx_radius::double_bits(-1.);
+                std::unique_ptr<std::atomic<std::uint64_t>[]> shared_bounds;
+                const bool use_atomic_bounds = (batches.size() > 1);
+                if (use_atomic_bounds) {
+                    shared_bounds.reset(new std::atomic<std::uint64_t>[jobs.size() * 2u]);
+                    for (int ji : active_jobs) {
+                        shared_bounds[std::size_t(ji) * 2u].store(neg_one_bits, std::memory_order_relaxed);
+                        shared_bounds[std::size_t(ji) * 2u + 1u].store(neg_one_bits, std::memory_order_relaxed);
+                    }
+                }
                 parallel_for(batches.size(), workers, double(total_cont_entries) * 5.,
                     [&](std::size_t bi) {
                         const auto& bt = batches[bi];
@@ -2433,14 +2685,29 @@ private:
                             Entry* r_dst = l_dst + std::size_t(col_stride) * std::size_t(l.size);
                             NoWriteScratch* lnw = j.l_nw.enabled ? &j.l_nw : nullptr;
                             NoWriteScratch* rnw = j.r_nw.enabled ? &j.r_nw : nullptr;
+                            const bool sync_bounds = use_atomic_bounds &&
+                                                     (sl.feat_end - sl.feat_begin < j.cont_len);
+                            double l_bound = -1., r_bound = -1.;
                             for (int p = sl.feat_begin; p < sl.feat_end; ++p) {
+                                if (sync_bounds) {
+                                    l_bound = std::max(l_bound, atomic_load_double(shared_bounds[std::size_t(sl.job_idx) * 2u]));
+                                    r_bound = std::max(r_bound, atomic_load_double(shared_bounds[std::size_t(sl.job_idx) * 2u + 1u]));
+                                }
+                                const double prev_l = l_bound, prev_r = r_bound;
                                 const int c = active_cont_pool[std::size_t(p)];
                                 const int orig_f = c2f ? c2f[c] : c;
                                 const Entry* in = p_src + std::size_t(c) * std::size_t(j.parent_size);
                                 Entry* ol = l_dst + std::size_t(c) * std::size_t(l.size);
                                 Entry* or_ = r_dst + std::size_t(c) * std::size_t(r.size);
                                 partition_and_score_column(in, j.parent_size, route_ptr, y_ptr,
-                                                           orig_f, l, ol, lnw, r, or_, rnw);
+                                                           orig_f, l, ol, lnw, r, or_, rnw,
+                                                           &l_bound, &r_bound);
+                                if (sync_bounds) {
+                                    if (l_bound > prev_l)
+                                        atomic_max_double(shared_bounds[std::size_t(sl.job_idx) * 2u], l_bound);
+                                    if (r_bound > prev_r)
+                                        atomic_max_double(shared_bounds[std::size_t(sl.job_idx) * 2u + 1u], r_bound);
+                                }
                             }
                         }
                     });
@@ -2631,6 +2898,7 @@ private:
             parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
                 const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                 const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
+                double l_bound = -1., r_bound = -1.;
                 for (int j = begin; j < end; ++j) {
                     const int feature = order[std::size_t(known + j)];
                     const Entry* in = source + std::size_t(feature) * std::size_t(t.size);
@@ -2638,7 +2906,8 @@ private:
                     Entry* out_right = target + std::size_t(col_stride) * std::size_t(l.size) +
                                        std::size_t(feature) * std::size_t(r.size);
                     partition_and_score_column(in, t.size, route_ptr, y_ptr, feature,
-                                               l, out_left, lnw, r, out_right, rnw);
+                                               l, out_left, lnw, r, out_right, rnw,
+                                               &l_bound, &r_bound);
                 }
             });
         } else {
@@ -2659,6 +2928,7 @@ private:
                     parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
                         const int begin = int(chunk * std::size_t(ac) / std::size_t(chunks));
                         const int end = int((chunk + 1) * std::size_t(ac) / std::size_t(chunks));
+                        double l_bound = -1., r_bound = -1.;
                         for (int j = begin; j < end; ++j) {
                             const int feat = active_cont[std::size_t(j)];
                             const int c = bin_cols.feat_to_cont[std::size_t(feat)];
@@ -2667,7 +2937,8 @@ private:
                             Entry* out_right = target + std::size_t(col_stride) * std::size_t(l.size) +
                                                std::size_t(c) * std::size_t(r.size);
                             partition_and_score_column(in, t.size, route_ptr, y_ptr, feat,
-                                                       l, out_left, lnw, r, out_right, rnw);
+                                                       l, out_left, lnw, r, out_right, rnw,
+                                                       &l_bound, &r_bound);
                         }
                     });
                 }
@@ -2900,6 +3171,7 @@ private:
                 parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
                     const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                     const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
+                    double l_bound = -1., r_bound = -1.;
                     for (int j = begin; j < end; ++j) {
                         const int feat = order[std::size_t(known + j)];
                         const Entry* in = source + std::size_t(feat) * std::size_t(t.size);
@@ -2907,7 +3179,7 @@ private:
                         Entry* or_ = target + std::size_t(features) * std::size_t(lsz) +
                                      std::size_t(feat) * std::size_t(rsz);
                         partition_and_score_column(in, t.size, local_goes_left, local_y, feat,
-                                                   l, ol, lnw, r, or_, rnw);
+                                                   l, ol, lnw, r, or_, rnw, &l_bound, &r_bound);
                     }
                 });
                 if (l_nw.enabled) finalize_nowrite(l, l_nw, nullptr);
