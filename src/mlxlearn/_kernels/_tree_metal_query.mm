@@ -2,7 +2,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "_radius_common.h"
+#include <cerrno>
+#include <string>
 #include <unistd.h>
+
+#ifdef MLX_TREE_QUERY_EMBEDDED_LIBRARY
+#include "_tree_query_metallib.h"
+#endif
 
 namespace {
 using mlx_radius::Buffer;
@@ -21,7 +27,7 @@ struct QueryNode {
     uint32_t column, child, lo, hi;
 };
 struct Params {
-    uint32_t rows, cols, width, checked;
+    uint32_t rows, cols, width, checked, align;
 };
 
 const char* shader = R"MSL(
@@ -29,7 +35,7 @@ const char* shader = R"MSL(
 using namespace metal;
 
 struct QueryNode { uint column, child, lo, hi; };
-struct Params { uint rows, cols, width, checked; };
+struct Params { uint rows, cols, width, checked, align; };
 
 inline uint ordered(uint v) {
     if ((v << 1) == 0) v = 0; // -0 compares equal to +0
@@ -43,6 +49,30 @@ inline bool invalid(uint v) { return (v & 0x7fffffffu) >= 0x7f800000u; }
 inline bool invalid(ulong v) {
     // First binary64 magnitude that rounds to infinity in binary32.
     return (v & 0x7ffffffffffffffful) >= 0x47effffff0000000ul;
+}
+inline bool check_finite(device const uint* x, ulong start, ulong count, uint align, uint lane, uint lanes) {
+    bool bad = false;
+    ulong head = min(ulong((4u - ((align + uint(start)) & 3u)) & 3u), count);
+    for (ulong i = lane; i < head; i += lanes) bad |= invalid(x[start + i]);
+    ulong vecs = (count - head) >> 2;
+    device const uint4* vx = reinterpret_cast<device const uint4*>(x + start + head);
+    uint4 mx(0u);
+    for (ulong slot = lane; slot < vecs; slot += lanes) mx = max(mx, vx[slot] & 0x7fffffffu);
+    bad |= any(mx >= 0x7f800000u);
+    for (ulong i = head + (vecs << 2) + lane; i < count; i += lanes) bad |= invalid(x[start + i]);
+    return bad;
+}
+inline bool check_finite(device const ulong* x, ulong start, ulong count, uint align, uint lane, uint lanes) {
+    bool bad = false;
+    ulong head = min(ulong((2u - ((align + uint(start)) & 1u)) & 1u), count);
+    for (ulong i = lane; i < head; i += lanes) bad |= invalid(x[start + i]);
+    ulong vecs = (count - head) >> 1;
+    device const ulong2* vx = reinterpret_cast<device const ulong2*>(x + start + head);
+    ulong2 mx(0ul);
+    for (ulong slot = lane; slot < vecs; slot += lanes) mx = max(mx, vx[slot] & 0x7ffffffffffffffful);
+    bad |= any(mx >= 0x47effffff0000000ul);
+    for (ulong i = head + (vecs << 1) + lane; i < count; i += lanes) bad |= invalid(x[start + i]);
+    return bad;
 }
 inline bool nanbits(uint v) { return (v & 0x7fffffffu) > 0x7f800000u; }
 inline bool nanbits(ulong v) { return (v & 0x7ffffffffffffffful) > 0x7ff0000000000000ul; }
@@ -58,14 +88,7 @@ inline void query(device const T* x, device const QueryNode* nodes, device const
         // Adjacent lanes load adjacent coordinates, including unused features.
         ulong start = ulong(base) * p.cols;
         ulong count = ulong(min(lanes, p.rows - base)) * p.cols;
-        bool bad = false;
-        ulong groups_of_four = count / 4;
-        for (ulong slot = lane; slot < groups_of_four; slot += lanes) {
-            ulong i = start + 4 * slot;
-            bad |= invalid(x[i]) | invalid(x[i+1]) | invalid(x[i+2]) | invalid(x[i+3]);
-        }
-        ulong tail = groups_of_four * 4 + lane;
-        if (tail < count) bad |= invalid(x[start + tail]);
+        bool bad = check_finite(x, start, count, p.align, lane, lanes);
         if (simd_any(bad) && simd_is_first()) atomic_store_explicit(error, 1u, memory_order_relaxed);
     }
     uint row = base + lane;
@@ -107,14 +130,74 @@ struct Engine {
         device = MTLCreateSystemDefaultDevice();
         if (!device) throw std::runtime_error("no default Metal device");
         queue = [device newCommandQueue];
+        if (!queue) throw std::runtime_error("Metal tree query pipeline initialization failed");
         NSError* error = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
-                                                 options:nil error:&error];
+        id<MTLLibrary> lib = nil;
+#ifdef MLX_TREE_QUERY_EMBEDDED_LIBRARY
+        const std::size_t lib_size = sizeof(tree_query_metallib) - 1;
+        lib = [device newLibraryWithData:
+            dispatch_data_create(tree_query_metallib, lib_size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT)
+            error:nullptr];
+        id<MTLBinaryArchive> archive = nil;
+        std::string archive_path;
+        struct UnlinkGuard {
+            std::string* path;
+            ~UnlinkGuard() {
+                if (path && !path->empty()) unlink(path->c_str());
+            }
+        } unlink_guard{&archive_path};
+        // MTLBinaryArchiveDescriptor only accepts a file URL. When the embedded
+        // library is a universal metal-lipo archive (not plain single-slice MTLB
+        // AIR), materialize it briefly so Metal loads the precompiled GPU slice.
+        if (lib && lib_size >= 4 && std::memcmp(tree_query_metallib, "MTLB", 4) != 0) {
+            if (NSString* tmp_dir = NSTemporaryDirectory()) {
+                std::string tmpl(tmp_dir.fileSystemRepresentation);
+                if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+                tmpl += "mlx_tree_query_XXXXXX.metallib";
+                const int fd = mkstemps(tmpl.data(), 9);
+                if (fd >= 0) {
+                    archive_path = tmpl;
+                    std::size_t written = 0;
+                    while (written < lib_size) {
+                        const ssize_t n = write(fd, tree_query_metallib + written, lib_size - written);
+                        if (n <= 0) {
+                            if (n < 0 && errno == EINTR) continue;
+                            break;
+                        }
+                        written += std::size_t(n);
+                    }
+                    if (close(fd) == 0 && written == lib_size) {
+                        MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
+                        desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
+                        archive = [device newBinaryArchiveWithDescriptor:desc error:nil];
+                    }
+                }
+            }
+        }
+#endif
+        if (!lib) {
+            lib = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
+                                       options:nil error:&error];
+        }
         if (!lib) throw std::runtime_error(error.localizedDescription.UTF8String ?: "Metal shader compilation failed");
         for (int i = 0; i < 2; ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:i == 0 ? @"tree_f32" : @"tree_f64"];
-            pipelines[i] = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (!pipelines[i] || !queue) throw std::runtime_error("Metal tree query pipeline initialization failed");
+            if (!fn) throw std::runtime_error("Metal tree query pipeline initialization failed");
+#ifdef MLX_TREE_QUERY_EMBEDDED_LIBRARY
+            if (archive) {
+                MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = fn;
+                desc.binaryArchives = @[archive];
+                pipelines[i] = [device newComputePipelineStateWithDescriptor:desc
+                                                                     options:MTLPipelineOptionNone
+                                                                  reflection:nil
+                                                                       error:nil];
+            }
+#endif
+            if (!pipelines[i]) {
+                pipelines[i] = [device newComputePipelineStateWithFunction:fn error:&error];
+            }
+            if (!pipelines[i]) throw std::runtime_error("Metal tree query pipeline initialization failed");
         }
     }
 };
@@ -257,6 +340,71 @@ id<MTLBuffer> borrow_buffer(id<MTLDevice> dev, void* ptr, std::size_t size, NSUI
     return b;
 }
 
+// Small bounded free-list for shared output buffers. A buffer is only returned
+// here once Python releases the last reference to its Output exporter.
+struct OutputPool {
+    static constexpr std::size_t max_buffers = 4;
+    static constexpr std::size_t max_total_bytes = 16u * 1024u * 1024u;
+
+    std::mutex mu;
+    std::vector<id<MTLBuffer>> free_list;
+    std::size_t total_bytes = 0;
+
+    OutputPool() { free_list.reserve(max_buffers); }
+
+    id<MTLBuffer> acquire(id<MTLDevice> device, std::size_t needed) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            std::size_t best = free_list.size();
+            std::size_t best_len = 0;
+            for (std::size_t i = 0; i < free_list.size(); ++i) {
+                const std::size_t len = std::size_t(free_list[i].length);
+                if (len >= needed && (needed > SIZE_MAX / 2 || len <= needed * 2)) {
+                    if (best == free_list.size() || len <= best_len) {
+                        best = i;
+                        best_len = len;
+                    }
+                }
+            }
+            if (best < free_list.size()) {
+                id<MTLBuffer> buf = free_list[best];
+                free_list.erase(free_list.begin() + std::ptrdiff_t(best));
+                total_bytes -= best_len;
+                return buf;
+            }
+        }
+        id<MTLBuffer> buf = [device newBufferWithLength:needed options:MTLResourceStorageModeShared];
+        if (!buf) throw std::bad_alloc();
+        return buf;
+    }
+
+    void release(id<MTLBuffer> buf) noexcept {
+        if (!buf) return;
+        const std::size_t len = std::size_t(buf.length);
+        if (len == 0 || len > max_total_bytes) return;
+        id<MTLBuffer> evicted[max_buffers];
+        std::size_t evicted_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            while (!free_list.empty() &&
+                   (free_list.size() >= max_buffers || total_bytes + len > max_total_bytes)) {
+                total_bytes -= std::size_t(free_list.front().length);
+                evicted[evicted_count++] = free_list.front();
+                free_list.erase(free_list.begin());
+            }
+            free_list.push_back(buf);
+            total_bytes += len;
+        }
+    }
+};
+
+OutputPool& output_pool() {
+    // Heap-allocate without destroying so shutdown GC releasing lingering NumPy
+    // views cannot touch a destroyed mutex or vector.
+    static auto* pool = new OutputPool();
+    return *pool;
+}
+
 // Export shared Metal storage through the buffer protocol. NumPy holds a
 // reference to the exporter until the result and all its views are released.
 struct Output {
@@ -267,7 +415,13 @@ struct Output {
 };
 void destroy_output(PyObject* obj) {
     auto* o = reinterpret_cast<Output*>(obj);
-    CFRelease(o->owner);
+    if (o->owner) {
+        @autoreleasepool {
+            id<MTLBuffer> buf = CFBridgingRelease(o->owner);
+            o->owner = nullptr;
+            output_pool().release(buf);
+        }
+    }
     Py_TYPE(obj)->tp_free(obj);
 }
 int get_output(PyObject* obj, Py_buffer* view, int flags) {
@@ -284,8 +438,7 @@ bool run(const Plan& plan, Buffer& x, bool labels, bool finite, bool doubles, id
     const std::size_t result_size = std::size_t(rows) * (width ? width : sizeof(Py_ssize_t));
     NSUInteger offset;
     id<MTLBuffer> input = borrow_buffer(e.device, x.view.buf, std::size_t(x.view.len), offset);
-    out = [e.device newBufferWithLength:16+result_size options:MTLResourceStorageModeShared];
-    if (!out) throw std::bad_alloc();
+    out = output_pool().acquire(e.device, 16 + result_size);
     *static_cast<uint32_t*>(out.contents) = 0;
     id<MTLCommandBuffer> command = [e.queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -296,7 +449,8 @@ bool run(const Plan& plan, Buffer& x, bool labels, bool finite, bool doubles, id
     [encoder setBuffer:plan.labels ?: plan.nodes[doubles] offset:0 atIndex:2];
     [encoder setBuffer:out offset:16 atIndex:3];
     [encoder setBuffer:out offset:0 atIndex:4];
-    const Params params{rows,plan.features,width,uint32_t(finite)};
+    const uint32_t align = uint32_t((offset & 15u) / (doubles ? 8u : 4u));
+    const Params params{rows, plan.features, width, uint32_t(finite), align};
     [encoder setBytes:&params length:sizeof(params) atIndex:5];
     constexpr unsigned threads = 128;
     [encoder dispatchThreadgroups:MTLSizeMake((std::size_t(rows)+threads-1)/threads,1,1)
