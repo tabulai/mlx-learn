@@ -65,9 +65,16 @@ def test_range_probe_does_not_round_unsampled_values(unsampled):
 
 
 def test_auto_confirms_all_values_before_using_integer_histograms():
+    from mlxlearn._kernels import _tree_fit_metal as metal
+
     rng = np.random.default_rng(41)
     X = rng.integers(0, 16, size=(65_536, 32), dtype=np.int8).astype(np.float32)
     y = X[:, 1] > 5
+    # Warm histogram pipelines so standalone (-k) cold runs still exercise warm auto routing.
+    fit_on("gpu", X[:32], y[:32], max_depth=1)
+    hist_ready = getattr(metal, "hist_ready", None)
+    if hist_ready is not None:
+        assert hist_ready()
     model = fit_on("auto", X, y, max_depth=4)
     assert get_last_backend_event().extra["solver"] == "metal-histogram"
     np.testing.assert_array_equal(model.predict(X), y)
@@ -76,6 +83,38 @@ def test_auto_confirms_all_values_before_using_integer_histograms():
     model = fit_on("auto", X, y, max_depth=4)
     assert get_last_backend_event().extra["solver"] == "presorted-native"
     np.testing.assert_array_equal(model.predict(X), y)
+
+
+def test_auto_histogram_cold_readiness_guard(monkeypatch):
+    from mlxlearn._kernels import _tree_fit_metal as metal
+
+    rng = np.random.default_rng(43)
+    X = rng.integers(0, 16, size=(65_536, 32), dtype=np.int8).astype(np.float32)
+    y = X[:, 0] > 7
+    prepared = []
+
+    def prepare():
+        prepared.append(True)
+        return True
+
+    with monkeypatch.context() as cold:
+        cold.setattr(metal, "hist_ready", lambda: False, raising=False)
+        cold.setattr(metal, "prepare_hist", prepare, raising=False)
+        cpu = fit_on("auto", X, y, max_depth=4)
+        assert cpu.execution_backend_ == "cpu"
+        assert get_last_backend_event().reason == "preparing-metal"
+        assert prepared == [True]
+        # Explicit GPU always runs fit_hist synchronously even while cold.
+        explicit = fit_on("gpu", X[:128], y[:128], max_depth=2)
+        assert explicit.execution_backend_ == "mlx"
+        assert get_last_backend_event().extra["solver"] == "metal-histogram"
+        cold.setattr(metal, "prepare_hist", lambda: False, raising=False)
+        fit_on("auto", X, y, max_depth=4)
+        assert get_last_backend_event().reason == "device-unavailable"
+
+    hist_ready = getattr(metal, "hist_ready", None)
+    if hist_ready is not None:
+        assert hist_ready() is True
 
 
 def test_metal_validation_rounding_and_pickle():

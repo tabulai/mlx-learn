@@ -78,3 +78,60 @@ def test_switching_cost_does_not_choose_the_steady_backend():
         last = gpu
     assert (gpu, reason) == (True, "measured-crossover")
     assert max(h.times[True]) == 70
+
+
+def test_fit_history_probe_backoff_and_flip_reset(monkeypatch):
+    def probe_windows(cpu_ms, gpu_ms, count):
+        h = policy.FitHistory()
+        windows = []
+        steady = 0
+        while len(windows) < count:
+            use_gpu, reason = h.choose(True, prefer_gpu=True)
+            if reason == "measured-crossover":
+                steady += 1
+            elif reason == "timing-probe" and steady > 0:
+                windows.append(steady + 1)
+                steady = 0
+            h.record(use_gpu, gpu_ms if use_gpu else cpu_ms)
+        return windows
+
+    assert probe_windows(110, 100, 6) == [16, 32, 64, 128, 144, 144]
+    assert probe_windows(150, 100, 4) == [36, 72, 144, 144]
+
+    # Winner flip after a re-probe resets backoff to the base interval.
+    h = policy.FitHistory()
+    cpu_ms, gpu_ms = 150, 100
+    windows, steady = [], 0
+    while len(windows) < 4:
+        use_gpu, reason = h.choose(True, prefer_gpu=True)
+        if reason == "measured-crossover":
+            steady += 1
+        elif reason == "timing-probe" and steady > 0:
+            windows.append(steady + 1)
+            steady = 0
+            if len(windows) == 2:
+                cpu_ms, gpu_ms = 60, 150
+        h.record(use_gpu, gpu_ms if use_gpu else cpu_ms)
+    assert windows == [36, 72, 36, 72]
+
+    # Mid-window winner flip switches immediately and resets confirmations/steady_fits.
+    while h.steady_fits < 50:
+        use_gpu, _ = h.choose(True, prefer_gpu=True)
+        h.record(use_gpu, 150 if use_gpu else 60)
+    for _ in range(3):
+        use_gpu, _ = h.choose(True, prefer_gpu=True)
+        h.record(use_gpu, 200)
+    assert h.choose(True, prefer_gpu=True) == (True, "measured-crossover")
+    assert h.confirmations == 0 and h.steady_fits == 1
+
+    # 30s idle expiration clears backoff state.
+    wall = 1_000_000_000
+    monkeypatch.setattr(policy, "monotonic_ns", lambda: wall)
+    h = policy.FitHistory()
+    for _ in range(60):
+        use_gpu, _ = h.choose(True, prefer_gpu=True)
+        h.record(use_gpu, 100 if use_gpu else 150)
+    assert h.confirmations == 1
+    wall += 31_000_000_000
+    assert h.choose(True, prefer_gpu=True) == (True, "warm-crossover")
+    assert h.confirmations == 0 and h.last_winner is None and h.steady_fits == 0

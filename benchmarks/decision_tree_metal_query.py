@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sysconfig
 import tempfile
+import zipfile
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -30,12 +31,14 @@ from mlxlearn.tree import DecisionTreeClassifier
 
 KERNELS = Path(__file__).resolve().parents[1] / "src/mlxlearn/_kernels"
 SOURCE = KERNELS / "_tree_metal_query.mm"
+REFERENCE = Path(__file__).parent / "reference/decision-tree-previous-metal-2026-12-01.zip"
 PATCH = Path(__file__).parent / "reference/decision-tree-metal-query-initial.patch"
 
 
 def build_initial(directory):
     source = directory / SOURCE.name
-    source.write_bytes(SOURCE.read_bytes())
+    with zipfile.ZipFile(REFERENCE) as archive:
+        source.write_bytes(archive.read(f"_kernels/{SOURCE.name}"))
     subprocess.run(["patch", "-s", "-i", str(PATCH)], cwd=directory, check=True)
     library = directory / ("_tree_metal_query" + sysconfig.get_config_var("EXT_SUFFIX"))
     subprocess.run([
@@ -93,6 +96,7 @@ def main():
         result = {
             "environment": environment(), "rounds": args.rounds, "batches": args.batches,
             "warmup_rounds": 1, "initial_source_sha256": initial_hash,
+            "reference_archive_sha256": sha(REFERENCE),
             "tuned_source_sha256": sha(SOURCE), "tuned_binary_sha256": sha(Path(tuned.__file__)),
             "reference_patch_sha256": sha(PATCH), "cases": [],
         }
