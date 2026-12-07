@@ -10,6 +10,8 @@
 
 id<MTLDevice> mlx_tree_metal_device();
 id<MTLLibrary> mlx_tree_library(id<MTLDevice>, const char *);
+id<MTLComputePipelineState> mlx_tree_pipeline(id<MTLDevice>, id<MTLLibrary>, NSString *);
+bool mlx_tree_check_process();
 
 namespace {
 using namespace mlx_tree;
@@ -245,63 +247,42 @@ struct HistDevice {
         if (!queue)
             throw std::runtime_error("Metal tree histogram device unavailable");
         auto library = mlx_tree_library(device, shader);
-        auto pipeline = [&](NSString *name) {
-            NSError *error = nil;
-            auto fn = [library newFunctionWithName:name];
-            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-            if (!p)
-                throw std::runtime_error(error.localizedDescription.UTF8String
-                                             ?: "Metal histogram compile error");
-            return p;
-        };
-        root = pipeline(@"pack_and_count");
-        child = pipeline(@"count_rows");
-        child_batch = pipeline(@"count_rows_batch");
+        root = mlx_tree_pipeline(device, library, @"pack_and_count");
+        child = mlx_tree_pipeline(device, library, @"count_rows");
+        child_batch = mlx_tree_pipeline(device, library, @"count_rows_batch");
     }
 };
 
 std::atomic<bool> hist_is_ready{false};
 std::atomic<HistDevice *> hist_device_ptr{nullptr};
-std::atomic<pid_t> hist_process{0};
-
-// Record the first histogram training process before entering Metal or starting
-// its worker. All callers in that process publish the same PID.
-bool check_hist_process() {
-    const pid_t pid = getpid();
-    pid_t expected = 0;
-    if (!hist_process.compare_exchange_strong(expected, pid, std::memory_order_relaxed) &&
-        expected != pid) {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "DecisionTreeClassifier inherited Metal training after fork. "
-                        "Use multiprocessing's 'spawn' start method for this operation.");
-        return false;
-    }
-    return true;
-}
 
 using HistStartup = std::shared_future<HistDevice *>;
-struct ReleaseHistStartup {
-    void operator()(HistStartup *startup) const {
-        // Only the parent can join its worker. A raw-forked child that exits
-        // normally must avoid waiting on the disappeared thread.
-        if (getpid() == hist_process.load(std::memory_order_relaxed))
-            delete startup;
+template <class T> struct ReleaseIfOwner {
+    pid_t owner = 0;
+    void operator()(T *ptr) const {
+        // Only the spawning process can join its worker or release its Metal queue.
+        // A raw-forked child exiting normally must skip both.
+        if (getpid() == owner)
+            delete ptr;
     }
 };
 
 const HistStartup &prepare_hist_device() {
-    static const std::unique_ptr<HistStartup, ReleaseHistStartup> future{
-        new HistStartup(std::async(std::launch::async, []() -> HistDevice * {
+    const pid_t owner = getpid();
+    static const std::unique_ptr<HistStartup, ReleaseIfOwner<HistStartup>> future{
+        new HistStartup(std::async(std::launch::async, [owner]() -> HistDevice * {
             @autoreleasepool {
                 auto device = mlx_tree_metal_device();
                 if (!device)
                     return nullptr;
-                static HistDevice result(device);
-                hist_device_ptr.store(&result, std::memory_order_release);
+                static const std::unique_ptr<HistDevice, ReleaseIfOwner<HistDevice>> result{
+                    new HistDevice(device), ReleaseIfOwner<HistDevice>{owner}};
+                hist_device_ptr.store(result.get(), std::memory_order_release);
                 hist_is_ready.store(true, std::memory_order_release);
-                return &result;
+                return result.get();
             }
-        }).share())};
+        }).share()),
+        ReleaseIfOwner<HistStartup>{owner}};
     return *future;
 }
 
@@ -2050,7 +2031,7 @@ PyObject *mlx_tree_hist_ready(PyObject *, PyObject *) {
 }
 
 PyObject *mlx_tree_hist_prepare(PyObject *, PyObject *) {
-    if (!check_hist_process())
+    if (!mlx_tree_check_process())
         return nullptr;
     try {
         if (hist_device_ptr.load(std::memory_order_acquire))
@@ -2083,7 +2064,7 @@ PyObject *mlx_tree_hist_fit(PyObject *, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "invalid histogram tree dimensions");
         return nullptr;
     }
-    if (!check_hist_process())
+    if (!mlx_tree_check_process())
         return nullptr;
     std::unique_ptr<HistogramBuilder> tree;
     bool supported = false;
