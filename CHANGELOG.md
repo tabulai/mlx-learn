@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mlxlearn.tree.DecisionTreeClassifier` for dense, single-output CART
+  classification, with fused Apple Silicon CPU kernels for exact Gini splits
+  and batch prediction. Each worker partitions a feature and scores the
+  resulting children before moving to the next feature. Prediction validates
+  the coordinates and emits the leaf labels in one native call. The public estimator supports sample and class
+  weights, pruning, probabilities, and tree inspection.
+- Fused Metal training and batch prediction for decision trees. Large continuous
+  nodes use GPU split screening with CPU double-precision certification. A
+  separate kernel builds exact integer histograms for small discrete domains.
+  For continuous features, the splitter batches independent nodes at each
+  depth. The CPU and GPU partition disjoint branches concurrently and the
+  original seeded traversal resolves tied splits.
+  Metal traversal validates the input and emits labels or leaf IDs in one call.
+  [Performance and usage](README.md#decision-tree-classification)
+- Faster Metal tree startup through native device discovery, precompiled
+  shaders when the build toolchain supports them, and pipeline preparation
+  during the CPU presort. Automatic continuous-feature training accounts for
+  estimated split work and whether the Metal splitter is ready. Intermediate
+  workloads can fit on CPU while Metal prepares for a later fit.
+- Load-aware automatic selection for intermediate continuous trees. The
+  estimator samples macOS CPU activity and learns from repeated CPU and Metal
+  fits, with separate timing histories for light and heavy CPU contention.
+
 ## [0.1.9] — 2026-12-03
 
 ### Added

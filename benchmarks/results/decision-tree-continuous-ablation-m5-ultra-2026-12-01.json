@@ -1,0 +1,210 @@
+{
+  "environment": {
+    "python": "3.13.11 (main, Dec  9 2025, 20:26:22) [Clang 21.1.4 ]",
+    "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "cores": 36,
+    "device": "mlx 0.32.5 on gpu (512 GiB)",
+    "mlxlearn": "0.1.7"
+  },
+  "seed": 42,
+  "rounds": 6,
+  "warmup_rounds": 1,
+  "timing": "Full native fit, alternating order; class encoding and public tree construction excluded",
+  "tuned_files_sha256": {
+    "_kernels/_tree_builder.h": "2f873a5075ff5d65551c0d8ed6dae7de4adb62a590b3c6360de377fddb412f23",
+    "_kernels/_tree_cpu_native.cpp": "98036a0e2802041b3783a55a981f2c7cf8d7b0d7e9d20848780acdf3eaebc9f9",
+    "_kernels/_tree_cpu_native.cpython-313-darwin.so": "1638928d3742f8df6cbbcb6f869447507905df12f7942cf9b168a56261cec310",
+    "_kernels/_tree_fit_metal.cpython-313-darwin.so": "066dfba87e6b477e724c07e9af7272dce1d4c5fa33e6db23c7b96f509f41ca39",
+    "_kernels/_tree_fit_metal.mm": "2c9efb1340ff90bfe45fbc591fa73a6b11e493f8bec5c23979dd9852cf423567",
+    "_kernels/_tree_fit_shaders.h": "8a0d1d651e64690f9e140f99a703cce1a6adf30a60c47d69c6f1f12bc206cbfc",
+    "_kernels/_tree_hist_metal.mm": "872788d6ad6f5c899382dcc6619aff2c0c5c99284a453178b7b85334b3661105",
+    "_kernels/_tree_metal_query.cpython-313-darwin.so": "6845b9b493a705c3e4bf6007d225f027d2440da8b19612b540c52d23f32a82bd",
+    "_kernels/_tree_metal_query.mm": "bf69bf7a64efef8a25e71b281dc21902da0fab44bbf2d380f0a2502cbde64994",
+    "tree/__init__.py": "3f3523db2f6abf5a3ceaacf50d090b900986667015ad99f1a492276af14a9f70",
+    "tree/_classification.py": "be6b32b3aba4fc0a5465dd0b47908d1f2b68f6d966a33e18cbcda24912c4bbf0",
+    "tree/_structure.py": "170f00403bd8a3e84bf75ec832979b2e031c4fabf8872f1c1f011201d6e82af3"
+  },
+  "control_binary_sha256": "91a8f92b7f855df518a42d6eb1027874aadc4de1ba67eef87811e1372e7fb458",
+  "python_cflags": "-fno-strict-overflow -Wsign-compare -Wunreachable-code -DNDEBUG -g -O3 -Wall -O3 -arch arm64 -mmacosx-version-min=11.0 -Wno-nullability-completeness -Wno-expansion-to-defined -Wno-undef-prefix -fPIC",
+  "patched_control_source_sha256": "8d66894e1af6243ada22be04981a91c682f9e7e5aa93de62ebd529ba38a11484",
+  "driver_sha256": "b03eb8bebdde43f0169eb2482348152df409e9e542a5a10c9ef06d1545b7bf5f",
+  "selector": {
+    "file": "_tree_fit_metal.mm",
+    "tuned": "if (on_gpu.size()*d < 512 || gpu_entries < 1000000) {",
+    "control": "if (true) {"
+  },
+  "cases": [
+    {
+      "case": "binary",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "train_sha256": "af6520da7c01d33c60d32b0887b289386246dfee57219edc79af582d54ad76b8",
+      "node_count": 433,
+      "tree_depth": 8,
+      "packed_nodes_sha256": "e3920fcf50ed1bd733f99160f40bfcac4a8f4cb8dfb251a3de518093afe43cf6",
+      "class_counts_sha256": "0133549fc9fe77cf5f70587572a5ffe1ab2bfeb1caa13ee6febffb8e283df1f1",
+      "packed_trees_and_counts_identical": true,
+      "initial_ms": {
+        "tuned": 42.851875,
+        "cpu_descendants": 10.430375
+      },
+      "samples_ms": {
+        "cpu_descendants": [
+          10.844042,
+          9.42625,
+          9.350333,
+          9.075416,
+          10.258334,
+          10.16475
+        ],
+        "tuned": [
+          10.115833,
+          10.504709,
+          9.475709,
+          10.102167,
+          9.788,
+          9.288791
+        ]
+      },
+      "median_ms": {
+        "cpu_descendants": 9.7955,
+        "tuned": 9.945083499999999
+      },
+      "descendant_offload_speedup": 0.9849590503689588,
+      "rounds_faster_with_offload": 3
+    },
+    {
+      "case": "wide",
+      "train_shape": [
+        100000,
+        128
+      ],
+      "train_sha256": "dfa665241bef36671d49170919ba7131db59c2bafb521dcfb21e017940dd74f7",
+      "node_count": 4171,
+      "tree_depth": 12,
+      "packed_nodes_sha256": "883ab5f119bcabbcabad1851c6500e031e6a11164d54ded501610ea1873ef93d",
+      "class_counts_sha256": "5775efc9a6aaba7aa95572ba0e9a0a7ba1fe013aee7091acbf5fe29a1117967a",
+      "packed_trees_and_counts_identical": true,
+      "initial_ms": {
+        "tuned": 62.010333,
+        "cpu_descendants": 45.023667
+      },
+      "samples_ms": {
+        "cpu_descendants": [
+          44.029583,
+          44.563042,
+          44.307292,
+          45.59725,
+          46.241042,
+          47.356625
+        ],
+        "tuned": [
+          35.219333,
+          35.331833,
+          36.282709,
+          38.652916,
+          35.4125,
+          36.912917
+        ]
+      },
+      "median_ms": {
+        "cpu_descendants": 45.080146,
+        "tuned": 35.8476045
+      },
+      "descendant_offload_speedup": 1.2575497478499573,
+      "rounds_faster_with_offload": 6
+    },
+    {
+      "case": "multiclass",
+      "train_shape": [
+        250000,
+        32
+      ],
+      "train_sha256": "b0b84129b49f3779ab49a599e16116708e60cda7b42a40fbec5a603d6956a742",
+      "node_count": 53265,
+      "tree_depth": 42,
+      "packed_nodes_sha256": "ef25a03058bb58af72923c5f1ad342439ef376ac8dd840de60763595f6ce84a6",
+      "class_counts_sha256": "c0a7627b96fd040293a16eb10935cf013ccb3585c782056dae1506f8064b4a76",
+      "packed_trees_and_counts_identical": true,
+      "initial_ms": {
+        "tuned": 129.431833,
+        "cpu_descendants": 144.071375
+      },
+      "samples_ms": {
+        "cpu_descendants": [
+          144.77525,
+          148.0785,
+          141.608458,
+          144.36475,
+          143.722333,
+          144.303125
+        ],
+        "tuned": [
+          127.917167,
+          126.648167,
+          131.822709,
+          127.86125,
+          127.484584,
+          123.650667
+        ]
+      },
+      "median_ms": {
+        "cpu_descendants": 144.3339375,
+        "tuned": 127.672917
+      },
+      "descendant_offload_speedup": 1.1304976880883828,
+      "rounds_faster_with_offload": 6
+    },
+    {
+      "case": "covertype",
+      "train_shape": [
+        400000,
+        54
+      ],
+      "train_sha256": "4a27410c06c3e9b93bd4bf34dac36f9246132592fcab6d3eeb6bd01e4e7bca8d",
+      "node_count": 11647,
+      "tree_depth": 16,
+      "packed_nodes_sha256": "0e65b7a88e14053eaf47b0394f1842867013887268d474bfd53f854ea7812bc5",
+      "class_counts_sha256": "1a9b023bdd0dd98ce39d8d961522384d7ab9fcacb1da18201253aca14ccb894f",
+      "packed_trees_and_counts_identical": true,
+      "initial_ms": {
+        "tuned": 102.583375,
+        "cpu_descendants": 73.828584
+      },
+      "samples_ms": {
+        "cpu_descendants": [
+          75.041416,
+          75.985291,
+          70.725417,
+          70.090791,
+          71.3715,
+          73.842542
+        ],
+        "tuned": [
+          65.029375,
+          65.174042,
+          65.285583,
+          65.786584,
+          65.012917,
+          66.070459
+        ]
+      },
+      "median_ms": {
+        "cpu_descendants": 72.607021,
+        "tuned": 65.22981250000001
+      },
+      "descendant_offload_speedup": 1.1130956569896624,
+      "rounds_faster_with_offload": 6
+    }
+  ]
+}

@@ -100,6 +100,49 @@ The patched KNN variants retain stock inheritance, since patching already loads
 the stock classes. Captured-stock `isinstance` checks and sklearn's fitted-model
 graph helper inputs continue to work for those variants.
 
+### Decision trees
+
+Import `DecisionTreeClassifier` directly from `mlxlearn.tree`. It fits
+single-output trees on dense, finite data with `criterion="gini"`,
+`splitter="best"`, and a feature limit that includes all columns. It supports
+`max_depth`, integer or fractional sample limits, `min_weight_fraction_leaf`,
+`min_impurity_decrease`, `random_state`, and `ccp_alpha`. Class probabilities,
+feature importances, leaf indices, decision paths, and cost-complexity pruning
+paths are available through the sklearn estimator interface.
+
+Choose a device with `mlxlearn.config_context(device=...)` at fit time.
+
+| Device | Training | Prediction |
+|---|---|---|
+| `"cpu"` | Presorted native splitter for uniform weights. Nonuniform nonnegative sample or class weights and installations without the native extension use the NumPy splitter. | Fused CPU traversal when available. |
+| `"gpu"` | Uniform positive weights, up to 16 classes. Metal builds exact histograms for eligible integer features. The general solver uses a blocked CPU radix presort. It batches independent nodes, overlaps Metal partitioning and split screening with CPU work on larger branches, and certifies competitive splits in double precision. A terminal root needs no split search. | Metal validates the coordinates, traverses the tree and emits fixed-width labels or leaf indices. |
+| `"auto"` | Selects the general Metal splitter for sufficiently large continuous fits with uniform weights. It also tries exact Metal histograms for binary trees with a depth limit of 16 or less, at least 65,536 rows, at least 2,097,152 coordinates, and integer values in 0–15. Other fits use CPU. | CPU traversal. |
+
+For continuous features, automatic GPU selection starts at 16,384 rows, eight
+features and two to 16 classes, with fewer than 2³² feature values. The policy
+estimates work from matrix size, tree growth limits, and a small sample of
+features and labels. It uses a higher threshold for the first GPU fit in a
+process. Between the cold and warm thresholds, the fit runs on CPU while
+Metal prepares the splitter. Once ready, the policy times real fits on both
+backends. It keeps up to five timings per backend for each recent workload
+and load level, and periodically rechecks the other backend. Timings expire
+after 30 seconds without a fit for that workload and load level. On macOS it
+estimates competing CPU use from per-core counters and process CPU time.
+At first use or after a gap longer than two seconds, the next fit reports
+unknown host activity while it establishes a fresh counter baseline. If
+host counters are unavailable, it can still learn from fit times.
+Short or easily separated trees can stay on CPU throughout. Use the
+`spawn` start method for worker
+processes that train on Metal so each worker initializes its own pipelines.
+
+The explicit histogram path supports up to eight classes and nonnegative integer
+coordinates up to 255. A sample proposes the range. The kernel checks every
+coordinate and switches to the general solver if any value falls outside that
+range or has a fractional part. Sparse input, missing feature values, feature
+subsampling, best-first growth with `max_leaf_nodes`, and monotonic constraints
+are unsupported.
+[Apple M5 Ultra measurements](../README.md#decision-tree-classification)
+
 ### Not shipped, and why
 
 | | |

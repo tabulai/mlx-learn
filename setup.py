@@ -33,6 +33,10 @@ class MetalBuildExt(build_ext):
         return super().get_ext_filename(fullname)
 
     def build_extension(self, ext):
+        if ext.name == "mlxlearn._kernels._tree_fit_metal":
+            self._embed_tree_library(ext)
+        elif ext.name == "mlxlearn._kernels._tree_metal_query":
+            self._embed_tree_query_library(ext)
         if ext.name != _RIDGE_LIBRARY:
             return super().build_extension(ext)
         out = Path(self.get_ext_fullpath(ext.name))
@@ -101,6 +105,127 @@ class MetalBuildExt(build_ext):
             # Strict editable mode links each declared output into its package tree.
             mapping = {out: src for out, src in mapping.items() if not out.endswith("/_ridge.metallib")}
         return mapping
+
+    def _embed_metallib(self, extension, *, label, programs, header_name, symbol, macro):
+        """Compile embedded Metal shaders to portable AIR plus an Apple Silicon binary archive."""
+        xcrun = shutil.which("xcrun")
+        if xcrun is None:
+            self.warn(f"Building {label} kernels with runtime MSL compilation: xcrun unavailable")
+            return
+        directory = Path(self.build_temp, "tree-metallib").resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        sdk = [xcrun, "-sdk", "macosx"]
+        objects = []
+        try:
+            for name, delimiter in programs:
+                # The raw C++ literals also serve as the runtime compiler fallback.
+                source = (_KERNELS / name).read_text().split(f'R"{delimiter}(', 1)[1].split(f'){delimiter}"', 1)[0]
+                shader = directory / (Path(name).stem + ".metal")
+                obj = shader.with_suffix(".air")
+                shader.write_text(source)
+                subprocess.run(
+                    [*sdk, "metal", "-std=macos-metal2.3", "-mmacosx-version-min=11.0",
+                     "-fno-fast-math", f"-fmodules-cache-path={directory}/modules",
+                     "-c", str(shader), "-o", str(obj)],
+                    check=True, capture_output=True,
+                )
+                objects.append(str(obj))
+            library = directory / f"{label}.metallib"
+            subprocess.run([*sdk, "metallib", *objects, "-o", str(library)],
+                           check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, "stderr", b"")
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            self.warn(f"Building {label} kernels with runtime MSL compilation: {detail.strip() or exc}")
+            return
+        # Mirror Ridge's universal library pipeline: keep portable AIR for older
+        # or newer drivers and append precompiled Apple Silicon GPU pipelines.
+        script = directory / f"{label}.mtlp-json"
+        archive = directory / f"{label}_gpu.metallib"
+        combined = directory / f"{label}_universal.metallib"
+        archive.unlink(missing_ok=True)
+        combined.unlink(missing_ok=True)
+        embedded_path = library
+        try:
+            signature = subprocess.check_output(
+                [xcrun, "metal-objdump", "--syms", str(library)],
+                text=True, stderr=subprocess.PIPE,
+            )
+            functions = list(dict.fromkeys(
+                line.split()[-1] for line in signature.splitlines() if " FUNCTION_LIST " in line
+            ))
+            if not functions:
+                raise ValueError(f"Metal toolchain did not list any {label} compute functions")
+            script.write_text(json.dumps({
+                "libraries": {"paths": [{"label": label, "path": str(library.resolve())}]},
+                "pipelines": {"compute_pipelines": [
+                    {"compute_function": f"alias:{label}#" + name} for name in functions
+                ]},
+            }))
+            version = subprocess.check_output(
+                [*sdk, "--show-sdk-version"], text=True, stderr=subprocess.PIPE,
+            ).strip()
+            # Apple7 is the first Apple silicon Mac GPU family. This filter
+            # avoids also shipping Intel and AMD graphics binaries.
+            subprocess.run(
+                [*sdk, "metal-tt", "-target", "air64-apple-macos" + version,
+                 "-gpu-family", "apple7", str(library), str(script), "-o", str(archive)],
+                check=True, capture_output=True,
+            )
+            subprocess.run(
+                [xcrun, "metal-lipo", "-create", str(library), str(archive), "-output", str(combined)],
+                check=True, capture_output=True,
+            )
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, "stderr", b"")
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            self.warn(
+                f"{label} GPU binary archive unavailable; bundling portable Metal IR "
+                f"({detail.strip() or exc})"
+            )
+        else:
+            embedded_path = combined
+        # Keeping the metallib in the extension works for editable installs, ordinary
+        # wheels and installations without an on-machine Metal command-line tool.
+        data = embedded_path.read_bytes()
+        table = tuple(f"\\x{byte:02x}" for byte in range(256))
+        chunks = ('"' + "".join(table[byte] for byte in data[i:i+32]) + '"'
+                  for i in range(0, len(data), 32))
+        header = directory / header_name
+        contents = f"static const char {symbol}[] =\n" + "\n".join(chunks) + ";\n"
+        if not header.exists() or header.read_text() != contents:
+            header.write_text(contents)
+        if str(directory) not in extension.include_dirs:
+            extension.include_dirs.append(str(directory))
+        if str(header) not in extension.depends:
+            extension.depends.append(str(header))
+        macro_entry = (macro, "1")
+        if macro_entry not in extension.define_macros:
+            extension.define_macros.append(macro_entry)
+
+    def _embed_tree_library(self, extension):
+        """Compile both training shaders to AIR plus an Apple Silicon binary archive."""
+        self._embed_metallib(
+            extension,
+            label="tree",
+            programs=(("_tree_fit_shaders.h", "METAL"), ("_tree_hist_metal.mm", "MSL")),
+            header_name="_tree_metallib.h",
+            symbol="tree_metallib",
+            macro="MLX_TREE_EMBEDDED_LIBRARY",
+        )
+
+    def _embed_tree_query_library(self, extension):
+        """Compile the query shader to AIR plus an Apple Silicon binary archive."""
+        self._embed_metallib(
+            extension,
+            label="tree_query",
+            programs=(("_tree_metal_query.mm", "MSL"),),
+            header_name="_tree_query_metallib.h",
+            symbol="tree_query_metallib",
+            macro="MLX_TREE_QUERY_EMBEDDED_LIBRARY",
+        )
 
 
 extensions = []
@@ -175,6 +300,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         )
     )
     for module, source in (
+        ("mlxlearn._kernels._tree_cpu_native", "src/mlxlearn/_kernels/_tree_cpu_native.cpp"),
         ("mlxlearn._solvers._smo_native", "src/mlxlearn/_solvers/_smo_native.cpp"),
         ("mlxlearn._solvers._smo_block_native", "src/mlxlearn/_solvers/_smo_block_native.cpp"),
         ("mlxlearn._kernels._svc_cpu_native", "src/mlxlearn/_kernels/_svc_cpu_native.cpp"),
@@ -183,6 +309,8 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             Extension(
                 module,
                 [source],
+                depends=["src/mlxlearn/_kernels/_radius_common.h", "src/mlxlearn/_kernels/_tree_builder.h"]
+                if module == "mlxlearn._kernels._tree_cpu_native" else [],
                 language="c++",
                 extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],
                 extra_link_args=["-framework", "Accelerate"]
@@ -190,6 +318,21 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
                 optional=True,
             )
         )
+    for module, sources, headers in (
+        ("_tree_fit_metal", ["_tree_fit_metal.mm", "_tree_hist_metal.mm"],
+         ["_tree_builder.h", "_tree_fit_shaders.h"]),
+        ("_tree_metal_query", ["_tree_metal_query.mm"], []),
+    ):
+        directory = "src/mlxlearn/_kernels/"
+        extensions.append(Extension(
+            f"mlxlearn._kernels.{module}",
+            [directory + source for source in sources],
+            depends=[directory + header for header in ["_radius_common.h", *headers]],
+            language="c++",
+            extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off"],
+            extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
+            optional=True,
+        ))
     # The CPU module uses Py_buffer, including on Python 3.10. Its wheel must
     # carry the actual CPython ABI tag, even though the Metal module is abi3.
 

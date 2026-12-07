@@ -52,6 +52,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.linear_model.Ridge` | 0.1.9, [dense CPU and Metal solvers](docs/ridge-performance.md) |
 | `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | 0.1.9, dense CPU and Metal fits with dual-gap checks |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
+| `mlxlearn.tree.DecisionTreeClassifier` | Unreleased, exact dense Gini trees on CPU and Metal |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
@@ -59,6 +60,241 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
 | tree ensembles | out of scope |
+
+## Decision tree classification
+
+```python
+from mlxlearn.tree import DecisionTreeClassifier
+
+tree = DecisionTreeClassifier(random_state=42).fit(X_train, y_train)
+labels = tree.predict(X_test)
+```
+
+### Automatic training under CPU load
+
+For intermediate continuous datasets, `device="auto"` uses recent CPU
+activity and the time spent in each native splitter. It samples macOS CPU
+counters and subtracts this process's CPU use so its own parallel training
+doesn't look like competing work. The first fit can run on CPU while Metal
+starts. When Metal is ready, later fits supply timings for both backends.
+The policy keeps separate light- and heavy-load histories, compares rolling
+medians, and occasionally tries the other backend again. Each call fits
+one tree. The process-local history is shared across estimator instances.
+
+After an intermediate fit, `mlxlearn.get_last_backend_event()` reports the
+chosen solver, the reason, and the estimated host and external CPU activity.
+The timing history excludes CPU fits during Metal startup and the first fit
+after a switch, when CPU workers or GPU pipelines may still be warming up.
+
+The host-load benchmark measures the first fit in a fresh process, the
+immediate second fit, and a steady median over the last six fits. The
+native backends run 24 consecutive fits and sklearn runs eight. Light
+workers start after two 250 ms windows at or below 35% host CPU activity.
+Heavy workers run alongside 36 scalar compute threads and start after two
+windows at or above 90%. All timed fits count, including exploratory fits
+and any subsequent changes in ambient load.
+
+Median milliseconds on the M5 Ultra, ordered **cold / immediate repeat /
+steady**, with sklearn 1.9.1.
+
+| Load and training shape | Auto | Fused CPU | Forced Metal | sklearn |
+|---|---:|---:|---:|---:|
+| Light, 25k × 32 | 13.17 / 8.87 / 6.61 | 10.89 / 8.57 / 8.93 | 54.44 / 7.20 / 6.73 | 290.65 / 288.83 / 288.46 |
+| Light, 100k × 32 | 25.11 / 19.63 / 12.51 | 23.36 / 17.76 / 19.27 | 59.52 / 13.00 / 12.81 | 1,450.65 / 1,436.63 / 1,430.79 |
+| Heavy, 25k × 32 | 66.90 / 9.23 / 10.85 | 14.71 / 9.00 / 11.77 | 88.52 / 9.55 / 10.31 | 888.45 / 853.08 / 882.64 |
+| Heavy, 100k × 32 | 47.83 / 26.34 / 43.10 | 52.08 / 27.60 / 56.42 | 89.95 / 28.88 / 50.11 | 4,718.92 / 4,527.66 / 4,555.33 |
+
+In all 19 auto workers, both the cold fit and the immediate repeat used CPU. In the steady
+window, all 54 light-load fits used Metal. Under saturation, Metal handled
+16 of 30 fits at 25k and 26 of 30 at 100k. Cold auto at 25k under saturation
+was much slower than forced CPU. Cold auto includes Metal startup alongside
+the CPU split, and the individual forced CPU times there ranged from 14 to
+81 ms. Four heavy rounds already had a saturated host before the additional
+workers started.
+
+The benchmark retained 1,520 fits across 76 fresh processes. Each backend
+had five rounds per condition, except 100k under light load, which had four
+when the host stayed above the admission threshold. All 73,728 held-out
+labels matched sklearn. All mlxlearn trees, probabilities and leaf IDs
+matched the fused CPU reference.
+[Raw timings, routes and CPU activity](benchmarks/results/decision-tree-host-load-m5-ultra-2026-12-02.json)
+
+In a single-process check, ambient CPU activity moved from 29% to 100% and
+back to 34%. On 25k × 32, the last automatic fit in each phase used Metal,
+CPU and Metal, respectively. On 100k × 32, it used Metal in all three
+phases. These six decisions matched the faster forced backend. While the
+policy rechecked CPU speed, the last six 100k fits under saturation
+included four CPU fits and took 36.95 ms at the median, versus 26.82 ms
+on forced Metal. The four-minute wait for light conditions expired the old
+timings, so the same process learned the recovery choice again.
+[Load changes within one process](benchmarks/results/decision-tree-load-transition-m5-ultra-2026-12-02.json)
+
+Reproduce the cold and repeated fits with
+`python -m benchmarks.decision_tree_host_load --output results.json`.
+Each backend starts in a fresh interpreter. The harness checks CPU activity
+before timing and records the selected backend on every fit. To exercise
+load changes within one interpreter, run
+`python -m benchmarks.decision_tree_load_transition --output transitions.json`.
+
+### Cold and warm training
+
+The default `device="auto"` can train continuous trees on Metal. It estimates
+split work from the input shape, tree limits, and a small sample of features
+and labels. Large fits can use the GPU immediately. Intermediate fits use the
+fused CPU splitter while Metal prepares in the background. Subsequent fits
+can switch to Metal as soon as its root pipelines are ready. Small fits stay
+on CPU. Automatic prediction uses the fused CPU traversal.
+
+The Metal splitter now discovers the device directly and overlaps pipeline
+preparation with the CPU radix presort. Builds with the Xcode Metal compiler
+embed a precompiled shader library. Other builds compile the same shaders at
+runtime. Each process reuses its pipelines across estimator instances. When
+an intermediate CPU fit returns, its model is ready to use, and process
+shutdown will wait for any remaining Metal preparation.
+
+The startup benchmark below measured the preceding size- and readiness-based
+policy on an Apple M5 Ultra with sklearn 1.9.1. Each pair gives median public
+**first fit / immediate second fit** times in milliseconds on fresh
+estimators. Five independent interpreter launches per backend and dataset
+give 175 processes. Each worker loads its inputs and imports the estimator
+before timing. Cold fits include lazy runtime initialization. The macOS and
+driver caches persist across processes.
+
+| Training data (rows × features) | Auto | Explicit Metal | Fused CPU | sklearn | Previous Metal, cold |
+|---|---:|---:|---:|---:|---:|
+| Binary 2k × 16 | 3.3 / 1.5 | 88.0 / 2.7 | 7.3 / 2.2 | 11.6 / 8.5 | 147.5 |
+| Binary 25k × 32 | 22.7 / 9.8 | 95.1 / 10.3 | 21.7 / 9.5 | 426.8 / 428.9 | 153.4 |
+| Binary 100k × 32 | 39.7 / 35.8 | 103.6 / 26.3 | 37.4 / 33.7 | 2,453.6 / 2,482.9 | 150.8 |
+| Wide binary 100k × 128 | 162.1 / 74.4 | 159.7 / 69.5 | 200.4 / 187.4 | 11,505.5 / 11,530.1 | 215.9 |
+| Four classes 250k × 32 | 219.3 / 150.1 | 210.8 / 146.7 | 308.6 / 299.6 | 9,858.1 / 9,619.3 | 232.7 |
+| Covertype 400k × 54 | 146.8 / 78.4 | 146.8 / 77.6 | 164.3 / 141.8 | 2,385.4 / 2,375.7 | 177.2 |
+| 16 integer levels 100k × 64 | 57.5 / 17.1 | 57.4 / 16.8 | 60.9 / 55.3 | 1,101.8 / 1,102.7 | 81.3 |
+
+Explicit Metal cut first-fit time by **9.4–40.4%** against the preceding Metal
+version. Cold `auto` chose the backend with the faster explicit median for
+each dataset. All mlxlearn implementations produced identical trees, leaf
+IDs, probabilities and labels. All 781,076 held-out labels matched sklearn.
+The JSON includes raw times, fit routes, CPU utilization and fingerprints.
+[Cold and warm benchmark results](benchmarks/results/decision-tree-startup-m5-ultra-2026-12-02.json)
+
+On both intermediate shapes (25k × 32 and 100k × 32), all five runs still
+used CPU for their immediate second and third fits. After GPU preparation,
+the 100k-row fit took **25.50 ms** against **33.65 ms** for warm CPU.
+At 25k rows, GPU-ready auto took **11.17 ms** against **9.51 ms** for CPU.
+The host reported full CPU utilization during that case.
+
+A separate five-round repeat on the same two datasets measured median host
+CPU utilization of 20% and 55%, respectively. GPU-ready auto took **6.63 ms**
+against **7.95 ms** on CPU at 25k rows, and **14.81 ms** against **22.11 ms**
+at 100k. All five 100k-row runs switched to Metal on the third fit. The
+25k-row result shows how close the crossover can be on a shared machine.
+[Intermediate-size repeat, including fit routes](benchmarks/results/decision-tree-startup-intermediate-m5-ultra-2026-12-02.json)
+
+Run `python -m benchmarks.decision_tree_startup --output results.json` to
+repeat the comparison. In the separate warm routing sweep used to develop
+the policy, auto selected the faster median backend on 25 of 28 workloads,
+including all five held-out configurations.
+[Warm routing measurements](benchmarks/results/decision-tree-routing-m5-ultra-2026-12-01.json)
+
+### Metal on larger datasets
+
+To use the Metal kernels for both fitting and prediction, set the device when
+fitting the estimator. The fitted tree remembers the policy.
+
+```python
+from mlxlearn import config_context
+from mlxlearn.tree import DecisionTreeClassifier
+
+with config_context(device="gpu"):
+    tree = DecisionTreeClassifier(max_depth=10, random_state=42).fit(X_train, y_train)
+labels = tree.predict(X_test)
+```
+
+On the three continuous datasets below, the original Metal splitter spent
+**72–89%** of native fit time on the CPU partitioning and scoring one pair of
+children at a time. On the 250,000-row multiclass case that took **223 ms** of
+a **251 ms** fit. The GPU was active for **5.44 ms**.
+[Native phase profile](benchmarks/results/decision-tree-continuous-profile-m5-ultra-2026-12-01.json)
+
+The splitter collects independent nodes at each depth. A fused Metal kernel
+partitions sorted columns, computes class counts, and scores thresholds for
+both children. The CPU partitions larger branches concurrently and checks
+competitive scores in double precision. A node with tied winners waits for
+the original seeded depth-first traversal. Large feature matrices use a
+blocked presort that reads contiguous chunks from the training rows.
+
+For small integer domains, a separate Metal kernel verifies and packs feature
+values while accumulating exact class histograms. Prediction on an explicitly
+GPU-fitted tree validates the inputs, traverses the tree and writes a shared
+output in one synchronized call.
+
+The earlier splitter benchmark measured median public `fit` times on an Apple
+M5 Ultra with float32 inputs and sklearn 1.9.1. Eight timed rounds rotated
+the four implementations after a separate initialization round. Every fit used
+a fresh estimator and included validation, GPU dispatch and synchronization.
+
+| Dataset | Train rows × features | Tuned Metal (ms) | Previous Metal (ms) | Fused CPU (ms) | sklearn (ms) | Tuned vs CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| Binary, depth 8 | 100,000 × 32 | 13.17 | 17.49 | 16.08 | 1,419.49 | 1.22× |
+| Wide binary, depth 12 | 100,000 × 128 | 37.72 | 119.01 | 112.19 | 7,090.02 | 2.97× |
+| Four classes, depth 42 | 250,000 × 32 | 126.38 | 255.35 | 248.85 | 8,863.92 | 1.97× |
+| Covertype, depth 16 | 400,000 × 54 | 70.34 | 145.53 | 127.50 | 2,362.90 | 1.81× |
+| 16 integer levels, depth 10 | 100,000 × 64 | 21.50 | 19.71 | 50.39 | 1,104.87 | 2.34× |
+
+Metal won all eight rounds against fused CPU on each of the three continuous
+datasets. Repeating those comparisons with a second data seed gave speedups
+of **1.67×**, **2.88×**, and **2.05×** respectively. The CPU and both
+Metal versions produced identical trees, class
+probabilities and leaf IDs. All four classifiers agreed on **770,836**
+held-out predictions.
+[Full timings, accuracy and second seed](benchmarks/results/decision-tree-continuous-m5-ultra-2026-12-01.json)
+
+A paired native test kept the new scheduling and presort in both builds and
+changed only where the eligible descendant batches ran. Moving those batches
+to Metal sped up the wide fit **1.26×**, multiclass **1.13×**, and Covertype
+**1.11×**. The shallow binary fit took **9.95 ms** with Metal descendants
+and **9.80 ms** with CPU descendants.
+[Descendant kernel comparison](benchmarks/results/decision-tree-continuous-ablation-m5-ultra-2026-12-01.json)
+
+Run `python -m benchmarks.decision_tree_continuous --output results.json` to
+reproduce the earlier splitter comparison. Use `config_context(device="gpu")`
+at fit time to select both the Metal splitter and Metal prediction.
+[Supported options](docs/support_matrix.md#decision-trees) ·
+[Metal prediction benchmarks](benchmarks/results/decision-tree-metal-m5-ultra-2026-12-01.json)
+
+### Fused CPU kernels
+
+On an Apple M5 Ultra, fused CPU kernels sped up training **1.31–1.86×**
+and the first batch prediction **1.57–4.31×** over the previous mlxlearn
+tree. Both builds produced identical fitted trees and class probabilities.
+All three classifiers agreed on every one of the 25,169 held-out labels.
+
+| Dataset (train rows × features) | Test rows | Fit vs previous | Predict vs previous | Fit vs sklearn 1.9.1 | Predict vs sklearn 1.9.1 |
+|---|---:|---:|---:|---:|---:|
+| Digits (1,347 × 64) | 450 | 1.31× | 1.63× | 4.44× | 4.15× |
+| Breast cancer, float64 input (426 × 30) | 143 | 1.33× | 1.57× | 4.50× | 5.70× |
+| Binary, depth 8 (20,000 × 16) | 8,192 | 1.86× | 4.31× | 29.47× | 9.20× |
+| Four-class, unrestricted depth (20,000 × 32) | 8,192 | 1.44× | 1.85× | 20.83× | 6.41× |
+| Binary, depth 10 (8,000 × 128) | 8,192 | 1.80× | 2.99× | 28.52× | 7.61× |
+
+Each speedup is a ratio of median wall times over 12 rounds, rotating all six
+execution orders on the same data. Prediction measures the first public call
+after each fit. Repeated predictions on the same batches sped up **1.41–4.90×**
+over the previous build. Reproduce the comparison from the repository root
+with `python -m benchmarks.decision_tree_fusion`.
+[Raw timings and accuracy](benchmarks/results/decision-tree-fusion-m5-ultra-2026-12-01.json)
+
+During training, each worker sorts a feature and scores its root splits.
+At deeper nodes, it partitions the sorted column and scores the resulting
+children while their data is still in cache. The two working buffers use
+16 bytes per training row per feature. During prediction, a native kernel
+validates each block of coordinates, walks up to eight independent rows
+together, and writes fixed-width labels directly to the output.
+
+The fit benchmark covers dense, finite, unweighted, single-output data and
+the best Gini split over all features. Nonuniform sample or class weights
+use the NumPy splitter and can use fused prediction.
+[Supported options](docs/support_matrix.md#decision-trees)
 
 ## Recent benchmark highlights
 

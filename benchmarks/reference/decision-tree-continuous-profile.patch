@@ -1,0 +1,151 @@
+--- _tree_builder.h
++++ _tree_builder.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include "_radius_common.h"
+ #include <numeric>
++#include <chrono>
+ 
+ #pragma GCC visibility push(hidden)
+ namespace mlx_tree {
+@@ -181,6 +182,11 @@
+                                      const std::vector<int>& order, const unsigned char* goes_left) = 0;
+ };
+ 
++inline double profile_ms() {
++    using namespace std::chrono;
++    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
++}
++
+ class Builder {
+ public:
+     Builder(const float* x, const Index* y, int rows, int features, int classes,
+@@ -272,6 +278,7 @@
+                 if (backend && backend->handles_children(t.size, active)) {
+                     backend->partition_and_score(l, r, target, known, order, goes_left.data());
+                 } else {
++                    const auto profile_start = profile_ms();
+                     // Amortize GCD submission on small nodes and give each worker
+                     // contiguous child columns. At least ~8k entries per work item.
+                     constexpr int entries_per_chunk = 8192;
+@@ -296,6 +303,8 @@
+                             if (!r.candidates.empty()) score_feature(r, feature, out_right);
+                         }
+                     });
++                    cpu_children_ms += profile_ms() - profile_start;
++                    ++cpu_parent_tasks;
+                 }
+             }
+             stack.push_back(std::move(r));
+@@ -303,6 +312,8 @@
+         }
+     }
+ 
++    double cpu_children_ms = 0.;
++    unsigned cpu_parent_tasks = 0;
+     std::vector<Node> nodes;
+     std::vector<Index> counts;
+     int depth = 0;
+--- _tree_fit_metal.mm
++++ _tree_fit_metal.mm
+@@ -46,6 +46,13 @@
+     return instance;
+ }
+ 
++struct PhaseTimes {
++    double native_ms = 0., allocation_ms = 0., sort_ms = 0., wait_ms = 0., gpu_ms = 0.;
++    double certificate_ms = 0., cpu_children_ms = 0.;
++    unsigned gpu_commands = 0, cpu_parent_tasks = 0;
++};
++thread_local PhaseTimes times;
++
+ struct Job {
+     std::uint32_t rows, columns, classes, size, base, tiles, histbase, minleaf;
+ };
+@@ -104,7 +111,11 @@
+     }
+     void wait(id<MTLCommandBuffer> cmd, id<MTLComputeCommandEncoder> enc) {
+         if (!cmd || !enc) throw std::runtime_error("Metal tree command encoding failed");
++        const auto start = profile_ms();
+         [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
++        times.wait_ms += profile_ms() - start;
++        times.gpu_ms += 1000. * (cmd.GPUEndTime - cmd.GPUStartTime);
++        ++times.gpu_commands;
+         if (cmd.status != MTLCommandBufferStatusCompleted)
+             throw std::runtime_error(cmd.error.localizedDescription.UTF8String ?: "Metal tree kernel failed");
+     }
+@@ -115,6 +126,7 @@
+     // The two-sided margin below covers both the maximizing and competing
+     // tiles, including CPU Gini's double cancellation near a tie.
+     void certify(Task& task, const Job& j, Entry* src, int active) {
++        const auto profile_begin = profile_ms();
+         const auto* y = static_cast<const Index*>(labels.contents);
+         auto* maxima_data = static_cast<const float*>(maxima.contents) + j.histbase;
+         const auto* hist_data = static_cast<const unsigned*>(hist.contents);
+@@ -153,6 +165,7 @@
+                 }
+             }
+         });
++        times.certificate_ms += profile_ms() - profile_begin;
+     }
+ public:
+     MetalTraining(const float* input, const Index* y, int rows, int dim,
+@@ -165,6 +178,7 @@
+     }
+     const Index* label_data() const { return static_cast<const Index*>(labels.contents); }
+     void allocate(std::size_t entries, Entry*& first, Entry*& second) override {
++        const auto start = profile_ms();
+         banks[0]=host_bank(entries*sizeof(Entry)); banks[1]=host_bank(entries*sizeof(Entry));
+         first=static_cast<Entry*>(banks[0].contents); second=static_cast<Entry*>(banks[1].contents);
+         const auto slots = ((std::size_t(n)+tile-1)/tile + 1)*d;
+@@ -172,14 +186,17 @@
+         hist=buffer(slots*k*sizeof(unsigned));
+         maxima=buffer(slots*sizeof(float)); features=buffer(std::size_t(d)*sizeof(int),ids.data());
+         route=buffer(n);
++        times.allocation_ms += profile_ms() - start;
+     }
+     void prepare_root(Task& root, Entry* sorted) override {
+         @autoreleasepool {
+             auto j=job(root,0);
++            const auto start = profile_ms();
+             Entry* scratch=static_cast<Entry*>(banks[1].contents);
+             parallel_for(d, std::thread::hardware_concurrency(),double(d)*n*25.,[&](std::size_t f) {
+                 sort_feature(x+f,d,n,sorted+f*n,scratch+f*n);
+             });
++            times.sort_ms += profile_ms() - start;
+             auto cmd=[ps.queue commandBuffer]; auto enc=[cmd computeCommandEncoder];
+             submit(root,j,enc,banks[0],d);
+             wait(cmd,enc);
+@@ -243,6 +260,8 @@
+     }
+     std::unique_ptr<Builder> model;
+     std::exception_ptr error;
++    times = {};
++    const auto native_start = profile_ms();
+     Py_BEGIN_ALLOW_THREADS
+     @autoreleasepool {
+         try {
+@@ -254,11 +273,23 @@
+     }
+     Py_END_ALLOW_THREADS
+     if (error) return raise_exception(error);
++    times.native_ms = profile_ms() - native_start;
++    times.cpu_children_ms = model->cpu_children_ms;
++    times.cpu_parent_tasks = model->cpu_parent_tasks;
+     return Py_BuildValue("y#y#i", reinterpret_cast<const char*>(model->nodes.data()),
+         Py_ssize_t(model->nodes.size()*sizeof(Node)), reinterpret_cast<const char*>(model->counts.data()),
+         Py_ssize_t(model->counts.size()*sizeof(Index)),model->depth);
+ }
++PyObject* profile(PyObject*, PyObject*) {
++    return Py_BuildValue("{s:d,s:d,s:d,s:d,s:d,s:d,s:d,s:I,s:I}",
++        "native_ms", times.native_ms, "allocation_ms", times.allocation_ms,
++        "root_sort_ms", times.sort_ms, "submit_and_wait_ms", times.wait_ms,
++        "gpu_execution_ms", times.gpu_ms, "exact_cut_certification_ms", times.certificate_ms,
++        "cpu_child_partition_and_scoring_ms", times.cpu_children_ms,
++        "gpu_command_buffers", times.gpu_commands, "cpu_parent_tasks", times.cpu_parent_tasks);
++}
+ PyMethodDef methods[] = {
++    {"profile",profile,METH_NOARGS,"Timing from the last native fit on this calling thread."},
+     {"fit",fit,METH_VARARGS,"Build a tree with Metal split screening and double-precision certification."},
+     {"fit_hist",mlx_tree_hist_fit,METH_VARARGS,"Build a tree on exact integer histograms."},
+     {nullptr,nullptr,0,nullptr}

@@ -1,0 +1,2848 @@
+{
+  "pid": 65068,
+  "data": {
+    "medium": {
+      "name": "medium",
+      "seed": 42,
+      "train_shape": [
+        25000,
+        32
+      ],
+      "query_shape": [
+        8192,
+        32
+      ],
+      "params": {
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "dtype": "float32",
+      "train_input_sha256": "7f3452914c13e8c9b032e2e86172e0ade6291ab2ebe15b503e6cb78ace4e11e9",
+      "query_input_sha256": "37fb53563bad2e56007d6cb938e01eb6fc21ce6a0e87711f9d85159476e82848",
+      "train_labels_sha256": "9c5903cb8172ef72870fdb345608b69b0710886ccc591296b8864eb8033fe73a",
+      "test_labels_sha256": "2fba019bbc343ec2a874cfee4a220e597d7d2956d19681185235c4ad9058d63c"
+    },
+    "binary": {
+      "name": "binary",
+      "seed": 42,
+      "train_shape": [
+        100000,
+        32
+      ],
+      "query_shape": [
+        65536,
+        32
+      ],
+      "params": {
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "dtype": "float32",
+      "train_input_sha256": "af6520da7c01d33c60d32b0887b289386246dfee57219edc79af582d54ad76b8",
+      "query_input_sha256": "5498cc56d17efc6c69609c4275900f924d0f6a7a5b85e28b799206507dd60b0a",
+      "train_labels_sha256": "494b1ed13a4d6f204b1e4d77c90efc1037a04f248ada68d2c5aaf65a71751f62",
+      "test_labels_sha256": "15cd810f6f6853b326a2244d2ba172470b483bc878e0ab48606d54feba62f5f9"
+    }
+  },
+  "heavy_compute_workers": 36,
+  "source_sha256": {
+    "_kernels/_tree_builder.h": "fa84202e82da44dfd1966caad49413f608a9c732d5ad94e0ab9679f099c8def5",
+    "_kernels/_tree_cpu_native.cpp": "0e5d60aa091a884b78d0cf1ddae9f29feb5712069dfa7bab3121203f433f1393",
+    "_kernels/_tree_cpu_native.cpython-313-darwin.so": "36e35944a5ca8acc36d1df854020b5cdf4ed1f866d585dc97530b232b532f3ca",
+    "_kernels/_tree_fit_metal.cpython-313-darwin.so": "5b6011568971a0395732429b476cfc54ea21c314ac8463db48715c9409a587f7",
+    "_kernels/_tree_fit_metal.mm": "b7dd360b22fa41e23fc56cf87a0a42f3150b7c8ccb7b5c5727ca61f33fcfa52b",
+    "_kernels/_tree_fit_shaders.h": "8a0d1d651e64690f9e140f99a703cce1a6adf30a60c47d69c6f1f12bc206cbfc",
+    "_kernels/_tree_hist_metal.mm": "61aebcf8ccb8dc5fa5d5f83e3652ae4487dcd9122b9fd334a6f4897b0a89e402",
+    "_kernels/_tree_metal_query.cpython-313-darwin.so": "415bef6d8de2302f1252e41dc83677644987b20cbc5275130e73f7d2d60ab06e",
+    "_kernels/_tree_metal_query.mm": "bf69bf7a64efef8a25e71b281dc21902da0fab44bbf2d380f0a2502cbde64994",
+    "tree/__init__.py": "3f3523db2f6abf5a3ceaacf50d090b900986667015ad99f1a492276af14a9f70",
+    "tree/_classification.py": "badba37d23cc2964eae2756ffff397cba977dbbb6767dfbc144f03d45c051def",
+    "tree/_fit_policy.py": "ddadcd3fe7a8552ddda7f12cf32c80ecc543e8f0a52b7425ee52b9fdce086942",
+    "tree/_structure.py": "9410172b91963c058f956ae04fbd8b807640d8c9b297c066a45e42d16dc31b61",
+    "_common/device.py": "6047bb085bfff513714d8fe8ea05ecf4656df5787ac18b5468e17d78458ee094",
+    "_common/config.py": "cc8605aed5005b819e701b549ae612a07020e165685f747bebcf0aa7f3745ecf"
+  },
+  "driver_sha256": "f3bf5580dec485c45e6bc7d0401e197cf8c488a7dbaacffe244a7b7b00c87bba",
+  "host_load_driver_sha256": "6816ce83672cf763e83247fa390d87ef0d50beedb3d9ff2dcf6ca9ea8edd12ee",
+  "startup_driver_sha256": "39f22b5a04cad6a26ac6f6d2be8c4e43220e8cc2083b374e5792bf38bf2be2b0",
+  "reference_sha256": "9a8f2c3685f638fa75700e4af0ee88e914d6ef865eba7c2a9cd3fa0e8c0414e9",
+  "contention_binary_sha256": "4173aa591b19b5d343eff0395f2405e88617c954e9c274d1105ff7bbadaf92fb",
+  "admission": {
+    "window_seconds": 0.25,
+    "windows": 2,
+    "light_max_busy": 0.35,
+    "heavy_min_busy": 0.9,
+    "timeout_seconds": 2400.0
+  },
+  "protocol": "One PID and continuous automatic routing history across light, heavy and recovered light load. Each phase has 24 back-to-back public auto fits per dataset in fixed small-then-large order. Forced CPU and Metal follow in four blocks of four fits per dataset, with block order ABBA or BAAB alternating by phase and dataset. The reference median includes the last three fits of each block. All estimators are fresh; pipelines and history persist. No queries until all three phases finish. Admission and load generation match the fresh-process benchmark.",
+  "phases": [
+    {
+      "phase": "light",
+      "admission": {
+        "windows": [
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:45.984948+00:00",
+              "busy_idle_ticks": [
+                21816323,
+                280163758
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:46.235527+00:00",
+              "busy_idle_ticks": [
+                21816585,
+                280164402
+              ]
+            },
+            "busy_fraction": 0.2891832229580574
+          },
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:46.235575+00:00",
+              "busy_idle_ticks": [
+                21816585,
+                280164402
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:46.490664+00:00",
+              "busy_idle_ticks": [
+                21816847,
+                280165058
+              ]
+            },
+            "busy_fraction": 0.28540305010893247
+          }
+        ],
+        "windows_observed": 2,
+        "wait_s": 0.5058472499949858,
+        "busy_fraction": 0.28728070175438597
+      },
+      "auto": {
+        "medium": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 14.576875,
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native",
+              "host_busy_fraction": null,
+              "other_cpu_fraction": null,
+              "host_load": "unknown"
+            },
+            {
+              "ms": 8.795333,
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native",
+              "host_busy_fraction": null,
+              "other_cpu_fraction": null,
+              "host_load": "unknown"
+            },
+            {
+              "ms": 8.886125,
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.44776119402985076,
+              "other_cpu_fraction": 0.2963519695060313,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.100791,
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.44776119402985076,
+              "other_cpu_fraction": 0.2963519695060313,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.256916,
+              "backend": "cpu",
+              "reason": "preparing-metal",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.4507042253521127,
+              "other_cpu_fraction": 0.3190940613151402,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.222833,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4507042253521127,
+              "other_cpu_fraction": 0.3190940613151402,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.053958,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.38095238095238093,
+              "other_cpu_fraction": 0.27441635126152464,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.869542,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.38095238095238093,
+              "other_cpu_fraction": 0.27441635126152464,
+              "host_load": "light"
+            },
+            {
+              "ms": 5.9305,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.45454545454545453,
+              "other_cpu_fraction": 0.29014769117561623,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.318334,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.45454545454545453,
+              "other_cpu_fraction": 0.29014769117561623,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.923292,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.42857142857142855,
+              "other_cpu_fraction": 0.2712369782139003,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.137208,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.42857142857142855,
+              "other_cpu_fraction": 0.2712369782139003,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.512625,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.4375,
+              "other_cpu_fraction": 0.30697935738237353,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.125333,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4375,
+              "other_cpu_fraction": 0.30697935738237353,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.953708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4339622641509434,
+              "other_cpu_fraction": 0.286954031505956,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.113625,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4339622641509434,
+              "other_cpu_fraction": 0.286954031505956,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.731542,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.40425531914893614,
+              "other_cpu_fraction": 0.2376234344093842,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.80875,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.40425531914893614,
+              "other_cpu_fraction": 0.2376234344093842,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.405041,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.45454545454545453,
+              "other_cpu_fraction": 0.2849019840501602,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.599209,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.45454545454545453,
+              "other_cpu_fraction": 0.2849019840501602,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.455625,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.47368421052631576,
+              "other_cpu_fraction": 0.32563758934372966,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.565875,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.47368421052631576,
+              "other_cpu_fraction": 0.32563758934372966,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.240416,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5306122448979592,
+              "other_cpu_fraction": 0.3608770625466695,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.375958,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5306122448979592,
+              "other_cpu_fraction": 0.3608770625466695,
+              "host_load": "light"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:37:46.490729+00:00",
+            "busy_idle_ticks": [
+              21816847,
+              280165059
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:37:46.691449+00:00",
+            "busy_idle_ticks": [
+              21817166,
+              280165459
+            ]
+          },
+          "host_busy_fraction": 0.44367176634214184
+        },
+        "binary": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 16.929042,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4482758620689655,
+              "other_cpu_fraction": 0.2911114233429188,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.671708,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.7241379310344828,
+              "other_cpu_fraction": 0.32664718974361073,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.210666,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5531914893617021,
+              "other_cpu_fraction": 0.2822664761823244,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.560416,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5818181818181818,
+              "other_cpu_fraction": 0.3311092373643145,
+              "host_load": "light"
+            },
+            {
+              "ms": 20.95675,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.4772727272727273,
+              "other_cpu_fraction": 0.20611569054536166,
+              "host_load": "light"
+            },
+            {
+              "ms": 20.385708,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5569620253164557,
+              "other_cpu_fraction": 0.3483059322595299,
+              "host_load": "light"
+            },
+            {
+              "ms": 20.502041,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5466666666666666,
+              "other_cpu_fraction": 0.3391330692450649,
+              "host_load": "light"
+            },
+            {
+              "ms": 20.137375,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5211267605633803,
+              "other_cpu_fraction": 0.3289365948008789,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.994708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5675675675675675,
+              "other_cpu_fraction": 0.36424881877869664,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.071958,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5714285714285714,
+              "other_cpu_fraction": 0.27672306109277955,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.059875,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6111111111111112,
+              "other_cpu_fraction": 0.352795939560824,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.943084,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6363636363636364,
+              "other_cpu_fraction": 0.32614841469991596,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.232125,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.56,
+              "other_cpu_fraction": 0.27480172503190925,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.233958,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6136363636363636,
+              "other_cpu_fraction": 0.33399399019860476,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.424125,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.627906976744186,
+              "other_cpu_fraction": 0.35359769753911724,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.696084,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5892857142857143,
+              "other_cpu_fraction": 0.3360881987718944,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.251584,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.54,
+              "other_cpu_fraction": 0.28567376102000147,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.130291,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6041666666666666,
+              "other_cpu_fraction": 0.3262344599805753,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.679666,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5416666666666666,
+              "other_cpu_fraction": 0.2619094343981056,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.295083,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6,
+              "other_cpu_fraction": 0.3138149190541483,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.935125,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5609756097560976,
+              "other_cpu_fraction": 0.29181041578624084,
+              "host_load": "light"
+            },
+            {
+              "ms": 12.199,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.62,
+              "other_cpu_fraction": 0.33987539259246397,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.490292,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5675675675675675,
+              "other_cpu_fraction": 0.25195451678975184,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.509834,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5714285714285714,
+              "other_cpu_fraction": 0.32939499471204226,
+              "host_load": "light"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:37:46.691479+00:00",
+            "busy_idle_ticks": [
+              21817166,
+              280165459
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:37:47.045733+00:00",
+            "busy_idle_ticks": [
+              21817899,
+              280165991
+            ]
+          },
+          "host_busy_fraction": 0.5794466403162055
+        }
+      },
+      "controls": {
+        "medium": [
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 10.555209,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 8.89275,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 7.71675,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 8.988209,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.045761+00:00",
+              "busy_idle_ticks": [
+                21817901,
+                280165991
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.082045+00:00",
+              "busy_idle_ticks": [
+                21817953,
+                280166065
+              ]
+            },
+            "host_busy_fraction": 0.4126984126984127
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 7.56825,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 7.676917,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 6.147084,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 6.090666,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.082066+00:00",
+              "busy_idle_ticks": [
+                21817953,
+                280166065
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.109675+00:00",
+              "busy_idle_ticks": [
+                21818004,
+                280166116
+              ]
+            },
+            "host_busy_fraction": 0.5
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 7.210708,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 7.501334,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.080416,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 6.526083,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.109702+00:00",
+              "busy_idle_ticks": [
+                21818004,
+                280166116
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.139161+00:00",
+              "busy_idle_ticks": [
+                21818057,
+                280166170
+              ]
+            },
+            "host_busy_fraction": 0.4953271028037383
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 9.331583,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.119792,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.184833,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.169625,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.139181+00:00",
+              "busy_idle_ticks": [
+                21818057,
+                280166170
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.176108+00:00",
+              "busy_idle_ticks": [
+                21818111,
+                280166249
+              ]
+            },
+            "host_busy_fraction": 0.40601503759398494
+          }
+        ],
+        "binary": [
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 12.535833,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.192292,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.930667,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.3895,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.176274+00:00",
+              "busy_idle_ticks": [
+                21818111,
+                280166249
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.229471+00:00",
+              "busy_idle_ticks": [
+                21818226,
+                280166322
+              ]
+            },
+            "host_busy_fraction": 0.6117021276595744
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 20.831875,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 18.322666,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 20.22125,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 19.981291,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.229496+00:00",
+              "busy_idle_ticks": [
+                21818226,
+                280166322
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.309020+00:00",
+              "busy_idle_ticks": [
+                21818375,
+                280166459
+              ]
+            },
+            "host_busy_fraction": 0.5209790209790209
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 21.366542,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 20.05725,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 20.596041,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 18.948125,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.309050+00:00",
+              "busy_idle_ticks": [
+                21818375,
+                280166459
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.390178+00:00",
+              "busy_idle_ticks": [
+                21818525,
+                280166603
+              ]
+            },
+            "host_busy_fraction": 0.5102040816326531
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 12.474666,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.381041,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 12.966042,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 12.694125,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:47.390204+00:00",
+              "busy_idle_ticks": [
+                21818525,
+                280166603
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:47.441880+00:00",
+              "busy_idle_ticks": [
+                21818629,
+                280166683
+              ]
+            },
+            "host_busy_fraction": 0.5652173913043478
+          }
+        ]
+      },
+      "summary": {
+        "medium": {
+          "steady_control_ms": {
+            "cpu": 9.0540005,
+            "gpu": 7.0137085
+          },
+          "last_six_auto_ms": 7.3904995,
+          "last_six_auto_solvers": {
+            "metal-split": 6
+          }
+        },
+        "binary": {
+          "steady_control_ms": {
+            "gpu": 13.286666499999999,
+            "cpu": 20.019270499999998
+          },
+          "last_six_auto_ms": 13.115103999999999,
+          "last_six_auto_solvers": {
+            "metal-split": 6
+          }
+        }
+      }
+    },
+    {
+      "phase": "heavy",
+      "quiet_before_heavy": {
+        "windows": [
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:47.441954+00:00",
+              "busy_idle_ticks": [
+                21818629,
+                280166684
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:47.697029+00:00",
+              "busy_idle_ticks": [
+                21818886,
+                280167342
+              ]
+            },
+            "busy_fraction": 0.28087431693989073
+          },
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:47.697063+00:00",
+              "busy_idle_ticks": [
+                21818886,
+                280167342
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:47.947549+00:00",
+              "busy_idle_ticks": [
+                21819149,
+                280167987
+              ]
+            },
+            "busy_fraction": 0.289647577092511
+          }
+        ],
+        "windows_observed": 2,
+        "wait_s": 0.5056303329911316,
+        "busy_fraction": 0.2852441031267142
+      },
+      "admission": {
+        "windows": [
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:48.960111+00:00",
+              "busy_idle_ticks": [
+                21822562,
+                280168205
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:49.212012+00:00",
+              "busy_idle_ticks": [
+                21823463,
+                280168205
+              ]
+            },
+            "busy_fraction": 1.0
+          },
+          {
+            "start": {
+              "utc": "2026-12-02T12:37:49.212085+00:00",
+              "busy_idle_ticks": [
+                21823466,
+                280168205
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:37:49.467179+00:00",
+              "busy_idle_ticks": [
+                21824386,
+                280168205
+              ]
+            },
+            "busy_fraction": 1.0
+          }
+        ],
+        "windows_observed": 2,
+        "wait_s": 0.5071742080035619,
+        "busy_fraction": 1.0
+      },
+      "auto": {
+        "medium": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 13.25275,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": null,
+              "other_cpu_fraction": null,
+              "host_load": "unknown"
+            },
+            {
+              "ms": 8.030042,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9083949820438685,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 7.584334,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9083949820438685,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 7.742458,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9008196144122489,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 7.787083,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9008196144122489,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.24825,
+              "backend": "mlx",
+              "reason": "timing-probe",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9041328101207101,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.546542,
+              "backend": "mlx",
+              "reason": "timing-probe",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9041328101207101,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.635792,
+              "backend": "mlx",
+              "reason": "timing-probe",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8945395710514783,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.143625,
+              "backend": "mlx",
+              "reason": "timing-probe",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8945395710514783,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.218167,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8945706374688401,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.446042,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8945706374688401,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.669209,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.908350691908808,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.064291,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.908350691908808,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 9.183708,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.910038330570698,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 9.750666,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.910038330570698,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 9.236667,
+              "backend": "cpu",
+              "reason": "measured-crossover",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.918160241167546,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.584,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.918160241167546,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.467042,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9035067595803322,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.847708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9035067595803322,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.341208,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8964821967188008,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 9.252708,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8964821967188008,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 11.591708,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9053419108110407,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.989833,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9053419108110407,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 8.575084,
+              "backend": "cpu",
+              "reason": "host-load",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9259859221555459,
+              "host_load": "heavy"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:37:49.467271+00:00",
+            "busy_idle_ticks": [
+              21824387,
+              280168205
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:37:49.680275+00:00",
+            "busy_idle_ticks": [
+              21825150,
+              280168205
+            ]
+          },
+          "host_busy_fraction": 1.0
+        },
+        "binary": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 23.943209,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9259859221555459,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 24.577875,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8561428896062826,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 24.742875,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8602463918279987,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 25.082459,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8579136516972646,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.582792,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8676314815740315,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.775083,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8961210003671908,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.955625,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8944801689171133,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 29.716708,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8942917642717144,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 24.254625,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8918503772587545,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 22.916917,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8643791185593777,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 23.98675,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8558305076628229,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 23.17575,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8588009312218264,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 25.262375,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8571841437219293,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.507458,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8665067941237987,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.814209,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8895502160658928,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 30.649208,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8914678716522152,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 40.409666,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9050198687623919,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 23.694459,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9103143726298162,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 27.195708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8620344004599048,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 34.06325,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.8839247597279627,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 39.844125,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9097328990440499,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 44.597167,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9222829310428531,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 43.84575,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9298627247723942,
+              "host_load": "heavy"
+            },
+            {
+              "ms": 32.982375,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 1.0,
+              "other_cpu_fraction": 0.9292640691818584,
+              "host_load": "heavy"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:37:49.680305+00:00",
+            "busy_idle_ticks": [
+              21825150,
+              280168205
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:37:50.399719+00:00",
+            "busy_idle_ticks": [
+              21827748,
+              280168205
+            ]
+          },
+          "host_busy_fraction": 1.0
+        }
+      },
+      "controls": {
+        "medium": [
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 12.074875,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 17.028708,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 36.659042,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 16.306166,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.399749+00:00",
+              "busy_idle_ticks": [
+                21827748,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.481979+00:00",
+              "busy_idle_ticks": [
+                21828047,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 36.421666,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 12.052584,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 11.022042,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 10.77375,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.482004+00:00",
+              "busy_idle_ticks": [
+                21828047,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.552466+00:00",
+              "busy_idle_ticks": [
+                21828295,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 11.687667,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 11.379875,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 14.267708,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 12.306167,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.552495+00:00",
+              "busy_idle_ticks": [
+                21828295,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.602306+00:00",
+              "busy_idle_ticks": [
+                21828477,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 8.207708,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.484958,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.243625,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.169584,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.602333+00:00",
+              "busy_idle_ticks": [
+                21828477,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.635579+00:00",
+              "busy_idle_ticks": [
+                21828595,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          }
+        ],
+        "binary": [
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 26.053875,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 29.959167,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 27.874167,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 28.524084,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.635649+00:00",
+              "busy_idle_ticks": [
+                21828595,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.748236+00:00",
+              "busy_idle_ticks": [
+                21828998,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 26.564167,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 30.101792,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 29.397666,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 53.856792,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.748266+00:00",
+              "busy_idle_ticks": [
+                21828998,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.888356+00:00",
+              "busy_idle_ticks": [
+                21829509,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 23.946875,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 23.379333,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 23.18175,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 24.249042,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.888383+00:00",
+              "busy_idle_ticks": [
+                21829509,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:50.983314+00:00",
+              "busy_idle_ticks": [
+                21829842,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 33.532583,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 27.419292,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 30.9975,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 28.812833,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:37:50.983341+00:00",
+              "busy_idle_ticks": [
+                21829842,
+                280168205
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:37:51.104278+00:00",
+              "busy_idle_ticks": [
+                21830282,
+                280168205
+              ]
+            },
+            "host_busy_fraction": 1.0
+          }
+        ]
+      },
+      "summary": {
+        "medium": {
+          "steady_control_ms": {
+            "gpu": 12.395562000000002,
+            "cpu": 11.7162295
+          },
+          "last_six_auto_ms": 8.9187705,
+          "last_six_auto_solvers": {
+            "metal-split": 2,
+            "presorted-native": 4
+          }
+        },
+        "binary": {
+          "steady_control_ms": {
+            "cpu": 28.6684585,
+            "gpu": 26.823354000000002
+          },
+          "last_six_auto_ms": 36.9536875,
+          "last_six_auto_solvers": {
+            "metal-split": 2,
+            "presorted-native": 4
+          }
+        }
+      }
+    },
+    {
+      "phase": "recovered_light",
+      "admission": {
+        "windows": [
+          {
+            "start": {
+              "utc": "2026-12-02T12:41:49.834026+00:00",
+              "busy_idle_ticks": [
+                22554917,
+                280302581
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:41:50.084342+00:00",
+              "busy_idle_ticks": [
+                22555228,
+                280303167
+              ]
+            },
+            "busy_fraction": 0.346711259754738
+          },
+          {
+            "start": {
+              "utc": "2026-12-02T12:41:50.084384+00:00",
+              "busy_idle_ticks": [
+                22555228,
+                280303167
+              ]
+            },
+            "end": {
+              "utc": "2026-12-02T12:41:50.344471+00:00",
+              "busy_idle_ticks": [
+                22555546,
+                280303786
+              ]
+            },
+            "busy_fraction": 0.33938100320170755
+          }
+        ],
+        "windows_observed": 927,
+        "wait_s": 238.2331556249992,
+        "busy_fraction": 0.3429661941112323
+      },
+      "auto": {
+        "medium": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 14.534792,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": null,
+              "other_cpu_fraction": null,
+              "host_load": "unknown"
+            },
+            {
+              "ms": 8.155833,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4716981132075472,
+              "other_cpu_fraction": 0.37369853181313184,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.833375,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4716981132075472,
+              "other_cpu_fraction": 0.37369853181313184,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.675333,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5272727272727272,
+              "other_cpu_fraction": 0.3802326472775902,
+              "host_load": "light"
+            },
+            {
+              "ms": 10.340833,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5272727272727272,
+              "other_cpu_fraction": 0.3802326472775902,
+              "host_load": "light"
+            },
+            {
+              "ms": 10.053166,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.453125,
+              "other_cpu_fraction": 0.3321767256407461,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.552208,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.453125,
+              "other_cpu_fraction": 0.3321767256407461,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.02425,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.3939393939393939,
+              "other_cpu_fraction": 0.28414293943629143,
+              "host_load": "light"
+            },
+            {
+              "ms": 9.180542,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.3939393939393939,
+              "other_cpu_fraction": 0.28414293943629143,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.481708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.463768115942029,
+              "other_cpu_fraction": 0.34322915891811867,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.619667,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.463768115942029,
+              "other_cpu_fraction": 0.34322915891811867,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.743666,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5,
+              "other_cpu_fraction": 0.34143603933943845,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.525708,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5,
+              "other_cpu_fraction": 0.34143603933943845,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.326583,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5178571428571429,
+              "other_cpu_fraction": 0.35211623948415605,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.696041,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5178571428571429,
+              "other_cpu_fraction": 0.35211623948415605,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.217042,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5079365079365079,
+              "other_cpu_fraction": 0.35085068744618203,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.895167,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5079365079365079,
+              "other_cpu_fraction": 0.35085068744618203,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.323625,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5409836065573771,
+              "other_cpu_fraction": 0.3994459723355822,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.213458,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5409836065573771,
+              "other_cpu_fraction": 0.3994459723355822,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.203042,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.48148148148148145,
+              "other_cpu_fraction": 0.34871799683168714,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.354666,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.48148148148148145,
+              "other_cpu_fraction": 0.34871799683168714,
+              "host_load": "light"
+            },
+            {
+              "ms": 6.855917,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4482758620689655,
+              "other_cpu_fraction": 0.2995936816572402,
+              "host_load": "light"
+            },
+            {
+              "ms": 8.167916,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.4482758620689655,
+              "other_cpu_fraction": 0.2995936816572402,
+              "host_load": "light"
+            },
+            {
+              "ms": 7.8085,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5294117647058824,
+              "other_cpu_fraction": 0.37695842649369016,
+              "host_load": "light"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:41:50.344524+00:00",
+            "busy_idle_ticks": [
+              22555546,
+              280303787
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:41:50.548214+00:00",
+            "busy_idle_ticks": [
+              22555898,
+              280304166
+            ]
+          },
+          "host_busy_fraction": 0.48153214774281805
+        },
+        "binary": {
+          "device": "auto",
+          "fits": [
+            {
+              "ms": 13.750958,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5294117647058824,
+              "other_cpu_fraction": 0.37695842649369016,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.890083,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5569620253164557,
+              "other_cpu_fraction": 0.33825057210922427,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.630625,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5769230769230769,
+              "other_cpu_fraction": 0.3103805597754674,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.617458,
+              "backend": "mlx",
+              "reason": "warm-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6086956521739131,
+              "other_cpu_fraction": 0.3213345319079085,
+              "host_load": "light"
+            },
+            {
+              "ms": 22.620458,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.56,
+              "other_cpu_fraction": 0.3183669890053394,
+              "host_load": "light"
+            },
+            {
+              "ms": 23.430125,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5116279069767442,
+              "other_cpu_fraction": 0.33141241144663236,
+              "host_load": "light"
+            },
+            {
+              "ms": 21.71775,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5172413793103449,
+              "other_cpu_fraction": 0.3446256897686608,
+              "host_load": "light"
+            },
+            {
+              "ms": 21.990583,
+              "backend": "cpu",
+              "reason": "timing-probe",
+              "solver": "presorted-native",
+              "host_busy_fraction": 0.5857142857142857,
+              "other_cpu_fraction": 0.39135312618171425,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.350208,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5,
+              "other_cpu_fraction": 0.31219864146693416,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.758792,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.56,
+              "other_cpu_fraction": 0.2796009791611177,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.771584,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6491228070175439,
+              "other_cpu_fraction": 0.401431562410815,
+              "host_load": "light"
+            },
+            {
+              "ms": 15.438291,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5833333333333334,
+              "other_cpu_fraction": 0.3348853330719135,
+              "host_load": "light"
+            },
+            {
+              "ms": 15.061042,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5806451612903226,
+              "other_cpu_fraction": 0.34374198757088326,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.111583,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5925925925925926,
+              "other_cpu_fraction": 0.3514926432190766,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.13825,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5510204081632653,
+              "other_cpu_fraction": 0.29262546492264324,
+              "host_load": "light"
+            },
+            {
+              "ms": 15.254959,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6538461538461539,
+              "other_cpu_fraction": 0.3980662838908913,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.994208,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5102040816326531,
+              "other_cpu_fraction": 0.2719869672981883,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.921625,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6666666666666666,
+              "other_cpu_fraction": 0.4043701747045699,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.509875,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5555555555555556,
+              "other_cpu_fraction": 0.29059667724005317,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.74375,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5918367346938775,
+              "other_cpu_fraction": 0.3399005864206917,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.675125,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6226415094339622,
+              "other_cpu_fraction": 0.3577310681696869,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.117208,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5925925925925926,
+              "other_cpu_fraction": 0.3408182204038988,
+              "host_load": "light"
+            },
+            {
+              "ms": 14.065583,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.6122448979591837,
+              "other_cpu_fraction": 0.35647735695103133,
+              "host_load": "light"
+            },
+            {
+              "ms": 13.457791,
+              "backend": "mlx",
+              "reason": "measured-crossover",
+              "solver": "metal-split",
+              "host_busy_fraction": 0.5294117647058824,
+              "other_cpu_fraction": 0.2700638393538627,
+              "host_load": "light"
+            }
+          ],
+          "host_start": {
+            "utc": "2026-12-02T12:41:50.548244+00:00",
+            "busy_idle_ticks": [
+              22555898,
+              280304166
+            ]
+          },
+          "host_end": {
+            "utc": "2026-12-02T12:41:50.924109+00:00",
+            "busy_idle_ticks": [
+              22556677,
+              280304738
+            ]
+          },
+          "host_busy_fraction": 0.5766099185788305
+        }
+      },
+      "controls": {
+        "medium": [
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 9.155958,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.821208,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 10.496084,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 8.975875,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:50.924141+00:00",
+              "busy_idle_ticks": [
+                22556677,
+                280304738
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:50.962770+00:00",
+              "busy_idle_ticks": [
+                22556739,
+                280304810
+              ]
+            },
+            "host_busy_fraction": 0.4626865671641791
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 7.7325,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.037958,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 7.684417,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.18225,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:50.962803+00:00",
+              "busy_idle_ticks": [
+                22556740,
+                280304810
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:50.994612+00:00",
+              "busy_idle_ticks": [
+                22556791,
+                280304869
+              ]
+            },
+            "host_busy_fraction": 0.4636363636363636
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 7.640166,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 7.01575,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.384833,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 8.738792,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:50.994639+00:00",
+              "busy_idle_ticks": [
+                22556791,
+                280304869
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.026602+00:00",
+              "busy_idle_ticks": [
+                22556845,
+                280304929
+              ]
+            },
+            "host_busy_fraction": 0.47368421052631576
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 9.899583,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 10.34325,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.810083,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 9.924167,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:51.026633+00:00",
+              "busy_idle_ticks": [
+                22556845,
+                280304929
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.066813+00:00",
+              "busy_idle_ticks": [
+                22556911,
+                280305011
+              ]
+            },
+            "host_busy_fraction": 0.44594594594594594
+          }
+        ],
+        "binary": [
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 14.314334,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 14.581208,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.125083,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 14.045875,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:51.066873+00:00",
+              "busy_idle_ticks": [
+                22556911,
+                280305011
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.123115+00:00",
+              "busy_idle_ticks": [
+                22557029,
+                280305094
+              ]
+            },
+            "host_busy_fraction": 0.5870646766169154
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 20.376708,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 21.290083,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 20.684208,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 19.035333,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:51.123147+00:00",
+              "busy_idle_ticks": [
+                22557029,
+                280305094
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.204719+00:00",
+              "busy_idle_ticks": [
+                22557194,
+                280305223
+              ]
+            },
+            "host_busy_fraction": 0.5612244897959183
+          },
+          {
+            "device": "cpu",
+            "fits": [
+              {
+                "ms": 19.822375,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 22.134792,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 21.854,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              },
+              {
+                "ms": 22.027667,
+                "backend": "cpu",
+                "reason": "selected",
+                "solver": "presorted-native"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:51.204749+00:00",
+              "busy_idle_ticks": [
+                22557194,
+                280305223
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.290780+00:00",
+              "busy_idle_ticks": [
+                22557348,
+                280305373
+              ]
+            },
+            "host_busy_fraction": 0.506578947368421
+          },
+          {
+            "device": "gpu",
+            "fits": [
+              {
+                "ms": 12.982917,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.935083,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 13.05525,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              },
+              {
+                "ms": 15.737,
+                "backend": "mlx",
+                "reason": "selected",
+                "solver": "metal-split"
+              }
+            ],
+            "host_start": {
+              "utc": "2026-12-02T12:41:51.290808+00:00",
+              "busy_idle_ticks": [
+                22557348,
+                280305373
+              ]
+            },
+            "host_end": {
+              "utc": "2026-12-02T12:41:51.346706+00:00",
+              "busy_idle_ticks": [
+                22557471,
+                280305457
+              ]
+            },
+            "host_busy_fraction": 0.5942028985507246
+          }
+        ]
+      },
+      "summary": {
+        "medium": {
+          "steady_control_ms": {
+            "cpu": 9.872687500000001,
+            "gpu": 8.110104
+          },
+          "last_six_auto_ms": 7.988208,
+          "last_six_auto_solvers": {
+            "metal-split": 6
+          }
+        },
+        "binary": {
+          "steady_control_ms": {
+            "gpu": 13.990479,
+            "cpu": 21.572041499999997
+          },
+          "last_six_auto_ms": 14.0913955,
+          "last_six_auto_solvers": {
+            "metal-split": 6
+          }
+        }
+      }
+    }
+  ],
+  "fingerprints": {
+    "medium": {
+      "verified_models": 120,
+      "tree": "4722bd9dd54959a6137159c67242ec227b4cb9fed26c436e9e6cbc53aa2821f9",
+      "leaves": "bf953d281f9780fce5ada7a543c0dc4a1d82948ed8b2a48de62717bbf73ad212",
+      "probabilities": "b33c28e9ca715221aef131a9e5e794660d4b67732cfeda29dcba994dedffa6f5",
+      "labels": "645557665f296b48ee142fce34b7760866aad9022c4a19b32191f78924d902f7"
+    },
+    "binary": {
+      "verified_models": 120,
+      "tree": "3cae0e37659e77a19961ef1dcf2e7883a22349d2c998dae4dc6371dd282ff798",
+      "leaves": "3dcf8c4be80165956790cb62d862cafbfa1a7e576576c6b137eb5435d7f9a00d",
+      "probabilities": "f340536a083779656428062ee7ca8b298f4cebdab4e79ab5aa6ad786854f11bf",
+      "labels": "4ed4fad2bb75312c3acd90beeb37d8f00baebb20d7faa352bb7599655cf8798b"
+    }
+  },
+  "environment": {
+    "python": "3.13.11 (main, Dec  9 2025, 20:26:22) [Clang 21.1.4 ]",
+    "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "cores": 36,
+    "device": "mlx 0.32.5 on gpu (512 GiB)",
+    "mlxlearn": "0.1.7"
+  }
+}

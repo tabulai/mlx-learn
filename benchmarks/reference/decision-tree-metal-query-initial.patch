@@ -1,0 +1,119 @@
+--- _tree_metal_query.mm
++++ _tree_metal_query.mm
+@@ -59,13 +59,7 @@
+         ulong start = ulong(base) * p.cols;
+         ulong count = ulong(min(lanes, p.rows - base)) * p.cols;
+         bool bad = false;
+-        ulong groups_of_four = count / 4;
+-        for (ulong slot = lane; slot < groups_of_four; slot += lanes) {
+-            ulong i = start + 4 * slot;
+-            bad |= invalid(x[i]) | invalid(x[i+1]) | invalid(x[i+2]) | invalid(x[i+3]);
+-        }
+-        ulong tail = groups_of_four * 4 + lane;
+-        if (tail < count) bad |= invalid(x[start + tail]);
++        for (ulong i = lane; i < count; i += lanes) bad |= invalid(x[start + i]);
+         if (simd_any(bad) && simd_is_first()) atomic_store_explicit(error, 1u, memory_order_relaxed);
+     }
+     uint row = base + lane;
+@@ -171,8 +165,7 @@
+             if (p.right != -1) throw mlx_radius::InputError("invalid leaf");
+             n.column = leaf_bit | id;
+             if (plan.width && plan.width <= 8)
+-                std::memcpy(reinterpret_cast<char*>(&n) + offsetof(QueryNode, lo),
+-                            payload + std::size_t(id)*plan.width, plan.width);
++                std::memcpy(&n.lo, payload + std::size_t(id)*plan.width, plan.width);
+             n32[i] = n64[i] = n;
+             continue;
+         }
+@@ -257,34 +250,14 @@
+     return b;
+ }
+ 
+-// Export shared Metal storage through the buffer protocol. NumPy holds a
+-// reference to the exporter until the result and all its views are released.
+-struct Output {
+-    PyObject_HEAD
+-    void* owner;
+-    char* data;
+-    Py_ssize_t length;
+-};
+-void destroy_output(PyObject* obj) {
+-    auto* o = reinterpret_cast<Output*>(obj);
+-    CFRelease(o->owner);
+-    Py_TYPE(obj)->tp_free(obj);
+-}
+-int get_output(PyObject* obj, Py_buffer* view, int flags) {
+-    auto* o = reinterpret_cast<Output*>(obj);
+-    return PyBuffer_FillInfo(view, obj, o->data, o->length, 0, flags);
+-}
+-PyBufferProcs buffer_api{get_output, nullptr};
+-PyTypeObject output_type = {PyVarObject_HEAD_INIT(nullptr, 0)};
+-
+-bool run(const Plan& plan, Buffer& x, bool labels, bool finite, bool doubles, id<MTLBuffer> __strong& out) {
++bool run(const Plan& plan, Buffer& x, bool labels, bool finite, bool doubles, char* output) {
+     Engine& e = engine();
+     const uint32_t rows = uint32_t(x.dim(0));
+     const uint32_t width = labels ? plan.width : 0;
+     const std::size_t result_size = std::size_t(rows) * (width ? width : sizeof(Py_ssize_t));
+     NSUInteger offset;
+     id<MTLBuffer> input = borrow_buffer(e.device, x.view.buf, std::size_t(x.view.len), offset);
+-    out = [e.device newBufferWithLength:16+result_size options:MTLResourceStorageModeShared];
++    id<MTLBuffer> out = [e.device newBufferWithLength:16+result_size options:MTLResourceStorageModeShared];
+     if (!out) throw std::bad_alloc();
+     *static_cast<uint32_t*>(out.contents) = 0;
+     id<MTLCommandBuffer> command = [e.queue commandBuffer];
+@@ -307,6 +280,7 @@
+     if (command.status == MTLCommandBufferStatusError)
+         throw std::runtime_error(command.error.localizedDescription.UTF8String ?: "Metal tree query failed");
+     if (*static_cast<uint32_t*>(out.contents)) return false;
++    std::memcpy(output, static_cast<const char*>(out.contents)+16, result_size);
+     return true;
+ }
+ 
+@@ -324,25 +298,20 @@
+         PyErr_SetString(PyExc_ValueError, "invalid Metal query shape or payload");
+         return nullptr;
+     }
+-    id<MTLBuffer> out = nil;
++    PyObject* out = PyByteArray_FromStringAndSize(nullptr,x.dim(0)*width);
++    if (!out) return nullptr;
+     std::exception_ptr error;
+     bool valid = false;
++    const auto dest = PyByteArray_AS_STRING(out);
+     Py_BEGIN_ALLOW_THREADS
+     @autoreleasepool {
+-        try { valid = run(*plan, x, labels, finite, doubles, out); }
++        try { valid = run(*plan, x, labels, finite, doubles, dest); }
+         catch (...) { error = std::current_exception(); }
+     }
+     Py_END_ALLOW_THREADS
+-    if (error) return mlx_radius::raise_exception(error);
+-    if (!valid) Py_RETURN_NONE;
+-    auto* obj = PyObject_New(Output, &output_type);
+-    if (!obj) return nullptr;
+-    obj->owner = (void*)CFBridgingRetain(out);
+-    obj->data = static_cast<char*>(out.contents) + 16;
+-    obj->length = x.dim(0) * width;
+-    PyObject* view = PyMemoryView_FromObject(reinterpret_cast<PyObject*>(obj));
+-    Py_DECREF(obj);
+-    return view;
++    if (error) { Py_DECREF(out); return mlx_radius::raise_exception(error); }
++    if (!valid) { Py_DECREF(out); Py_RETURN_NONE; }
++    return out;
+ }
+ PyMethodDef methods[] = {
+     {"prepare", prepare, METH_VARARGS, "Validate and upload the compact GPU tree."},
+@@ -352,12 +321,4 @@
+ PyModuleDef module = {PyModuleDef_HEAD_INIT, "_tree_metal_query", nullptr, -1, methods};
+ } // namespace
+ 
+-PyMODINIT_FUNC PyInit__tree_metal_query() {
+-    output_type.tp_name = "mlxlearn._kernels._tree_metal_query.Buffer";
+-    output_type.tp_basicsize = sizeof(Output);
+-    output_type.tp_dealloc = destroy_output;
+-    output_type.tp_as_buffer = &buffer_api;
+-    output_type.tp_flags = Py_TPFLAGS_DEFAULT;
+-    if (PyType_Ready(&output_type) < 0) return nullptr;
+-    return PyModule_Create(&module);
+-}
++PyMODINIT_FUNC PyInit__tree_metal_query() { return PyModule_Create(&module); }
