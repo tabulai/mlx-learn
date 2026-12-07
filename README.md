@@ -70,6 +70,58 @@ tree = DecisionTreeClassifier(random_state=42).fit(X_train, y_train)
 labels = tree.predict(X_test)
 ```
 
+### Apple M4 Max benchmarks and MNIST
+
+Measured on an idle Apple M4 Max (16 CPU cores, 40-core Metal 4 GPU, 128 GB
+unified memory) with scikit-learn 1.9.1. Every case produces exact CART trees
+matching scikit-learn on **100.0%** of held-out test labels (**826,005 /
+826,005** predictions across MNIST and all ten suite datasets; exact `Δ = 0.0`
+test accuracy).
+
+**Small and medium fixtures (CPU, warm medians):**
+
+| Dataset (train rows × features, classes, dtype) | Fit mlxlearn / sklearn (ms) | Fit speedup | Warm predict mlxlearn / sklearn (ms) | Predict speedup | Test accuracy |
+|---|---:|---:|---:|---:|---:|
+| Breast cancer (`426 × 30`, 2, float64) | 0.397 / 2.187 | **5.50×** | 0.0030 / 0.0319 | **10.68×** | 0.9231 |
+| Digits (`1,347 × 64`, 10, float32) | 1.028 / 7.506 | **7.30×** | 0.0069 / 0.0399 | **5.82×** | 0.8244 |
+| Multiclass (`20,000 × 32`, 4, float32) | 10.012 / 464.199 | **46.36×** | 0.0712 / 0.5283 | **7.42×** | 0.6726 |
+| Binary, depth 8 (`20,000 × 16`, 2, float32) | 2.427 / 129.565 | **53.39×** | 0.0313 / 0.1724 | **5.50×** | 0.8494 |
+| Wide binary, depth 10 (`8,000 × 128`, 2, float32) | 3.816 / 409.741 | **107.37×** | 0.0551 / 0.3357 | **6.10×** | 0.7850 |
+
+**Large fixtures (Metal fit vs sklearn 1.9.1, warm medians):**
+
+| Dataset (train rows × features, classes, depth) | Fit Metal / sklearn (ms) | Fit speedup (interleaved / warm `startup`) | Metal warm predict (ms / vs sklearn) | Test accuracy |
+|---|---:|---:|---:|---:|
+| Covertype (`400,000 × 54`, 7, depth 16) | 43.06 / 2,508.8 | **58.3×** / **64.1×** | 0.863 (**18.3×**) | 0.8625 |
+| Four classes (`250,000 × 32`, 4, depth 42) | 78.13 / 10,211.9 | **130.7×** / **141.0×** | 0.970 (**38.9×**) | 0.7868 |
+| 16 integer levels (`100,000 × 64`, 2, depth 10) | 5.89 / 1,151.4 | **195.6×** / **224.2×** | 0.658 (**13.9×**) | 0.8488 |
+| Binary (`100,000 × 32`, 2, depth 8) | 7.14 / 1,558.3 | **218.3×** / **202.7×** | 0.382 (**6.7×**) | 0.8913 |
+| Wide binary (`100,000 × 128`, 2, depth 12) | 33.94 / 8,100.4 | **238.6×** / **294.5×** | 1.248 (**8.4×**) | 0.8528 |
+
+**MNIST (`mnist_784`, 60,000 train / 10,000 test, 784 float32 pixels in `[0, 255]`, 10 classes, `random_state=42`):**
+
+| `max_depth` | Nodes / Depth | Fit sklearn (ms) | Fit CPU / GPU / auto (ms) | Fit speedup vs sklearn (`cpu` / `gpu` / `auto`) | Predict 10k `auto` (ms / vs sklearn) | Test accuracy (correct / 10k) |
+|---|---:|---:|---:|---:|---:|---:|
+| `8` | 505 / 8 | 3,157.00 | 76.06 / 80.21 / 80.14 | **41.51×** / 39.36× / 39.39× | 0.203 (**5.44×**) | 0.8185 (8,185, 0 diffs) |
+| `12` | 3,725 / 12 | 4,563.73 | 125.02 / 119.85 / 119.44 | 36.50× / 38.08× / **38.21×** | 0.218 (**5.88×**) | 0.8777 (8,777, 0 diffs) |
+| `None` | 7,871 / 50 | 8,353.19 | 253.35 / 228.81 / 228.04 | 32.97× / 36.51× / **36.63×** | 0.323 (**4.77×**) | 0.8759 (8,759, 0 diffs) |
+
+Reproduce MNIST with
+`python -m benchmarks.decision_tree_mnist --output results.json`.
+Raw M4 Max JSONs:
+[small/medium](benchmarks/results/decision-tree-m4-max-2026-12-07.json) ·
+[fusion](benchmarks/results/decision-tree-fusion-m4-max-2026-12-07.json) ·
+[continuous](benchmarks/results/decision-tree-continuous-m4-max-2026-12-07.json) ·
+[metal](benchmarks/results/decision-tree-metal-m4-max-2026-12-07.json) ·
+[ablation](benchmarks/results/decision-tree-continuous-ablation-m4-max-2026-12-07.json) ·
+[profile](benchmarks/results/decision-tree-continuous-profile-m4-max-2026-12-07.json) ·
+[metal query](benchmarks/results/decision-tree-metal-query-tuning-m4-max-2026-12-07.json) ·
+[routing](benchmarks/results/decision-tree-routing-m4-max-2026-12-07.json) ·
+[startup](benchmarks/results/decision-tree-startup-m4-max-2026-12-07.json) ·
+[host load](benchmarks/results/decision-tree-host-load-m4-max-2026-12-07.json) ·
+[load transition](benchmarks/results/decision-tree-load-transition-m4-max-2026-12-07.json) ·
+[MNIST](benchmarks/results/decision-tree-mnist-m4-max-2026-12-07.json).
+
 ### Automatic training under CPU load
 
 For intermediate continuous datasets, `device="auto"` uses recent CPU

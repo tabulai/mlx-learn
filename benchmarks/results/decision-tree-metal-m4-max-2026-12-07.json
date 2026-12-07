@@ -1,0 +1,1064 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.9"
+  },
+  "metal_device": {
+    "device_name": "Apple M4 Max",
+    "max_recommended_working_set_size": 115448725504,
+    "memory_size": 137438953472,
+    "architecture": "applegpu_g16s",
+    "max_buffer_length": 86586540032,
+    "resource_limit": 499000
+  },
+  "seed": 42,
+  "rounds": 6,
+  "prediction_batches": 4,
+  "round_orders": [
+    [
+      "cpu",
+      "metal",
+      "sklearn"
+    ],
+    [
+      "cpu",
+      "sklearn",
+      "metal"
+    ],
+    [
+      "metal",
+      "cpu",
+      "sklearn"
+    ],
+    [
+      "metal",
+      "sklearn",
+      "cpu"
+    ],
+    [
+      "sklearn",
+      "cpu",
+      "metal"
+    ],
+    [
+      "sklearn",
+      "metal",
+      "cpu"
+    ]
+  ],
+  "benchmark_sha256": "fdf4d89076e3e2787649fa106176dbce02cfc76ef949101f1e86be3e03fbc53a",
+  "cpu_reference_sha256": "4bc024abaa2bca167f2bca21d0b09ac27aac26eaa47cef646f54d29fc557446b",
+  "cpu_build": {
+    "native_module": "mlxlearn_before._kernels._tree_cpu_native",
+    "extension_sha256": "d041c9847cb41437537fe5fa89b1e178d896be4b1bd008c2a7e38ab6c84ad14c",
+    "fused_predict_kernel": true,
+    "native_source_sha256": "d26c0fa454fd8958b8b2a029b43c2071634993f340c68ba87fea38d15e822e1a",
+    "classifier_sha256": "3e9a49427cc17548bddb40bffd5895c00fdb2ff61661845b5d50dd21f56697c5",
+    "structure_sha256": "170f00403bd8a3e84bf75ec832979b2e031c4fabf8872f1c1f011201d6e82af3"
+  },
+  "cpu_build_mode": "source-rebuilt",
+  "current_build_sha256": {
+    "_kernels/_tree_builder.h": "d9708d474263d31c5690c320935686aec25da718b685f96a3bd994011aa071e6",
+    "_kernels/_tree_cpu_native.cpp": "dcdb86b84cdd48cbefa43b3dd693bd41c258f4780ca5945312fa5a1cf2e59c6f",
+    "_kernels/_tree_cpu_native.cpython-314-darwin.so": "2f6dee226afe8a21fa7cd4bb8a99a1337e6f8f12d840ef8bdc468720987a7d20",
+    "_kernels/_tree_fit_metal.cpython-314-darwin.so": "bfae27a90481ba11f601a02ba6295065af398216b460fe660d3981b60dd7125b",
+    "_kernels/_tree_fit_metal.mm": "8bf8368e37d9c73f590330d29f34ebf3dbec4cedf838114c076c024eb34a915f",
+    "_kernels/_tree_fit_shaders.h": "f9ad6f3029b9b5f7b9a3c91c3f83184cebcc11888c094e6e22600b7267b5182b",
+    "_kernels/_tree_hist_metal.mm": "c833425904e35d01dd27bd5293a6b6e263df505022609760e58160a033622514",
+    "_kernels/_tree_metal_query.cpython-314-darwin.so": "0b0e343e79ede6f4af1a962060bcbdbdecefcc5dfaaaae737e56092f71222efc",
+    "_kernels/_tree_metal_query.mm": "a7cf217a702c2f3f602033139c9317616c24eee78897c08f410ea6e551fcdfad",
+    "tree/__init__.py": "3f3523db2f6abf5a3ceaacf50d090b900986667015ad99f1a492276af14a9f70",
+    "tree/_classification.py": "da5a6edae0358a74f45f6a56841f4519358505f5198c54001dcb0c74cb644c91",
+    "tree/_fit_policy.py": "28c0e167977509ba1370feb1a9f48489c2f3df6ecfd629f9c5765c56a46f77c3",
+    "tree/_structure.py": "9c671ad91067b7d87cae7c78feea8fa11fa366528312b38c1c9e362b8192ad0f"
+  },
+  "timing": "Synchronous public fit, first predict after fit, and repeated NumPy-in/out predict",
+  "selected_cases": [
+    "binary",
+    "wide",
+    "multiclass",
+    "covertype",
+    "quantized"
+  ],
+  "cases": [
+    {
+      "case": "binary",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "query_shape": [
+        65536,
+        32
+      ],
+      "dtype": "float32",
+      "classes": 2,
+      "params": {
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "train_input_sha256": "af6520da7c01d33c60d32b0887b289386246dfee57219edc79af582d54ad76b8",
+      "query_input_sha256": "5498cc56d17efc6c69609c4275900f924d0f6a7a5b85e28b799206507dd60b0a",
+      "train_labels_sha256": "494b1ed13a4d6f204b1e4d77c90efc1037a04f248ada68d2c5aaf65a71751f62",
+      "test_labels_sha256": "15cd810f6f6853b326a2244d2ba172470b483bc878e0ab48606d54feba62f5f9",
+      "node_count": 433,
+      "tree_depth": 8,
+      "exact_cpu_metal_nodes_probabilities_leaves_and_labels": true,
+      "sklearn_prediction_agreement": 1.0,
+      "test_accuracy": {
+        "sklearn": 0.8912811279296875,
+        "metal": 0.8912811279296875,
+        "cpu": 0.8912811279296875
+      },
+      "metal_events": {
+        "fit": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-split"
+          }
+        },
+        "predict": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-traversal"
+          }
+        }
+      },
+      "initial_ms": {
+        "sklearn": {
+          "fit": 1527.511917,
+          "first_predict": 2.782875,
+          "warm_predict": 2.544073
+        },
+        "metal": {
+          "fit": 33.304333,
+          "first_predict": 5.5535,
+          "warm_predict": 0.444948
+        },
+        "cpu": {
+          "fit": 16.675625,
+          "first_predict": 0.154917,
+          "warm_predict": 0.12671875
+        }
+      },
+      "samples_ms": {
+        "fit": {
+          "cpu": [
+            16.176667,
+            16.302792,
+            15.855,
+            15.948917,
+            16.170917,
+            16.370333
+          ],
+          "metal": [
+            7.75675,
+            7.498667,
+            7.697125,
+            7.354708,
+            7.893459,
+            7.361875
+          ],
+          "sklearn": [
+            1518.885666,
+            1520.455666,
+            1536.001458,
+            1524.11775,
+            1532.440042,
+            1524.841959
+          ]
+        },
+        "first_predict": {
+          "cpu": [
+            0.122667,
+            0.147708,
+            0.14225,
+            0.140333,
+            0.128875,
+            0.120042
+          ],
+          "metal": [
+            0.814791,
+            2.763625,
+            0.858917,
+            1.655458,
+            2.579791,
+            2.073125
+          ],
+          "sklearn": [
+            2.755834,
+            2.629875,
+            2.601292,
+            2.622625,
+            2.840833,
+            2.813
+          ]
+        },
+        "warm_predict": {
+          "cpu": [
+            0.35276025,
+            0.176896,
+            0.357,
+            0.12209375,
+            0.12639575,
+            0.35825
+          ],
+          "metal": [
+            0.3512085,
+            0.44059375,
+            0.48659375,
+            0.30834375,
+            0.4544585,
+            0.502677
+          ],
+          "sklearn": [
+            2.49528125,
+            2.42655225,
+            2.471927,
+            2.48697925,
+            2.517323,
+            2.46707275
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "cpu": 16.173792,
+            "metal": 7.597896,
+            "sklearn": 1524.4798544999999
+          },
+          "iqr_ms": {
+            "cpu": 0.2668437499999996,
+            "metal": 0.3457707499999998,
+            "sklearn": 9.16933425000002
+          },
+          "metal_speedup_vs_cpu": 2.1287198455993606,
+          "metal_speedup_vs_sklearn": 200.6450015241061,
+          "rounds_faster_than_cpu": 6
+        },
+        "first_predict": {
+          "median_ms": {
+            "cpu": 0.134604,
+            "metal": 1.8642915000000002,
+            "sklearn": 2.6928545
+          },
+          "iqr_ms": {
+            "cpu": 0.017551750000000005,
+            "metal": 1.3950722500000003,
+            "sklearn": 0.17427100000000006
+          },
+          "metal_speedup_vs_cpu": 0.07220115523779408,
+          "metal_speedup_vs_sklearn": 1.4444385440796141,
+          "rounds_faster_than_cpu": 0
+        },
+        "warm_predict": {
+          "median_ms": {
+            "cpu": 0.26482812499999997,
+            "metal": 0.447526125,
+            "sklearn": 2.479453125
+          },
+          "iqr_ms": {
+            "cpu": 0.21691924999999998,
+            "metal": 0.10500512499999998,
+            "sklearn": 0.02491943749999992
+          },
+          "metal_speedup_vs_cpu": 0.591760145846234,
+          "metal_speedup_vs_sklearn": 5.540353929058331,
+          "rounds_faster_than_cpu": 1
+        }
+      }
+    },
+    {
+      "case": "wide",
+      "train_shape": [
+        100000,
+        128
+      ],
+      "query_shape": [
+        131072,
+        128
+      ],
+      "dtype": "float32",
+      "classes": 2,
+      "params": {
+        "max_depth": 12,
+        "random_state": 42
+      },
+      "train_input_sha256": "dfa665241bef36671d49170919ba7131db59c2bafb521dcfb21e017940dd74f7",
+      "query_input_sha256": "ddbfa62dc3a8f683e45ff143613cfc3341534a01c64adcf3f1387ed8717db37e",
+      "train_labels_sha256": "d256c33be5cee8b020da24169527154a3f22ffeec611af14d95a3df74aaac50a",
+      "test_labels_sha256": "dba93f3a5e2a8e37b35319e5229ba7f487ce2a9cc3967b45d1b9bad6a0ee3f0a",
+      "node_count": 4171,
+      "tree_depth": 12,
+      "exact_cpu_metal_nodes_probabilities_leaves_and_labels": true,
+      "sklearn_prediction_agreement": 1.0,
+      "test_accuracy": {
+        "sklearn": 0.8527603149414062,
+        "metal": 0.8527603149414062,
+        "cpu": 0.8527603149414062
+      },
+      "metal_events": {
+        "fit": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-split"
+          }
+        },
+        "predict": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-traversal"
+          }
+        }
+      },
+      "initial_ms": {
+        "sklearn": {
+          "fit": 7948.036541,
+          "first_predict": 10.488959,
+          "warm_predict": 10.24970825
+        },
+        "metal": {
+          "fit": 42.783625,
+          "first_predict": 1.411792,
+          "warm_predict": 1.24927075
+        },
+        "cpu": {
+          "fit": 99.333833,
+          "first_predict": 0.457333,
+          "warm_predict": 0.47565625
+        }
+      },
+      "samples_ms": {
+        "fit": {
+          "cpu": [
+            96.602209,
+            94.782125,
+            96.735334,
+            96.4075,
+            95.376458,
+            95.373209
+          ],
+          "metal": [
+            28.440167,
+            34.884375,
+            28.750875,
+            33.942584,
+            34.536208,
+            34.605917
+          ],
+          "sklearn": [
+            7956.444875,
+            7980.732291,
+            7983.735792,
+            7997.4305,
+            7994.714167,
+            7985.290083
+          ]
+        },
+        "first_predict": {
+          "cpu": [
+            0.453625,
+            0.48475,
+            0.605416,
+            0.474583,
+            0.470792,
+            0.440916
+          ],
+          "metal": [
+            1.845375,
+            1.876875,
+            2.007125,
+            1.321958,
+            1.87175,
+            2.065417
+          ],
+          "sklearn": [
+            12.567708,
+            14.369209,
+            13.900125,
+            13.490333,
+            10.575708,
+            14.077375
+          ]
+        },
+        "warm_predict": {
+          "cpu": [
+            0.48052075,
+            0.470979,
+            0.4165625,
+            0.483073,
+            0.42790625,
+            0.42423975
+          ],
+          "metal": [
+            1.449552,
+            1.40404175,
+            1.45271875,
+            1.18127075,
+            1.20621875,
+            1.099
+          ],
+          "sklearn": [
+            10.07767725,
+            10.429104,
+            10.317927,
+            10.326677,
+            10.41034375,
+            10.63689575
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "cpu": 95.89197899999999,
+            "metal": 34.239396,
+            "sklearn": 7984.5129375
+          },
+          "iqr_ms": {
+            "cpu": 1.1795105000000063,
+            "metal": 4.539687499999999,
+            "sklearn": 10.87497975000042
+          },
+          "metal_speedup_vs_cpu": 2.800632902519659,
+          "metal_speedup_vs_sklearn": 233.19666437749078,
+          "rounds_faster_than_cpu": 6
+        },
+        "first_predict": {
+          "median_ms": {
+            "cpu": 0.4726875,
+            "metal": 1.8743125,
+            "sklearn": 13.695229
+          },
+          "iqr_ms": {
+            "cpu": 0.02429150000000002,
+            "metal": 0.12259374999999983,
+            "sklearn": 1.234698250000001
+          },
+          "metal_speedup_vs_cpu": 0.25219247057254324,
+          "metal_speedup_vs_sklearn": 7.306801293807729,
+          "rounds_faster_than_cpu": 0
+        },
+        "warm_predict": {
+          "median_ms": {
+            "cpu": 0.449442625,
+            "metal": 1.30513025,
+            "sklearn": 10.368510375
+          },
+          "iqr_ms": {
+            "cpu": 0.052978937499999934,
+            "metal": 0.2506666874999999,
+            "sklearn": 0.1042994375000017
+          },
+          "metal_speedup_vs_cpu": 0.34436610828689324,
+          "metal_speedup_vs_sklearn": 7.944425757505813,
+          "rounds_faster_than_cpu": 0
+        }
+      }
+    },
+    {
+      "case": "multiclass",
+      "train_shape": [
+        250000,
+        32
+      ],
+      "query_shape": [
+        262144,
+        32
+      ],
+      "dtype": "float32",
+      "classes": 4,
+      "params": {
+        "max_depth": null,
+        "random_state": 42
+      },
+      "train_input_sha256": "b0b84129b49f3779ab49a599e16116708e60cda7b42a40fbec5a603d6956a742",
+      "query_input_sha256": "3fc3ad92ac5899338d72c22df059ff4d0306dcfdd21cf235d2fa54f7f0af705d",
+      "train_labels_sha256": "4a86120ceb829e83cef15691c5744b26768764303cf45fc11d6da1ecdeaa7279",
+      "test_labels_sha256": "f051a6b873feedd13bc3564212198948664ecba8eb2977a0f4003b678e60d721",
+      "node_count": 53265,
+      "tree_depth": 42,
+      "exact_cpu_metal_nodes_probabilities_leaves_and_labels": true,
+      "sklearn_prediction_agreement": 1.0,
+      "test_accuracy": {
+        "sklearn": 0.786834716796875,
+        "metal": 0.786834716796875,
+        "cpu": 0.786834716796875
+      },
+      "metal_events": {
+        "fit": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-split"
+          }
+        },
+        "predict": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-traversal"
+          }
+        }
+      },
+      "initial_ms": {
+        "sklearn": {
+          "fit": 10090.866209,
+          "first_predict": 39.861708,
+          "warm_predict": 37.134427
+        },
+        "metal": {
+          "fit": 84.705875,
+          "first_predict": 2.213833,
+          "warm_predict": 1.149448
+        },
+        "cpu": {
+          "fit": 270.558834,
+          "first_predict": 1.975166,
+          "warm_predict": 1.8024585
+        }
+      },
+      "samples_ms": {
+        "fit": {
+          "cpu": [
+            269.198833,
+            268.784375,
+            270.86925,
+            267.018542,
+            266.744833,
+            270.178916
+          ],
+          "metal": [
+            73.6505,
+            79.454,
+            70.049625,
+            78.459667,
+            78.20075,
+            76.71675
+          ],
+          "sklearn": [
+            10128.353416,
+            10116.192416,
+            10158.51175,
+            10143.718125,
+            10153.925958,
+            10167.044834
+          ]
+        },
+        "first_predict": {
+          "cpu": [
+            1.867125,
+            1.791125,
+            1.916583,
+            1.852583,
+            1.848833,
+            1.856834
+          ],
+          "metal": [
+            2.424458,
+            2.242666,
+            1.831834,
+            2.078166,
+            1.758667,
+            1.851917
+          ],
+          "sklearn": [
+            42.933417,
+            39.391875,
+            39.513833,
+            38.53325,
+            38.749708,
+            42.174916
+          ]
+        },
+        "warm_predict": {
+          "cpu": [
+            1.81495825,
+            1.764896,
+            1.7666875,
+            1.80060425,
+            1.83,
+            1.79771875
+          ],
+          "metal": [
+            0.99460425,
+            1.003698,
+            0.945302,
+            0.97761475,
+            0.9658645,
+            1.02478125
+          ],
+          "sklearn": [
+            36.9111875,
+            37.19592725,
+            37.342698,
+            37.157625,
+            37.8938855,
+            37.128875
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "cpu": 268.991604,
+            "metal": 77.45875000000001,
+            "sklearn": 10148.8220415
+          },
+          "iqr_ms": {
+            "cpu": 2.4738949999999704,
+            "metal": 3.9778752499999968,
+            "sklearn": 25.170708749999903
+          },
+          "metal_speedup_vs_cpu": 3.4727077831749154,
+          "metal_speedup_vs_sklearn": 131.02228013620152,
+          "rounds_faster_than_cpu": 6
+        },
+        "first_predict": {
+          "median_ms": {
+            "cpu": 1.8547085,
+            "metal": 1.9650414999999999,
+            "sklearn": 39.452854
+          },
+          "iqr_ms": {
+            "cpu": 0.014781750000000038,
+            "metal": 0.36468624999999966,
+            "sklearn": 2.599395500000007
+          },
+          "metal_speedup_vs_cpu": 0.9438520764065289,
+          "metal_speedup_vs_sklearn": 20.07736426940602,
+          "rounds_faster_than_cpu": 3
+        },
+        "warm_predict": {
+          "median_ms": {
+            "cpu": 1.7991614999999999,
+            "metal": 0.9861095,
+            "sklearn": 37.176776125
+          },
+          "iqr_ms": {
+            "cpu": 0.036924437500000185,
+            "metal": 0.0326225,
+            "sklearn": 0.16994281249999688
+          },
+          "metal_speedup_vs_cpu": 1.8245047836979564,
+          "metal_speedup_vs_sklearn": 37.70045428524926,
+          "rounds_faster_than_cpu": 6
+        }
+      }
+    },
+    {
+      "case": "covertype",
+      "train_shape": [
+        400000,
+        54
+      ],
+      "query_shape": [
+        181012,
+        54
+      ],
+      "dtype": "float32",
+      "classes": 7,
+      "params": {
+        "max_depth": 16,
+        "random_state": 42
+      },
+      "train_input_sha256": "4a27410c06c3e9b93bd4bf34dac36f9246132592fcab6d3eeb6bd01e4e7bca8d",
+      "query_input_sha256": "6c5b7b6925df42732ab475ba2a29ca7916b7858f115765a0209a1e60d8f922b4",
+      "train_labels_sha256": "731b6a1b8bcfcc570895e83b3a441862717ae952a6cfeea0ae7c32d07c365411",
+      "test_labels_sha256": "9f9a8a9dabe0bf224ed788fe994ac40ecd3f36dfa39bd55f37f6f797968b95d5",
+      "node_count": 11647,
+      "tree_depth": 16,
+      "exact_cpu_metal_nodes_probabilities_leaves_and_labels": true,
+      "sklearn_prediction_agreement": 1.0,
+      "test_accuracy": {
+        "sklearn": 0.8625284511524098,
+        "metal": 0.8625284511524098,
+        "cpu": 0.8625284511524098
+      },
+      "metal_events": {
+        "fit": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-split"
+          }
+        },
+        "predict": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-traversal"
+          }
+        }
+      },
+      "initial_ms": {
+        "sklearn": {
+          "fit": 2481.23325,
+          "first_predict": 19.911042,
+          "warm_predict": 15.60788525
+        },
+        "metal": {
+          "fit": 42.328125,
+          "first_predict": 1.74725,
+          "warm_predict": 1.113625
+        },
+        "cpu": {
+          "fit": 145.1195,
+          "first_predict": 0.579542,
+          "warm_predict": 0.51003125
+        }
+      },
+      "samples_ms": {
+        "fit": {
+          "cpu": [
+            143.740459,
+            144.531916,
+            140.345875,
+            144.232875,
+            144.767833,
+            144.370125
+          ],
+          "metal": [
+            37.899291,
+            43.9865,
+            38.667875,
+            43.113166,
+            42.079958,
+            43.219042
+          ],
+          "sklearn": [
+            2481.147333,
+            2486.686041,
+            2486.088625,
+            2477.546333,
+            2487.935875,
+            2487.557709
+          ]
+        },
+        "first_predict": {
+          "cpu": [
+            0.691,
+            0.577125,
+            0.572959,
+            0.582542,
+            0.646833,
+            0.606417
+          ],
+          "metal": [
+            1.530542,
+            0.957,
+            1.550792,
+            1.115,
+            1.175959,
+            1.60575
+          ],
+          "sklearn": [
+            18.9065,
+            16.297167,
+            18.111708,
+            19.948875,
+            15.969167,
+            19.065291
+          ]
+        },
+        "warm_predict": {
+          "cpu": [
+            0.52576025,
+            0.49960425,
+            0.5136145,
+            0.50904175,
+            0.50567725,
+            0.516875
+          ],
+          "metal": [
+            0.69947925,
+            0.77278125,
+            0.708854,
+            0.777146,
+            0.73902075,
+            0.7173855
+          ],
+          "sklearn": [
+            15.87210425,
+            15.61458325,
+            15.48210425,
+            15.53010425,
+            15.70809375,
+            15.72090625
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "cpu": 144.3015,
+            "metal": 42.596562,
+            "sklearn": 2486.3873329999997
+          },
+          "iqr_ms": {
+            "cpu": 0.6279052499999977,
+            "metal": 3.671677250000002,
+            "sklearn": 4.957136000000446
+          },
+          "metal_speedup_vs_cpu": 3.387632551190399,
+          "metal_speedup_vs_sklearn": 58.37061059059179,
+          "rounds_faster_than_cpu": 6
+        },
+        "first_predict": {
+          "median_ms": {
+            "cpu": 0.5944795,
+            "metal": 1.3532505000000001,
+            "sklearn": 18.509104
+          },
+          "iqr_ms": {
+            "cpu": 0.05824974999999999,
+            "metal": 0.4154897500000001,
+            "sklearn": 2.2747910000000005
+          },
+          "metal_speedup_vs_cpu": 0.4392974545363183,
+          "metal_speedup_vs_sklearn": 13.67751499075744,
+          "rounds_faster_than_cpu": 0
+        },
+        "warm_predict": {
+          "median_ms": {
+            "cpu": 0.5113281249999999,
+            "metal": 0.7282031250000001,
+            "sklearn": 15.6613385
+          },
+          "iqr_ms": {
+            "cpu": 0.00954149999999998,
+            "metal": 0.053354249999999936,
+            "sklearn": 0.16647912499999862
+          },
+          "metal_speedup_vs_cpu": 0.7021778779100953,
+          "metal_speedup_vs_sklearn": 21.506826821156526,
+          "rounds_faster_than_cpu": 0
+        }
+      }
+    },
+    {
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        64
+      ],
+      "query_shape": [
+        131072,
+        64
+      ],
+      "dtype": "float32",
+      "classes": 2,
+      "params": {
+        "max_depth": 10,
+        "random_state": 42
+      },
+      "train_input_sha256": "6228a422867f2b1f8ac1159c4484c47f9f0ff46b93504685567da4e5f6290f97",
+      "query_input_sha256": "400883164ed74adac02052ceb61156f2409e5ec5429cba375f43f2bb08fa105c",
+      "train_labels_sha256": "4a9dc78d3a34bf5aa1da93e7dc9cee32c84a46a32bef5db1c419c94c80e2410a",
+      "test_labels_sha256": "40f1c9983446e8b8d10f12fc50c55d3642737da69e95cc5fdb803f634d6e48ee",
+      "node_count": 2021,
+      "tree_depth": 10,
+      "exact_cpu_metal_nodes_probabilities_leaves_and_labels": true,
+      "sklearn_prediction_agreement": 1.0,
+      "test_accuracy": {
+        "sklearn": 0.8488082885742188,
+        "metal": 0.8488082885742188,
+        "cpu": 0.8488082885742188
+      },
+      "metal_events": {
+        "fit": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-histogram"
+          }
+        },
+        "predict": {
+          "backend": "mlx",
+          "extra": {
+            "solver": "metal-traversal"
+          }
+        }
+      },
+      "initial_ms": {
+        "sklearn": {
+          "fit": 1142.049208,
+          "first_predict": 9.561167,
+          "warm_predict": 9.05045825
+        },
+        "metal": {
+          "fit": 6.748083,
+          "first_predict": 0.954542,
+          "warm_predict": 0.59115625
+        },
+        "cpu": {
+          "fit": 46.683834,
+          "first_predict": 0.313833,
+          "warm_predict": 0.28934375
+        }
+      },
+      "samples_ms": {
+        "fit": {
+          "cpu": [
+            45.660375,
+            46.621,
+            45.731875,
+            43.168833,
+            46.559375,
+            44.188417
+          ],
+          "metal": [
+            4.672708,
+            5.981416,
+            5.146167,
+            6.01475,
+            7.039291,
+            7.827167
+          ],
+          "sklearn": [
+            1140.274959,
+            1136.078,
+            1141.005416,
+            1138.079375,
+            1137.362542,
+            1136.491833
+          ]
+        },
+        "first_predict": {
+          "cpu": [
+            0.261916,
+            0.302792,
+            0.279792,
+            0.388708,
+            0.28325,
+            0.28825
+          ],
+          "metal": [
+            1.249542,
+            1.379209,
+            1.037042,
+            1.279292,
+            1.10575,
+            1.338541
+          ],
+          "sklearn": [
+            9.4655,
+            9.105167,
+            9.457209,
+            9.555459,
+            12.76075,
+            12.5805
+          ]
+        },
+        "warm_predict": {
+          "cpu": [
+            0.24703125,
+            0.384875,
+            0.25266675,
+            0.258271,
+            0.2513855,
+            0.244677
+          ],
+          "metal": [
+            0.893677,
+            0.59871875,
+            0.6557395,
+            1.0569165,
+            0.664646,
+            0.755875
+          ],
+          "sklearn": [
+            9.6965625,
+            8.9814375,
+            9.163979,
+            8.94565625,
+            9.0044895,
+            9.072323
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "cpu": 45.696125,
+            "metal": 5.998083,
+            "sklearn": 1137.7209585
+          },
+          "iqr_ms": {
+            "cpu": 1.796093500000005,
+            "metal": 1.4281765000000002,
+            "sklearn": 3.0165527500000735
+          },
+          "metal_speedup_vs_cpu": 7.6184549296833675,
+          "metal_speedup_vs_sklearn": 189.6807627536998,
+          "rounds_faster_than_cpu": 6
+        },
+        "first_predict": {
+          "median_ms": {
+            "cpu": 0.28575,
+            "metal": 1.264417,
+            "sklearn": 9.5104795
+          },
+          "iqr_ms": {
+            "cpu": 0.018500000000000016,
+            "metal": 0.18203075000000002,
+            "sklearn": 2.3649579999999997
+          },
+          "metal_speedup_vs_cpu": 0.22599348158083926,
+          "metal_speedup_vs_sklearn": 7.521632103965702,
+          "rounds_faster_than_cpu": 0
+        },
+        "warm_predict": {
+          "median_ms": {
+            "cpu": 0.252026125,
+            "metal": 0.7102605,
+            "sklearn": 9.038406250000001
+          },
+          "iqr_ms": {
+            "cpu": 0.00875012499999997,
+            "metal": 0.20126037500000005,
+            "sklearn": 0.15386449999999918
+          },
+          "metal_speedup_vs_cpu": 0.3548361833439984,
+          "metal_speedup_vs_sklearn": 12.725480651113221,
+          "rounds_faster_than_cpu": 0
+        }
+      },
+      "metal_fit_ablation": {
+        "rounds": 4,
+        "identical_trees_and_labels": true,
+        "initial_ms": {
+          "metal-histogram": 5.038458,
+          "metal-split": 16.141834
+        },
+        "samples_ms": {
+          "metal-split": [
+            13.205709,
+            12.813042,
+            13.309667,
+            13.244292
+          ],
+          "metal-histogram": [
+            4.448041,
+            5.34275,
+            4.97775,
+            4.890167
+          ]
+        },
+        "median_ms": {
+          "metal-split": 13.2250005,
+          "metal-histogram": 4.9339585
+        },
+        "histogram_speedup_vs_metal_split": 2.68040367587202
+      }
+    }
+  ],
+  "cpu_matches_original_binary": false
+}

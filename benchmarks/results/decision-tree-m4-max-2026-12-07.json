@@ -1,0 +1,526 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.9"
+  },
+  "seed": 42,
+  "repeats": 7,
+  "cases": [
+    {
+      "case": "digits",
+      "train_shape": [
+        1347,
+        64
+      ],
+      "query_rows": 450,
+      "dtype": "float32",
+      "classes": 10,
+      "params": {
+        "criterion": "gini",
+        "splitter": "best",
+        "max_depth": null,
+        "random_state": 42
+      },
+      "warmup_ms": {
+        "mlxlearn": {
+          "fit": 1.085292,
+          "predict": 0.034875
+        },
+        "sklearn": {
+          "fit": 7.86775,
+          "predict": 0.1235
+        }
+      },
+      "samples_ms": {
+        "mlxlearn": {
+          "fit": [
+            1.5465,
+            1.077333,
+            1.058667,
+            0.973375,
+            1.028,
+            0.964708,
+            0.990833
+          ],
+          "predict": [
+            0.024958,
+            0.023167,
+            0.026333,
+            0.018167,
+            0.023334,
+            0.013875,
+            0.023959
+          ]
+        },
+        "sklearn": {
+          "fit": [
+            7.427542,
+            7.648834,
+            7.396625,
+            7.564416,
+            7.429667,
+            7.506,
+            7.526334
+          ],
+          "predict": [
+            0.078125,
+            0.117666,
+            0.068541,
+            0.08825,
+            0.064208,
+            0.085625,
+            0.060666
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "mlxlearn": 1.028,
+            "sklearn": 7.506
+          },
+          "speedup": 7.301556420233463
+        },
+        "predict": {
+          "median_ms": {
+            "mlxlearn": 0.023334,
+            "sklearn": 0.078125
+          },
+          "speedup": 3.3481186251821375
+        }
+      },
+      "quality": {
+        "sklearn": {
+          "test_accuracy": 0.8244444444444444,
+          "depth": 14,
+          "leaves": 133,
+          "backend": "sklearn"
+        },
+        "mlxlearn": {
+          "test_accuracy": 0.8244444444444444,
+          "depth": 14,
+          "leaves": 133,
+          "backend": "cpu",
+          "solver": "presorted-native"
+        },
+        "prediction_agreement": 1.0,
+        "within_two_accuracy_points": true
+      }
+    },
+    {
+      "case": "breast-cancer",
+      "train_shape": [
+        426,
+        30
+      ],
+      "query_rows": 143,
+      "dtype": "float64",
+      "classes": 2,
+      "params": {
+        "criterion": "gini",
+        "splitter": "best",
+        "max_depth": null,
+        "random_state": 42
+      },
+      "warmup_ms": {
+        "mlxlearn": {
+          "fit": 0.562333,
+          "predict": 0.021375
+        },
+        "sklearn": {
+          "fit": 2.351125,
+          "predict": 0.05375
+        }
+      },
+      "samples_ms": {
+        "mlxlearn": {
+          "fit": [
+            0.38475,
+            0.356208,
+            0.421125,
+            0.635667,
+            0.397416,
+            0.395375,
+            0.397917
+          ],
+          "predict": [
+            0.013875,
+            0.019792,
+            0.018917,
+            0.010708,
+            0.0155,
+            0.010541,
+            0.009708
+          ]
+        },
+        "sklearn": {
+          "fit": [
+            2.187417,
+            2.276917,
+            2.129083,
+            2.270042,
+            2.067333,
+            2.243458,
+            2.169291
+          ],
+          "predict": [
+            0.043375,
+            0.047458,
+            0.043584,
+            0.042292,
+            0.040625,
+            0.041084,
+            0.044209
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "mlxlearn": 0.397416,
+            "sklearn": 2.187417
+          },
+          "speedup": 5.504098979406969
+        },
+        "predict": {
+          "median_ms": {
+            "mlxlearn": 0.013875,
+            "sklearn": 0.043375
+          },
+          "speedup": 3.1261261261261257
+        }
+      },
+      "quality": {
+        "sklearn": {
+          "test_accuracy": 0.9230769230769231,
+          "depth": 7,
+          "leaves": 18,
+          "backend": "sklearn"
+        },
+        "mlxlearn": {
+          "test_accuracy": 0.9230769230769231,
+          "depth": 7,
+          "leaves": 18,
+          "backend": "cpu",
+          "solver": "presorted-native"
+        },
+        "prediction_agreement": 1.0,
+        "within_two_accuracy_points": true
+      }
+    },
+    {
+      "case": "binary",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "query_rows": 8192,
+      "dtype": "float32",
+      "classes": 2,
+      "params": {
+        "criterion": "gini",
+        "splitter": "best",
+        "max_depth": 8,
+        "random_state": 42
+      },
+      "warmup_ms": {
+        "mlxlearn": {
+          "fit": 2.367667,
+          "predict": 0.041625
+        },
+        "sklearn": {
+          "fit": 130.448416,
+          "predict": 0.411375
+        }
+      },
+      "samples_ms": {
+        "mlxlearn": {
+          "fit": [
+            2.552541,
+            2.442792,
+            3.025,
+            2.426542,
+            2.031916,
+            1.870083,
+            2.072125
+          ],
+          "predict": [
+            0.047167,
+            0.060875,
+            0.05725,
+            0.064916,
+            0.07,
+            0.059042,
+            0.0555
+          ]
+        },
+        "sklearn": {
+          "fit": [
+            129.564833,
+            128.923417,
+            129.529375,
+            128.668916,
+            129.800708,
+            130.316416,
+            129.958167
+          ],
+          "predict": [
+            0.410334,
+            0.387542,
+            0.380417,
+            0.397834,
+            0.419584,
+            0.394709,
+            0.461291
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "mlxlearn": 2.426542,
+            "sklearn": 129.564833
+          },
+          "speedup": 53.39484459778566
+        },
+        "predict": {
+          "median_ms": {
+            "mlxlearn": 0.059042,
+            "sklearn": 0.397834
+          },
+          "speedup": 6.738152501609025
+        }
+      },
+      "quality": {
+        "sklearn": {
+          "test_accuracy": 0.849365234375,
+          "depth": 8,
+          "leaves": 198,
+          "backend": "sklearn"
+        },
+        "mlxlearn": {
+          "test_accuracy": 0.849365234375,
+          "depth": 8,
+          "leaves": 198,
+          "backend": "cpu",
+          "solver": "presorted-native"
+        },
+        "prediction_agreement": 1.0,
+        "within_two_accuracy_points": true
+      }
+    },
+    {
+      "case": "multiclass",
+      "train_shape": [
+        20000,
+        32
+      ],
+      "query_rows": 8192,
+      "dtype": "float32",
+      "classes": 4,
+      "params": {
+        "criterion": "gini",
+        "splitter": "best",
+        "max_depth": null,
+        "random_state": 42
+      },
+      "warmup_ms": {
+        "mlxlearn": {
+          "fit": 12.66375,
+          "predict": 0.193084
+        },
+        "sklearn": {
+          "fit": 459.3475,
+          "predict": 0.883584
+        }
+      },
+      "samples_ms": {
+        "mlxlearn": {
+          "fit": [
+            10.012125,
+            8.38175,
+            8.729125,
+            9.458875,
+            12.105917,
+            10.901167,
+            11.067708
+          ],
+          "predict": [
+            0.207375,
+            0.191791,
+            0.1965,
+            0.205792,
+            0.208208,
+            0.195667,
+            0.190292
+          ]
+        },
+        "sklearn": {
+          "fit": [
+            464.869708,
+            460.759292,
+            461.339208,
+            464.318333,
+            463.382708,
+            465.759292,
+            464.198709
+          ],
+          "predict": [
+            0.929958,
+            1.015625,
+            0.8975,
+            0.870375,
+            0.848125,
+            1.010208,
+            0.887708
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "mlxlearn": 10.012125,
+            "sklearn": 464.198709
+          },
+          "speedup": 46.36365496835088
+        },
+        "predict": {
+          "median_ms": {
+            "mlxlearn": 0.1965,
+            "sklearn": 0.8975
+          },
+          "speedup": 4.567430025445292
+        }
+      },
+      "quality": {
+        "sklearn": {
+          "test_accuracy": 0.672607421875,
+          "depth": 30,
+          "leaves": 3022,
+          "backend": "sklearn"
+        },
+        "mlxlearn": {
+          "test_accuracy": 0.672607421875,
+          "depth": 30,
+          "leaves": 3022,
+          "backend": "cpu",
+          "solver": "presorted-native"
+        },
+        "prediction_agreement": 1.0,
+        "within_two_accuracy_points": true
+      }
+    },
+    {
+      "case": "wide",
+      "train_shape": [
+        8000,
+        128
+      ],
+      "query_rows": 8192,
+      "dtype": "float32",
+      "classes": 2,
+      "params": {
+        "criterion": "gini",
+        "splitter": "best",
+        "max_depth": 10,
+        "random_state": 42
+      },
+      "warmup_ms": {
+        "mlxlearn": {
+          "fit": 4.5255,
+          "predict": 0.097583
+        },
+        "sklearn": {
+          "fit": 406.38175,
+          "predict": 0.595708
+        }
+      },
+      "samples_ms": {
+        "mlxlearn": {
+          "fit": [
+            4.262917,
+            3.677541,
+            4.410333,
+            3.634166,
+            5.384875,
+            3.603083,
+            3.816083
+          ],
+          "predict": [
+            0.105541,
+            0.093584,
+            0.099417,
+            0.083959,
+            0.086084,
+            0.08175,
+            0.100959
+          ]
+        },
+        "sklearn": {
+          "fit": [
+            407.344958,
+            404.061833,
+            414.229292,
+            410.07725,
+            414.741917,
+            409.741375,
+            407.344875
+          ],
+          "predict": [
+            0.624417,
+            0.593875,
+            0.642917,
+            0.61675,
+            0.618833,
+            0.625208,
+            0.635708
+          ]
+        }
+      },
+      "summary": {
+        "fit": {
+          "median_ms": {
+            "mlxlearn": 3.816083,
+            "sklearn": 409.741375
+          },
+          "speedup": 107.37223875895782
+        },
+        "predict": {
+          "median_ms": {
+            "mlxlearn": 0.093584,
+            "sklearn": 0.624417
+          },
+          "speedup": 6.672262352538896
+        }
+      },
+      "quality": {
+        "sklearn": {
+          "test_accuracy": 0.7850341796875,
+          "depth": 10,
+          "leaves": 384,
+          "backend": "sklearn"
+        },
+        "mlxlearn": {
+          "test_accuracy": 0.7850341796875,
+          "depth": 10,
+          "leaves": 384,
+          "backend": "cpu",
+          "solver": "presorted-native"
+        },
+        "prediction_agreement": 1.0,
+        "within_two_accuracy_points": true
+      }
+    }
+  ]
+}
