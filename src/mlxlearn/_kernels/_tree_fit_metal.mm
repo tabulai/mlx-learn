@@ -10,8 +10,10 @@
 #import <Metal/Metal.h>
 
 #include <cerrno>
+#include <condition_variable>
 #include <future>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <unistd.h>
 
@@ -70,6 +72,32 @@ id<MTLBinaryArchive> materialize_embedded_archive(id<MTLDevice> device, std::str
     desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
     return [device newBinaryArchiveWithDescriptor:desc error:nil];
 }
+
+id<MTLBinaryArchive> shared_embedded_archive(id<MTLDevice> device) {
+    struct ArchiveCache {
+        std::mutex mu;
+        id<MTLDevice> dev = nil;
+        id<MTLBinaryArchive> archive = nil;
+        bool attempted = false;
+    };
+    static auto* cache = new ArchiveCache();
+    std::lock_guard<std::mutex> lock(cache->mu);
+    if (cache->attempted && cache->dev == device) return cache->archive;
+    std::string archive_path;
+    struct UnlinkGuard {
+        std::string* path;
+        ~UnlinkGuard() {
+            if (path && !path->empty()) unlink(path->c_str());
+        }
+    } unlink_guard{&archive_path};
+    id<MTLBinaryArchive> archive = materialize_embedded_archive(device, archive_path);
+    if (!cache->attempted) {
+        cache->dev = device;
+        cache->archive = archive;
+        cache->attempted = true;
+    }
+    return archive;
+}
 #endif
 std::atomic<pid_t> metal_owner_process{0};
 }  // namespace
@@ -103,6 +131,35 @@ id<MTLLibrary> mlx_tree_library(id<MTLDevice> device, const char* source) {
     return library;
 }
 
+// Shared pipeline loader used by both continuous and histogram Metal paths.
+// Reuses the cached universal MTLBinaryArchive when attached to the embedded
+// library (unlinking the temporary 0600 archive file immediately after load),
+// falling back cleanly to JIT pipeline compilation when unavailable.
+id<MTLComputePipelineState> mlx_tree_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* name) {
+    NSError* error = nil;
+    auto fn = [library newFunctionWithName:name];
+    if (!fn) throw std::runtime_error("Metal tree kernel absent from library");
+    id<MTLComputePipelineState> state = nil;
+#ifdef MLX_TREE_EMBEDDED_LIBRARY
+    if (library == embedded_tree_library(device)) {
+        if (id<MTLBinaryArchive> archive = shared_embedded_archive(device)) {
+            MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+            desc.binaryArchives = @[archive];
+            state = [device newComputePipelineStateWithDescriptor:desc
+                                                          options:MTLPipelineOptionNone
+                                                       reflection:nil
+                                                            error:nil];
+        }
+    }
+#endif
+    if (!state) {
+        state = [device newComputePipelineStateWithFunction:fn error:&error];
+    }
+    if (!state) throw std::runtime_error(error.localizedDescription.UTF8String ?: "Metal tree pipeline unavailable");
+    return state;
+}
+
 namespace {
 using namespace mlx_tree;
 constexpr unsigned max_classes = 16;
@@ -111,7 +168,7 @@ constexpr int tg_max_size_bin = 28672;
 constexpr int tg_max_size_four = 16384;
 constexpr int tg_max_size_many = 6144;
 constexpr std::size_t tg_min_cols = 576u;
-constexpr int small_subtree_limit = 1024;
+constexpr int small_subtree_limit = 2048;
 constexpr int tiny_direct_limit = 16;
 constexpr int min_wave_size = 8;
 constexpr int max_wave_steps = 48;
@@ -121,10 +178,11 @@ constexpr int mini_bfs_min_child = 16;
 // Initial conservative GPU share on the first offloaded wave (absorbs cold GPU
 // DVFS wakeup behind CPU work); subsequent waves balance via exact throughput
 // feedback from cmd.GPUEndTime - cmd.GPUStartTime.
-constexpr double init_gpu_frac_bin = 0.48;
-constexpr double init_gpu_frac_mc = 0.55;
-constexpr double init_gpu_frac_mixed = 0.45;
-constexpr double gpu_launch_overhead_ms = 0.18;
+constexpr double init_gpu_frac_bin = 0.42;
+constexpr double init_gpu_frac_mc = 0.36;
+constexpr double init_gpu_frac_mixed = 0.30;
+constexpr double gpu_launch_overhead_ms = 0.22;
+constexpr double init_gpu_host_overhead_ms = 0.08;
 
 // Cap cached shared Metal workspaces across warm fits to eliminate repeated
 // page faults and GPU IOMMU page-table mapping/unmapping.
@@ -153,24 +211,8 @@ struct FitPipelines {
         return b == 0 ? @"frontier_tg_binary" : (b == 1 ? @"frontier_tg_four" : @"frontier_tg_other");
     }
 
-    id<MTLComputePipelineState> build_pipeline(NSString* name, id<MTLBinaryArchive> archive) const {
-        NSError* error = nil;
-        auto fn = [library newFunctionWithName:name];
-        if (!fn) throw std::runtime_error("Metal tree kernel absent from library");
-        id<MTLComputePipelineState> state = nil;
-        if (archive) {
-            MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-            desc.computeFunction = fn;
-            desc.binaryArchives = @[archive];
-            state = [device newComputePipelineStateWithDescriptor:desc
-                                                          options:MTLPipelineOptionNone
-                                                       reflection:nil
-                                                            error:nil];
-        }
-        if (!state) {
-            state = [device newComputePipelineStateWithFunction:fn error:&error];
-        }
-        if (!state) throw std::runtime_error(error.localizedDescription.UTF8String ?: "Metal tree pipeline unavailable");
+    id<MTLComputePipelineState> build_pipeline(NSString* name) const {
+        auto state = mlx_tree_pipeline(device, library, name);
         if (state.threadExecutionWidth != 32) throw std::runtime_error("unsupported Metal SIMD group width");
         return state;
     }
@@ -180,21 +222,12 @@ struct FitPipelines {
         if (!queue) throw std::runtime_error("Metal tree command queue unavailable");
         library = mlx_tree_library(device, tree_fit_msl);
 #ifdef MLX_TREE_EMBEDDED_LIBRARY
-        // When a universal binary archive is embedded, load all 6 pipelines in
-        // one ~1 ms pass while the temporary 0600 archive file exists, then unlink.
-        if (library == embedded_tree_library(device)) {
-            std::string archive_path;
-            struct UnlinkGuard {
-                std::string* path;
-                ~UnlinkGuard() {
-                    if (path && !path->empty()) unlink(path->c_str());
-                }
-            } unlink_guard{&archive_path};
-            if (id<MTLBinaryArchive> archive = materialize_embedded_archive(device, archive_path)) {
-                for (int b = 0; b < 3; ++b) {
-                    simd_cached[b] = build_pipeline(simd_name(b), archive);
-                    tg_cached[b] = build_pipeline(tg_name(b), archive);
-                }
+        // When a universal binary archive is embedded, pre-load all 6 pipelines
+        // in one ~1.8 ms pass using the shared cached MTLBinaryArchive.
+        if (library == embedded_tree_library(device) && shared_embedded_archive(device)) {
+            for (int b = 0; b < 3; ++b) {
+                simd_cached[b] = build_pipeline(simd_name(b));
+                tg_cached[b] = build_pipeline(tg_name(b));
             }
         }
 #endif
@@ -206,14 +239,14 @@ struct FitPipelines {
         const int b = bucket(classes);
         if (simd_cached[b]) return simd_cached[b];
         if (b == 0) {
-            static id<MTLComputePipelineState> p = build_pipeline(simd_name(0), nil);
+            static id<MTLComputePipelineState> p = build_pipeline(simd_name(0));
             return p;
         }
         if (b == 1) {
-            static id<MTLComputePipelineState> p = build_pipeline(simd_name(1), nil);
+            static id<MTLComputePipelineState> p = build_pipeline(simd_name(1));
             return p;
         }
-        static id<MTLComputePipelineState> p = build_pipeline(simd_name(2), nil);
+        static id<MTLComputePipelineState> p = build_pipeline(simd_name(2));
         return p;
     }
 
@@ -221,14 +254,14 @@ struct FitPipelines {
         const int b = bucket(classes);
         if (tg_cached[b]) return tg_cached[b];
         if (b == 0) {
-            static id<MTLComputePipelineState> p = build_pipeline(tg_name(0), nil);
+            static id<MTLComputePipelineState> p = build_pipeline(tg_name(0));
             return p;
         }
         if (b == 1) {
-            static id<MTLComputePipelineState> p = build_pipeline(tg_name(1), nil);
+            static id<MTLComputePipelineState> p = build_pipeline(tg_name(1));
             return p;
         }
-        static id<MTLComputePipelineState> p = build_pipeline(tg_name(2), nil);
+        static id<MTLComputePipelineState> p = build_pipeline(tg_name(2));
         return p;
     }
 };
@@ -332,6 +365,8 @@ class WorkspacePool {
     std::size_t total_bytes = 0;
 
 public:
+    WorkspacePool() { items.reserve(max_pool_entries); }
+
     std::unique_ptr<MetalWorkspace> acquire(id<MTLDevice> dev, std::size_t want_bank_bytes) {
         std::lock_guard<std::mutex> lock(mu);
         int best = -1;
@@ -363,17 +398,18 @@ public:
         return ws;
     }
 
-    void release(std::unique_ptr<MetalWorkspace> ws) {
+    void release(std::unique_ptr<MetalWorkspace> ws) noexcept {
         if (!ws || !ws->device) return;
         const std::size_t bytes = ws->approx_bytes();
         if (bytes == 0 || bytes > max_pool_bytes) return;
-        std::vector<std::unique_ptr<MetalWorkspace>> evicted;
+        std::unique_ptr<MetalWorkspace> evicted[max_pool_entries];
+        std::size_t n_evicted = 0;
         {
             std::lock_guard<std::mutex> lock(mu);
             while (!items.empty() &&
                    (items.size() >= max_pool_entries || total_bytes + bytes > max_pool_bytes)) {
                 total_bytes -= items.front()->approx_bytes();
-                evicted.push_back(std::move(items.front()));
+                evicted[n_evicted++] = std::move(items.front());
                 items.erase(items.begin());
             }
             total_bytes += bytes;
@@ -386,6 +422,160 @@ WorkspacePool& workspace_pool() {
     static auto* pool = new WorkspacePool();
     return *pool;
 }
+
+// Scoped spin-then-park worker pool for microsecond-scale column loops inside
+// DFS small subtrees where GCD dispatch_apply_f wakeup overhead (~10 us)
+// forces serial execution. At most one pool runs process-wide; concurrent fits
+// degrade safely to inline execution. All threads are joined before fit() exits.
+std::atomic<bool> micro_pool_busy{false};
+
+inline void cpu_pause() noexcept {
+#if defined(__aarch64__)
+    asm volatile("isb" ::: "memory");
+#elif defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
+class MicroPool {
+    static constexpr int spin_iters = 16384;
+
+    alignas(128) std::atomic<std::uint64_t> epoch{0};
+    void (*job_fn)(void*, int, int) noexcept = nullptr;
+    void* job_ctx = nullptr;
+    int job_count = 0;
+    int job_threads = 0;
+    bool stopping = false;
+
+    alignas(128) std::atomic<int> done{0};
+    alignas(128) std::atomic<int> sleepers{0};
+    std::mutex park_mu;
+    std::condition_variable park_cv;
+    std::vector<std::thread> threads;
+    int n_workers = 0;
+    bool owns_slot = false;
+    bool tried_start = false;
+
+    void worker_loop(int tid) noexcept {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+        mlx_radius::FpcrScope fpcr;
+        std::uint64_t seen = 0;
+        for (;;) {
+            bool ready = false;
+            for (int s = 0; s < spin_iters; ++s) {
+                if (epoch.load(std::memory_order_acquire) != seen) {
+                    ready = true;
+                    break;
+                }
+                cpu_pause();
+            }
+            if (!ready) {
+                sleepers.fetch_add(1, std::memory_order_seq_cst);
+                if (epoch.load(std::memory_order_seq_cst) == seen) {
+                    std::unique_lock<std::mutex> lk(park_mu);
+                    park_cv.wait(lk, [&] { return epoch.load(std::memory_order_acquire) != seen; });
+                }
+                sleepers.fetch_sub(1, std::memory_order_release);
+            }
+            seen = epoch.load(std::memory_order_acquire);
+            if (stopping) return;
+            const int active = job_threads;
+            if (tid < active) {
+                const int cnt = job_count;
+                const int b = int(std::int64_t(tid) * cnt / active);
+                const int e = int(std::int64_t(tid + 1) * cnt / active);
+                job_fn(job_ctx, b, e);
+            }
+            done.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+public:
+    MicroPool() = default;
+    MicroPool(const MicroPool&) = delete;
+    MicroPool& operator=(const MicroPool&) = delete;
+    ~MicroPool() { stop(); }
+
+    bool active() const noexcept { return n_workers > 0; }
+    int total_threads() const noexcept { return n_workers + 1; }
+
+    void ensure_started(int hw_workers) noexcept {
+        if (tried_start) return;
+        tried_start = true;
+        // Prefer P-cores on Apple Silicon (up to 12 P-cores on 16-core M4 Max)
+        // to avoid E-core stragglers on tight microsecond barriers.
+        const int target_total = std::min(hw_workers, hw_workers >= 16 ? 12 : (hw_workers >= 12 ? 10 : 8));
+        if (target_total < 2) return;
+        if (micro_pool_busy.exchange(true, std::memory_order_acq_rel)) return;
+        owns_slot = true;
+        const int want = target_total - 1;
+        try {
+            threads.reserve(std::size_t(want));
+            for (int t = 1; t <= want; ++t) {
+                threads.emplace_back([this, t]() noexcept { worker_loop(t); });
+            }
+            n_workers = want;
+        } catch (...) {
+            stop();
+        }
+    }
+
+    void stop() noexcept {
+        if (!threads.empty()) {
+            stopping = true;
+            done.store(0, std::memory_order_relaxed);
+            const std::uint64_t next_epoch = epoch.load(std::memory_order_relaxed) + 1;
+            epoch.store(next_epoch, std::memory_order_seq_cst);
+            if (sleepers.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(park_mu);
+                park_cv.notify_all();
+            }
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
+            threads.clear();
+        }
+        n_workers = 0;
+        stopping = false;
+        if (owns_slot) {
+            owns_slot = false;
+            micro_pool_busy.store(false, std::memory_order_release);
+        }
+    }
+
+    template <class Fn>
+    void run_range(int count, int max_threads, Fn&& fn) noexcept {
+        if (count <= 0) return;
+        const int use = std::min({count, n_workers + 1, std::max(1, max_threads)});
+        if (use <= 1) {
+            mlx_radius::FpcrScope fpcr;
+            fn(0, count);
+            return;
+        }
+        using F = std::remove_reference_t<Fn>;
+        job_ctx = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
+        job_fn = [](void* p, int b, int e) noexcept { (*static_cast<F*>(p))(b, e); };
+        job_count = count;
+        job_threads = use;
+        stopping = false;
+        done.store(0, std::memory_order_relaxed);
+        const std::uint64_t next_epoch = epoch.load(std::memory_order_relaxed) + 1;
+        epoch.store(next_epoch, std::memory_order_seq_cst);
+        if (sleepers.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(park_mu);
+            park_cv.notify_all();
+        }
+        {
+            mlx_radius::FpcrScope fpcr;
+            fn(0, int(std::int64_t(count) / use));
+        }
+        while (done.load(std::memory_order_acquire) != n_workers) {
+            cpu_pause();
+        }
+    }
+};
 
 class MetalTraining {
     FitPipelines* ps = nullptr;
@@ -491,17 +681,23 @@ class MetalTraining {
     std::vector<HostSlice> wv_host_slices;
     mutable std::vector<HostSlice> wv_slices;
     mutable std::vector<BatchRange> wv_batches;
+    mutable std::unique_ptr<std::atomic<std::uint64_t>[]> wv_bounds;
+    mutable std::size_t wv_bounds_cap = 0;
 
     // Online per-wave throughput estimates (entries/ms) for adaptive CPU/GPU balancing.
     double ema_cpu_rate = 0.0;
     double ema_simd_rate = 0.0;
     double ema_tg_rate = 0.0;
+    double ema_gpu_host_ms = init_gpu_host_overhead_ms;
 
     // Reusable zero-malloc arena for finish_small_subtree.
     std::vector<SmallTask> sub_stack;
     std::vector<Split> sub_cand_slab;
     std::vector<int> free_sub_cands;
     std::vector<Index> sub_local_labels;
+    int small_call_score = 0;
+    // Declared last among arena members so ~MicroPool() joins workers first.
+    mutable MicroPool micro_pool;
 
     int alloc_sub_cand() {
         if (!free_sub_cands.empty()) {
@@ -557,19 +753,20 @@ class MetalTraining {
     }
 
     void score_split_raw(Split& out, int size, const Index* total, std::int64_t squares,
-                         const Entry* entries, const Index* y_ptr) const noexcept {
+                         const Entry* entries, const Index* y_ptr,
+                         double* bound_io = nullptr) const noexcept {
         if (is_constant(entries, size)) {
             out = Split{};
             out.cut = -1;
         } else if (packing.enabled) {
             if (k == 2)
-                out = packed_binary_best_threshold(entries, size, total, min_leaf, packing.shift);
+                out = packed_binary_best_threshold_bounded(entries, size, total, min_leaf, packing.shift, bound_io);
             else
-                out = packed_best_threshold(entries, size, k, total, squares, min_leaf, packing.shift);
+                out = packed_best_threshold_bounded(entries, size, k, total, squares, min_leaf, packing.shift, bound_io);
         } else if (k == 2) {
-            out = binary_best_threshold(entries, size, y_ptr, total, min_leaf);
+            out = binary_best_threshold_bounded(entries, size, y_ptr, total, min_leaf, bound_io);
         } else {
-            out = divfree_best_threshold(entries, size, y_ptr, k, total, squares, min_leaf);
+            out = divfree_best_threshold_bounded(entries, size, y_ptr, k, total, squares, min_leaf, bound_io);
         }
     }
 
@@ -646,6 +843,42 @@ class MetalTraining {
         if (la && ra) partition_branchless(in, size, rptr, mask, ol, or_);
         else if (la) partition_branchless_single<true>(in, size, rptr, mask, ol);
         else if (ra) partition_branchless_single<false>(in, size, rptr, mask, or_);
+    }
+
+    // Exact order-preserving single-row deletion when a split peels off 1 leaf row.
+    // Avoids writing and randomly gathering from rptr[]. Safe for both packed and
+    // unpacked modes because Entry.row is unique and identical across all columns.
+    static void remove_one_entry(const Entry* __restrict in, int size,
+                                 Index drop_id, Entry* __restrict out) noexcept {
+        int pos = 0;
+        while (pos < size && in[pos].row != drop_id) ++pos;
+        if (pos > 0) std::memcpy(out, in, std::size_t(pos) * sizeof(Entry));
+        const int tail = size - pos - 1;
+        if (tail > 0) std::memcpy(out + pos, in + pos + 1, std::size_t(tail) * sizeof(Entry));
+    }
+
+    template <class Fn>
+    void dispatch_small_cols(int active, std::int64_t work, Fn&& fn) {
+        if (active <= 1) {
+            fn(0, active);
+            return;
+        }
+        if (micro_pool.active() && work >= 320) {
+            const int max_t = int(std::min<std::int64_t>(active, std::max<std::int64_t>(2, work / 64)));
+            micro_pool.run_range(active, max_t, fn);
+            return;
+        }
+        const double ns_per_entry = (k == 2) ? 2.5 : 5.0;
+        if (work >= 16384 && double(work) * ns_per_entry >= 50e3) {
+            const int chunks = int(std::clamp<std::int64_t>(work / 4096, 1, active));
+            parallel_for(std::size_t(chunks), workers, double(work) * ns_per_entry, [&](std::size_t chunk) {
+                const int jb = int(std::int64_t(chunk) * active / chunks);
+                const int je = int(std::int64_t(chunk + 1) * active / chunks);
+                fn(jb, je);
+            });
+            return;
+        }
+        fn(0, active);
     }
 
     id<MTLBuffer> buffer(std::size_t bytes, const void* init = nullptr) {
@@ -809,9 +1042,10 @@ class MetalTraining {
         return node;
     }
 
-    void score_feature(Task& task, int feature, const Entry* entries, const Index* y_ptr) const {
+    void score_feature(Task& task, int feature, const Entry* entries, const Index* y_ptr,
+                       double* bound_io = nullptr) const noexcept {
         score_split_raw(task.candidates[std::size_t(feature)], task.size, task.total.data(),
-                        task.squares, entries, y_ptr);
+                        task.squares, entries, y_ptr, bound_io);
     }
 
     // Stream-certify a single child side from parent `in` without touching dst
@@ -880,7 +1114,8 @@ class MetalTraining {
                                     const Index* __restrict y_ptr,
                                     int feature,
                                     Task& l, Entry* __restrict out_left, NoWriteScratch* l_nw,
-                                    Task& r, Entry* __restrict out_right, NoWriteScratch* r_nw) const {
+                                    Task& r, Entry* __restrict out_right, NoWriteScratch* r_nw,
+                                    double* l_bound = nullptr, double* r_bound = nullptr) const noexcept {
         const bool l_active = !l.candidates.empty();
         const bool r_active = !r.candidates.empty();
         const bool l_stream = l_active && l_nw && l_nw->enabled;
@@ -890,14 +1125,14 @@ class MetalTraining {
         if (!l_stream && !r_stream) {
             if (l_active && r_active) {
                 partition_branchless(in, parent_size, rptr, mask, out_left, out_right);
-                score_feature(l, feature, out_left, y_ptr);
-                score_feature(r, feature, out_right, y_ptr);
+                score_feature(l, feature, out_left, y_ptr, l_bound);
+                score_feature(r, feature, out_right, y_ptr, r_bound);
             } else if (l_active) {
                 partition_branchless_single<true>(in, parent_size, rptr, mask, out_left);
-                score_feature(l, feature, out_left, y_ptr);
+                score_feature(l, feature, out_left, y_ptr, l_bound);
             } else if (r_active) {
                 partition_branchless_single<false>(in, parent_size, rptr, mask, out_right);
-                score_feature(r, feature, out_right, y_ptr);
+                score_feature(r, feature, out_right, y_ptr, r_bound);
             }
             return;
         }
@@ -935,8 +1170,8 @@ class MetalTraining {
                     }
                 }
             }
-            if (write_l) score_feature(l, feature, out_left, y_ptr);
-            if (write_r) score_feature(r, feature, out_right, y_ptr);
+            if (write_l) score_feature(l, feature, out_left, y_ptr, l_bound);
+            if (write_r) score_feature(r, feature, out_right, y_ptr, r_bound);
         };
 
         auto dispatch_multi = [&](auto tag_maxk, auto tag_packed) {
@@ -1152,7 +1387,6 @@ class MetalTraining {
                 const bool attach_first = bytes > (std::size_t(1) << 28) ||
                     startup.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
                 PageBuffer first(nullptr, &std::free), second(nullptr, &std::free);
-                bool reused_banks = false;
                 if (attach_first) {
                     ps = startup.get();
                     if (!ps) throw NoDevice{};
@@ -1179,7 +1413,6 @@ class MetalTraining {
                         banks[1] = ws->banks[1];
                         first_bank = static_cast<Entry*>(banks[0].contents);
                         second_bank = static_cast<Entry*>(banks[1].contents);
-                        reused_banks = true;
                     } else {
                         ws->banks[0] = nil;
                         ws->banks[1] = nil;
@@ -1193,8 +1426,14 @@ class MetalTraining {
                 }
                 Entry* sorted = static_cast<Entry*>(attach_first ? banks[0].contents : first.get());
                 Entry* scratch = static_cast<Entry*>(attach_first ? banks[1].contents : second.get());
-                (void)reused_banks;
                 const Index* y_ptr = host_labels.data();
+                std::atomic<std::uint64_t> root_bound{mlx_radius::double_bits(-1.)};
+                auto score_root_col = [&](int feat, const Entry* col) noexcept {
+                    double b = atomic_load_double(root_bound);
+                    const double prev = b;
+                    score_feature(root, feat, col, y_ptr, &b);
+                    if (b > prev) atomic_max_double(root_bound, b);
+                };
 
                 if (n_bin == 0) {
                     if (d >= 32 && cont_entries >= (std::size_t(1) << 22)) {
@@ -1205,7 +1444,7 @@ class MetalTraining {
                                 sort_feature_values_packed(n, column, scratch + f * std::size_t(n),
                                                            y_ptr, packing,
                                                            [&](int row) { return column[row].value; });
-                                score_feature(root, int(f), column, y_ptr);
+                                score_root_col(int(f), column);
                             });
                     } else {
                         parallel_for(std::size_t(d), workers, double(cont_entries) * 25.,
@@ -1216,7 +1455,7 @@ class MetalTraining {
                                                            [&](int row) {
                                                                return x[std::size_t(row) * std::size_t(d) + f];
                                                            });
-                                score_feature(root, int(f), column, y_ptr);
+                                score_root_col(int(f), column);
                             });
                     }
                 } else {
@@ -1242,7 +1481,7 @@ class MetalTraining {
                                 sort_feature_values_packed(n, column, scratch + c * std::size_t(n),
                                                            y_ptr, packing,
                                                            [&](int row) { return column[row].value; });
-                                score_feature(root, c2f[c], column, y_ptr);
+                                score_root_col(c2f[c], column);
                             });
                     } else {
                         parallel_for(std::size_t(n_cont), workers, double(cont_entries) * 25.,
@@ -1254,7 +1493,7 @@ class MetalTraining {
                                                            [&](int row) {
                                                                return x[std::size_t(row) * std::size_t(d) + orig_f];
                                                            });
-                                score_feature(root, int(orig_f), column, y_ptr);
+                                score_root_col(int(orig_f), column);
                             });
                     }
                 }
@@ -1399,14 +1638,7 @@ class MetalTraining {
                           const std::vector<int>& gpu_job_ids,
                           const std::vector<ColTask>& simd_cols,
                           const std::vector<ColTask>& tg_cols,
-                          int cur_depth,
-                          id<MTLCommandBuffer> cmd) {
-        [cmd waitUntilCompleted];
-        if (cmd.status != MTLCommandBufferStatusCompleted) {
-            gpu_failed = true;
-            throw std::runtime_error(cmd.error.localizedDescription.UTF8String ?: "Metal tree frontier failed");
-        }
-
+                          int cur_depth) {
         const auto* scores = static_cast<const Float2*>(frontier_scores_buf.contents);
         const auto* best_cuts = static_cast<const BestCut*>(frontier_best_buf.contents);
         const auto* left_counts = static_cast<const std::uint32_t*>(frontier_counts_buf.contents);
@@ -1418,7 +1650,7 @@ class MetalTraining {
         const std::size_t km1 = std::size_t(std::max(1, k - 1));
 
         parallel_for(gpu_job_ids.size() * 2u, workers,
-                     double(simd_cols.size() + tg_cols.size()) * 16.,
+                     double(simd_cols.size() + tg_cols.size()) * 64.,
             [&](std::size_t item) {
                 auto& j = jobs[std::size_t(gpu_job_ids[item >> 1])];
                 const int side = int(item & 1u);
@@ -1522,8 +1754,19 @@ class MetalTraining {
         auto& batches = wv_batches;
         slices.clear();
         batches.clear();
-        const std::int64_t target = std::clamp<std::int64_t>(
-            std::int64_t(host_entries) / std::max(1, workers * 8), 8192, 131072);
+        const bool use_micro = [&]() {
+            if (host_entries < 512u || host_entries >= 262144u) return false;
+            if (!micro_pool.active() && cur_depth >= 12 && d >= 16 && workers >= 4 &&
+                host_entries < 163840u) {
+                micro_pool.ensure_started(workers);
+            }
+            return micro_pool.active();
+        }();
+        const std::int64_t target = use_micro
+            ? std::clamp<std::int64_t>(
+                  std::int64_t(host_entries) / std::max(1, micro_pool.total_threads()), 256, 8192)
+            : std::clamp<std::int64_t>(
+                  std::int64_t(host_entries) / std::max(1, workers * 8), 8192, 131072);
         for (const auto& rs : raw_slices) {
             const int len = rs.feat_end - rs.feat_begin;
             if (len <= 0) continue;
@@ -1551,30 +1794,69 @@ class MetalTraining {
         }
         if (bstart < int(slices.size())) batches.push_back({bstart, int(slices.size())});
 
-        parallel_for(batches.size(), workers, double(host_entries) * 5.,
-            [&](std::size_t bi) {
-                const auto& bt = batches[bi];
-                for (int si = bt.begin; si < bt.end; ++si) {
-                    const auto& sl = slices[std::size_t(si)];
-                    auto& j = jobs[std::size_t(sl.job_idx)];
-                    Task& l = plan[std::size_t(j.left_id)].task;
-                    Task& r = plan[std::size_t(j.right_id)].task;
-                    const Entry* p_src = src_bank + std::size_t(j.parent_begin) * std::size_t(col_stride);
-                    Entry* l_dst = dst_bank + std::size_t(j.parent_begin) * std::size_t(col_stride);
-                    Entry* r_dst = l_dst + std::size_t(col_stride) * std::size_t(l.size);
-                    NoWriteScratch* lnw = j.l_nw.enabled ? &j.l_nw : nullptr;
-                    NoWriteScratch* rnw = j.r_nw.enabled ? &j.r_nw : nullptr;
-                    for (int p = sl.feat_begin; p < sl.feat_end; ++p) {
-                        const int c = active_cont_pool[std::size_t(p)];
-                        const int orig_f = c2f ? c2f[c] : c;
-                        const Entry* in = p_src + std::size_t(c) * std::size_t(j.parent_size);
-                        Entry* ol = l_dst + std::size_t(c) * std::size_t(l.size);
-                        Entry* or_ = r_dst + std::size_t(c) * std::size_t(r.size);
-                        partition_and_score_column(in, j.parent_size, route_data, y_ptr,
-                                                   orig_f, l, ol, lnw, r, or_, rnw);
+        const bool use_atomic_bounds = (batches.size() > 1u);
+        if (use_atomic_bounds) {
+            const std::size_t need = jobs.size() * 2u;
+            if (wv_bounds_cap < need) {
+                const std::size_t cap = std::max(need, wv_bounds_cap * 2u);
+                wv_bounds.reset(new std::atomic<std::uint64_t>[cap]);
+                wv_bounds_cap = cap;
+            }
+            const std::uint64_t neg_one_bits = mlx_radius::double_bits(-1.);
+            for (const auto& rs : raw_slices) {
+                const std::size_t base = std::size_t(rs.job_idx) * 2u;
+                wv_bounds[base].store(neg_one_bits, std::memory_order_relaxed);
+                wv_bounds[base + 1u].store(neg_one_bits, std::memory_order_relaxed);
+            }
+        }
+        std::atomic<std::uint64_t>* bounds_ptr = use_atomic_bounds ? wv_bounds.get() : nullptr;
+
+        auto run_batch = [&](int bi) noexcept {
+            const auto& bt = batches[std::size_t(bi)];
+            for (int si = bt.begin; si < bt.end; ++si) {
+                const auto& sl = slices[std::size_t(si)];
+                auto& j = jobs[std::size_t(sl.job_idx)];
+                Task& l = plan[std::size_t(j.left_id)].task;
+                Task& r = plan[std::size_t(j.right_id)].task;
+                const Entry* p_src = src_bank + std::size_t(j.parent_begin) * std::size_t(col_stride);
+                Entry* l_dst = dst_bank + std::size_t(j.parent_begin) * std::size_t(col_stride);
+                Entry* r_dst = l_dst + std::size_t(col_stride) * std::size_t(l.size);
+                NoWriteScratch* lnw = j.l_nw.enabled ? &j.l_nw : nullptr;
+                NoWriteScratch* rnw = j.r_nw.enabled ? &j.r_nw : nullptr;
+                const bool sync_bounds = bounds_ptr && (sl.feat_end - sl.feat_begin < j.cont_len);
+                const std::size_t bidx = std::size_t(sl.job_idx) * 2u;
+                double l_bound = -1., r_bound = -1.;
+                for (int p = sl.feat_begin; p < sl.feat_end; ++p) {
+                    if (sync_bounds) {
+                        l_bound = std::max(l_bound, atomic_load_double(bounds_ptr[bidx]));
+                        r_bound = std::max(r_bound, atomic_load_double(bounds_ptr[bidx + 1u]));
+                    }
+                    const double prev_l = l_bound, prev_r = r_bound;
+                    const int c = active_cont_pool[std::size_t(p)];
+                    const int orig_f = c2f ? c2f[c] : c;
+                    const Entry* in = p_src + std::size_t(c) * std::size_t(j.parent_size);
+                    Entry* ol = l_dst + std::size_t(c) * std::size_t(l.size);
+                    Entry* or_ = r_dst + std::size_t(c) * std::size_t(r.size);
+                    partition_and_score_column(in, j.parent_size, route_data, y_ptr,
+                                               orig_f, l, ol, lnw, r, or_, rnw,
+                                               &l_bound, &r_bound);
+                    if (sync_bounds) {
+                        if (l_bound > prev_l) atomic_max_double(bounds_ptr[bidx], l_bound);
+                        if (r_bound > prev_r) atomic_max_double(bounds_ptr[bidx + 1u], r_bound);
                     }
                 }
+            }
+        };
+        if (use_micro && batches.size() > 1u) {
+            const int nb = int(batches.size());
+            const int max_t = int(std::min<std::int64_t>(nb, std::max<std::int64_t>(2, std::int64_t(host_entries) / 64)));
+            micro_pool.run_range(nb, max_t, [&](int bb, int be) noexcept {
+                for (int bi = bb; bi < be; ++bi) run_batch(bi);
             });
+        } else {
+            parallel_for(batches.size(), workers, double(host_entries) * 5.,
+                [&](std::size_t bi) { run_batch(int(bi)); });
+        }
     }
 
     // Heterogeneous parallel wave BFS over untied nodes. Called both from root
@@ -1862,9 +2144,13 @@ class MetalTraining {
                         const double net = double(total_work) - ema_cpu_rate * gpu_launch_overhead_ms;
                         if (net > 0.0) {
                             const double raw = net * est_gpu / (est_gpu + ema_cpu_rate);
-                            const double lo = double(total_work) * 0.15;
-                            const double hi = double(total_work) * 0.90;
-                            target_gpu = std::min(gpu_entries, std::size_t(std::clamp(raw, lo, hi)));
+                            // Only launch when CPU time saved (raw / ema_cpu_rate) exceeds
+                            // unoverlapped host-side submit + certify overhead.
+                            const double min_useful = ema_cpu_rate * ema_gpu_host_ms;
+                            if (raw > min_useful) {
+                                const double hi = double(total_work) * 0.85;
+                                target_gpu = std::min(gpu_entries, std::size_t(std::min(raw, hi)));
+                            }
                         }
                     } else {
                         target_gpu = std::min(gpu_entries, std::size_t(double(total_work) * init_frac));
@@ -1938,6 +2224,7 @@ class MetalTraining {
             };
             if (!simd_cols.empty() || !tg_cols.empty()) {
                 @autoreleasepool {
+                    const auto ts0 = std::chrono::steady_clock::now();
                     id<MTLCommandBuffer> cmd =
                         submit_frontier(plan, jobs, gpu_job_ids, simd_cols, tg_cols, cur_depth);
                     struct CmdGuard {
@@ -1963,8 +2250,13 @@ class MetalTraining {
                                 cmd.error.localizedDescription.UTF8String ?: "Metal tree frontier failed");
                         }
                         const auto tw1 = std::chrono::steady_clock::now();
+                        certify_frontier(plan, jobs, gpu_job_ids, simd_cols, tg_cols, cur_depth);
+                        const auto tf1 = std::chrono::steady_clock::now();
+                        const double sub_ms = std::chrono::duration<double, std::milli>(tc0 - ts0).count();
                         const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
                         const double wait_ms = std::chrono::duration<double, std::milli>(tw1 - tc1).count();
+                        const double cert_ms = std::chrono::duration<double, std::milli>(tf1 - tw1).count();
+                        ema_gpu_host_ms = 0.4 * ema_gpu_host_ms + 0.6 * std::clamp(sub_ms + cert_ms, 0.03, 1.5);
                         const std::size_t cpu_work = host_entries + bin_credit;
                         if (cpu_work >= 250000u && cpu_ms > 0.05) {
                             update_ema(ema_cpu_rate, double(cpu_work) / cpu_ms);
@@ -1978,10 +2270,10 @@ class MetalTraining {
                             : ghw_ms;
                         if (gpu_done >= 250000u && slope_ms > 0.05) {
                             double g_rate = double(gpu_done) / slope_ms;
-                            // When GPU finishes well before CPU, push the next wave's
+                            // When GPU finishes well before CPU, nudge the next wave's
                             // share upward so Apple GPU occupancy/DVFS can scale up.
                             if (wait_ms < 0.03 && cpu_ms > ghw_ms + gpu_launch_overhead_ms + 0.15) {
-                                g_rate *= 1.35;
+                                g_rate *= 1.15;
                             }
                             if (gpu_simd_entries * 5u >= gpu_done * 3u) update_ema(ema_simd_rate, g_rate);
                             else if (gpu_tg_entries * 5u >= gpu_done * 3u) update_ema(ema_tg_rate, g_rate);
@@ -1990,7 +2282,6 @@ class MetalTraining {
                                 update_ema(ema_tg_rate, g_rate);
                             }
                         }
-                        certify_frontier(plan, jobs, gpu_job_ids, simd_cols, tg_cols, cur_depth, cmd);
                     }
                 }
             } else {
@@ -2096,24 +2387,46 @@ class MetalTraining {
         const int active = d - known;
         const Index* y_ptr = host_labels.data();
         if (n_bin == 0) {
-            constexpr int entries_per_chunk = 8192;
             const auto work = std::int64_t(t.size) * active;
-            const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
             NoWriteScratch* lnw = l_nw.enabled ? &l_nw : nullptr;
             NoWriteScratch* rnw = r_nw.enabled ? &r_nw : nullptr;
-            parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
-                const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
-                const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
+            const int* ord_ptr = order.data() + known;
+            const std::uint64_t neg_one = mlx_radius::double_bits(-1.);
+            std::atomic<std::uint64_t> sb_l{neg_one}, sb_r{neg_one};
+            const bool sync_b = (active > 1) && (l.size >= 64 || r.size >= 64);
+            auto run_cols = [&](int begin, int end) noexcept {
+                double lb = -1., rb = -1.;
                 for (int j = begin; j < end; ++j) {
-                    const int feature = order[std::size_t(known + j)];
+                    if (sync_b) {
+                        lb = std::max(lb, atomic_load_double(sb_l));
+                        rb = std::max(rb, atomic_load_double(sb_r));
+                    }
+                    const double pl = lb, pr = rb;
+                    const int feature = ord_ptr[j];
                     const Entry* in = source + std::size_t(feature) * std::size_t(t.size);
                     Entry* ol = target + std::size_t(feature) * std::size_t(l.size);
                     Entry* or_ = target + std::size_t(col_stride) * std::size_t(l.size) +
                                  std::size_t(feature) * std::size_t(r.size);
                     partition_and_score_column(in, t.size, rptr, y_ptr, feature,
-                                               l, ol, lnw, r, or_, rnw);
+                                               l, ol, lnw, r, or_, rnw, &lb, &rb);
+                    if (sync_b) {
+                        if (lb > pl) atomic_max_double(sb_l, lb);
+                        if (rb > pr) atomic_max_double(sb_r, rb);
+                    }
                 }
-            });
+            };
+            if (micro_pool.active() && active > 1 && work >= 320 && work < 262144) {
+                const int max_t = int(std::min<std::int64_t>(active, std::max<std::int64_t>(2, work / 64)));
+                micro_pool.run_range(active, max_t, run_cols);
+            } else {
+                constexpr int entries_per_chunk = 8192;
+                const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
+                parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                    const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
+                    const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
+                    run_cols(begin, end);
+                });
+            }
         } else {
             if (n_cont > 0) {
                 std::vector<int> active_cont;
@@ -2124,15 +2437,24 @@ class MetalTraining {
                 }
                 const int ac = int(active_cont.size());
                 if (ac > 0) {
-                    constexpr int entries_per_chunk = 8192;
                     const auto work = std::int64_t(t.size) * ac;
-                    const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, ac));
                     NoWriteScratch* lnw = l_nw.enabled ? &l_nw : nullptr;
                     NoWriteScratch* rnw = r_nw.enabled ? &r_nw : nullptr;
-                    parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
-                        const int begin = int(chunk * std::size_t(ac) / std::size_t(chunks));
-                        const int end = int((chunk + 1) * std::size_t(ac) / std::size_t(chunks));
+                    if (!micro_pool.active() && ac >= 4 && workers >= 4 && work >= 512 && work < 262144) {
+                        small_call_score += (t.size >= 128) ? 4 : 1;
+                        if (small_call_score >= 16) micro_pool.ensure_started(workers);
+                    }
+                    const std::uint64_t neg_one = mlx_radius::double_bits(-1.);
+                    std::atomic<std::uint64_t> sb_l{neg_one}, sb_r{neg_one};
+                    const bool sync_b = (ac > 1) && (l.size >= 64 || r.size >= 64);
+                    auto run_cols = [&](int begin, int end) noexcept {
+                        double lb = -1., rb = -1.;
                         for (int j = begin; j < end; ++j) {
+                            if (sync_b) {
+                                lb = std::max(lb, atomic_load_double(sb_l));
+                                rb = std::max(rb, atomic_load_double(sb_r));
+                            }
+                            const double pl = lb, pr = rb;
                             const int feat = active_cont[std::size_t(j)];
                             const int c = bin_cols.feat_to_cont[std::size_t(feat)];
                             const Entry* in = source + std::size_t(c) * std::size_t(t.size);
@@ -2140,9 +2462,25 @@ class MetalTraining {
                             Entry* or_ = target + std::size_t(col_stride) * std::size_t(l.size) +
                                          std::size_t(c) * std::size_t(r.size);
                             partition_and_score_column(in, t.size, rptr, y_ptr, feat,
-                                                       l, ol, lnw, r, or_, rnw);
+                                                       l, ol, lnw, r, or_, rnw, &lb, &rb);
+                            if (sync_b) {
+                                if (lb > pl) atomic_max_double(sb_l, lb);
+                                if (rb > pr) atomic_max_double(sb_r, rb);
+                            }
                         }
-                    });
+                    };
+                    if (micro_pool.active() && ac > 1 && work >= 320 && work < 262144) {
+                        const int max_t = int(std::min<std::int64_t>(ac, std::max<std::int64_t>(2, work / 64)));
+                        micro_pool.run_range(ac, max_t, run_cols);
+                    } else {
+                        constexpr int entries_per_chunk = 8192;
+                        const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, ac));
+                        parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                            const int begin = int(chunk * std::size_t(ac) / std::size_t(chunks));
+                            const int end = int((chunk + 1) * std::size_t(ac) / std::size_t(chunks));
+                            run_cols(begin, end);
+                        });
+                    }
                 }
             }
             update_binary_children(t.bin_id, t.depth + 1, l, r, workers);
@@ -2163,6 +2501,10 @@ class MetalTraining {
     void finish_small_subtree(Task& root_sub, int root_node, int root_feat, int root_known,
                               const Split& root_split) {
         const int sz = root_sub.size;
+        if (!micro_pool.active() && d >= 16 && workers >= 4) {
+            small_call_score += (sz >= 128) ? 4 : 1;
+            if (small_call_score >= 16) micro_pool.ensure_started(workers);
+        }
         const int left = root_split.cut;
         const int right = sz - left;
         const Entry* src0 = ((root_sub.depth & 1) ? second_bank : first_bank) +
@@ -2232,50 +2574,112 @@ class MetalTraining {
                 Split* rc = ra ? (sub_cand_slab.data() + std::size_t(r0.cand_slot) * std::size_t(d)) : nullptr;
                 const int active = d - root_known;
                 const auto work = std::int64_t(sz) * active;
-                const double ns_per_entry = (k == 2) ? 2.5 : 5.0;
-                const int chunks = int(std::clamp<std::int64_t>(work / 4096, 1, active));
-                parallel_for(std::size_t(chunks), workers, double(work) * ns_per_entry, [&](std::size_t chunk) {
+                const int* ord_ptr = order.data() + root_known;
+                const std::uint64_t neg_one = mlx_radius::double_bits(-1.);
+                std::atomic<std::uint64_t> sb_l{neg_one}, sb_r{neg_one};
+                const bool sync_l = la && left >= 64 && active > 1;
+                const bool sync_r = ra && right >= 64 && active > 1;
+                dispatch_small_cols(active, work, [&](int jb, int je) noexcept {
                     constexpr int cap = 256;
                     Entry buf_l[cap], buf_r[cap];
-                    const int jb = int(std::int64_t(chunk) * active / chunks);
-                    const int je = int(std::int64_t(chunk + 1) * active / chunks);
+                    double lb = -1., rb = -1.;
                     for (int j = jb; j < je; ++j) {
-                        const int feat = order[std::size_t(root_known + j)];
+                        if (sync_l) lb = std::max(lb, atomic_load_double(sb_l));
+                        if (sync_r) rb = std::max(rb, atomic_load_double(sb_r));
+                        const double pl = lb, pr = rb;
+                        const int feat = ord_ptr[j];
                         const Entry* in = src0 + std::size_t(feat) * std::size_t(sz);
                         Entry* ol = dst0 + std::size_t(feat) * std::size_t(left);
                         Entry* or_ = dst0 + std::size_t(d) * std::size_t(left) +
                                      std::size_t(feat) * std::size_t(right);
                         int lp = 0, rp = 0;
-                        for (int i = 0; i < sz; i += cap) {
-                            const int cnt = std::min(cap, sz - i);
-                            int bl = 0, br = 0;
-                            for (int m = 0; m < cnt; ++m) {
-                                Entry e = in[i + m];
-                                const std::uint32_t raw = std::uint32_t(e.row);
-                                const Index lr = rmap[raw & row_mask];
-                                const unsigned g = unsigned(lr < left);
-                                e.row = static_cast<Index>((raw & label_mask) | std::uint32_t(lr));
-                                buf_l[bl] = e;
-                                buf_r[br] = e;
-                                bl += int(g);
-                                br += int(1u - g);
+                        if (la && ra) {
+                            for (int i = 0; i < sz; i += cap) {
+                                const int cnt = std::min(cap, sz - i);
+                                int bl = 0, br = 0;
+                                for (int m = 0; m < cnt; ++m) {
+                                    Entry e = in[i + m];
+                                    const std::uint32_t raw = std::uint32_t(e.row);
+                                    const Index lr = rmap[raw & row_mask];
+                                    const unsigned g = unsigned(lr < left);
+                                    e.row = static_cast<Index>((raw & label_mask) | std::uint32_t(lr));
+                                    buf_l[bl] = e;
+                                    buf_r[br] = e;
+                                    bl += int(g);
+                                    br += int(1u - g);
+                                }
+                                if (bl) {
+                                    std::memcpy(ol + lp, buf_l, std::size_t(bl) * sizeof(Entry));
+                                    lp += bl;
+                                }
+                                if (br) {
+                                    std::memcpy(or_ + rp, buf_r, std::size_t(br) * sizeof(Entry));
+                                    rp += br;
+                                }
                             }
-                            if (la && bl) {
-                                std::memcpy(ol + lp, buf_l, std::size_t(bl) * sizeof(Entry));
-                                lp += bl;
+                            score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y, &lb);
+                            score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y, &rb);
+                        } else if (la) {
+                            for (int i = 0; i < sz; i += cap) {
+                                const int cnt = std::min(cap, sz - i);
+                                int bl = 0;
+                                for (int m = 0; m < cnt; ++m) {
+                                    Entry e = in[i + m];
+                                    const std::uint32_t raw = std::uint32_t(e.row);
+                                    const Index lr = rmap[raw & row_mask];
+                                    const unsigned g = unsigned(lr < left);
+                                    e.row = static_cast<Index>((raw & label_mask) | std::uint32_t(lr));
+                                    buf_l[bl] = e;
+                                    bl += int(g);
+                                }
+                                if (bl) {
+                                    std::memcpy(ol + lp, buf_l, std::size_t(bl) * sizeof(Entry));
+                                    lp += bl;
+                                }
                             }
-                            if (ra && br) {
-                                std::memcpy(or_ + rp, buf_r, std::size_t(br) * sizeof(Entry));
-                                rp += br;
+                            score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y, &lb);
+                        } else {
+                            for (int i = 0; i < sz; i += cap) {
+                                const int cnt = std::min(cap, sz - i);
+                                int br = 0;
+                                for (int m = 0; m < cnt; ++m) {
+                                    Entry e = in[i + m];
+                                    const std::uint32_t raw = std::uint32_t(e.row);
+                                    const Index lr = rmap[raw & row_mask];
+                                    const unsigned g = unsigned(lr >= left);
+                                    e.row = static_cast<Index>((raw & label_mask) | std::uint32_t(lr));
+                                    buf_r[br] = e;
+                                    br += int(g);
+                                }
+                                if (br) {
+                                    std::memcpy(or_ + rp, buf_r, std::size_t(br) * sizeof(Entry));
+                                    rp += br;
+                                }
                             }
+                            score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y, &rb);
                         }
-                        if (la) score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y);
-                        if (ra) score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y);
+                        if (sync_l && lb > pl) atomic_max_double(sb_l, lb);
+                        if (sync_r && rb > pr) atomic_max_double(sb_r, rb);
                     }
                 });
             }
         } else {
-            if (count_left) {
+            const bool drop_one_root = (left == 1 || right == 1);
+            Index drop_root_id = 0;
+            if (drop_one_root) {
+                drop_root_id = (left == 1) ? chosen0[0].row : chosen0[sz - 1].row;
+                const std::uint32_t pid = std::uint32_t(drop_root_id);
+                const int lbl = packed ? int(pid >> shift) : host_labels[pid & row_mask];
+                if (left == 1) {
+                    l0.total[lbl] = 1;
+                    for (int c = 0; c < k; ++c) r0.total[c] = root_sub.total[std::size_t(c)];
+                    --r0.total[lbl];
+                } else {
+                    r0.total[lbl] = 1;
+                    for (int c = 0; c < k; ++c) l0.total[c] = root_sub.total[std::size_t(c)];
+                    --l0.total[lbl];
+                }
+            } else if (count_left) {
                 for (int i = 0; i < left; ++i) {
                     const std::uint32_t pid = std::uint32_t(chosen0[i].row);
                     const std::uint32_t gr = pid & row_mask;
@@ -2300,15 +2704,38 @@ class MetalTraining {
                 Split* lc = la ? (sub_cand_slab.data() + std::size_t(l0.cand_slot) * std::size_t(d)) : nullptr;
                 Split* rc = ra ? (sub_cand_slab.data() + std::size_t(r0.cand_slot) * std::size_t(d)) : nullptr;
                 const int active = d - root_known;
-                for (int j = 0; j < active; ++j) {
-                    const int feat = order[std::size_t(root_known + j)];
-                    const Entry* in = src0 + std::size_t(feat) * std::size_t(sz);
-                    Entry* ol = dst0 + std::size_t(feat) * std::size_t(left);
-                    Entry* or_ = dst0 + std::size_t(d) * std::size_t(left) +
-                                 std::size_t(feat) * std::size_t(right);
-                    partition_small_entries(in, sz, rptr, row_mask, la, ol, ra, or_);
-                    if (la) score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y);
-                    if (ra) score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y);
+                const int* ord_ptr = order.data() + root_known;
+                const auto work = std::int64_t(sz) * active;
+                if (drop_one_root) {
+                    dispatch_small_cols(active, work, [&](int jb, int je) noexcept {
+                        for (int j = jb; j < je; ++j) {
+                            const int feat = ord_ptr[j];
+                            const Entry* in = src0 + std::size_t(feat) * std::size_t(sz);
+                            if (la) {
+                                Entry* ol = dst0 + std::size_t(feat) * std::size_t(left);
+                                remove_one_entry(in, sz, drop_root_id, ol);
+                                score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y);
+                            } else {
+                                Entry* or_ = dst0 + std::size_t(d) * std::size_t(left) +
+                                             std::size_t(feat) * std::size_t(right);
+                                remove_one_entry(in, sz, drop_root_id, or_);
+                                score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y);
+                            }
+                        }
+                    });
+                } else {
+                    dispatch_small_cols(active, work, [&](int jb, int je) noexcept {
+                        for (int j = jb; j < je; ++j) {
+                            const int feat = ord_ptr[j];
+                            const Entry* in = src0 + std::size_t(feat) * std::size_t(sz);
+                            Entry* ol = dst0 + std::size_t(feat) * std::size_t(left);
+                            Entry* or_ = dst0 + std::size_t(d) * std::size_t(left) +
+                                         std::size_t(feat) * std::size_t(right);
+                            partition_small_entries(in, sz, rptr, row_mask, la, ol, ra, or_);
+                            if (la) score_split_raw(lc[feat], left, l0.total, l0.squares, ol, sub_y);
+                            if (ra) score_split_raw(rc[feat], right, r0.total, r0.squares, or_, sub_y);
+                        }
+                    });
                 }
             }
         }
@@ -2348,7 +2775,22 @@ class MetalTraining {
 
             SmallTask l{t.begin, lsz, t.depth + 1, known, node, true, -1, 0, {}};
             SmallTask r{t.begin + lsz, rsz, t.depth + 1, known, node, false, -1, 0, {}};
-            if (lsz <= rsz) {
+            const bool drop_one = (lsz == 1 || rsz == 1);
+            Index drop_id = 0;
+            if (drop_one) {
+                drop_id = (lsz == 1) ? chosen[0].row : chosen[t.size - 1].row;
+                const std::uint32_t pid = std::uint32_t(drop_id);
+                const int lbl = packed ? int(pid >> shift) : sub_y[pid & row_mask];
+                if (lsz == 1) {
+                    l.total[lbl] = 1;
+                    for (int c = 0; c < k; ++c) r.total[c] = t.total[c];
+                    --r.total[lbl];
+                } else {
+                    r.total[lbl] = 1;
+                    for (int c = 0; c < k; ++c) l.total[c] = t.total[c];
+                    --l.total[lbl];
+                }
+            } else if (lsz <= rsz) {
                 for (int i = 0; i < lsz; ++i) {
                     const std::uint32_t pid = std::uint32_t(chosen[i].row);
                     const std::uint32_t row = pid & row_mask;
@@ -2374,35 +2816,55 @@ class MetalTraining {
                 Split* lc = la ? (sub_cand_slab.data() + std::size_t(l.cand_slot) * std::size_t(d)) : nullptr;
                 Split* rc = ra ? (sub_cand_slab.data() + std::size_t(r.cand_slot) * std::size_t(d)) : nullptr;
                 const int active = d - known;
+                const int* ord_ptr = order.data() + known;
                 const auto work = std::int64_t(t.size) * active;
-                const double ns_per_entry = (k == 2) ? 2.5 : 5.0;
-                if (work >= 16384 && double(work) * ns_per_entry >= 50e3 && active > 1) {
-                    const int chunks = int(std::clamp<std::int64_t>(work / 4096, 1, active));
-                    parallel_for(std::size_t(chunks), workers, double(work) * ns_per_entry, [&](std::size_t chunk) {
-                        const int jb = int(std::int64_t(chunk) * active / chunks);
-                        const int je = int(std::int64_t(chunk + 1) * active / chunks);
+                const std::uint64_t neg_one = mlx_radius::double_bits(-1.);
+                std::atomic<std::uint64_t> sb_l{neg_one}, sb_r{neg_one};
+                const bool sync_l = la && lsz >= 64 && active > 1;
+                const bool sync_r = ra && rsz >= 64 && active > 1;
+                if (drop_one) {
+                    dispatch_small_cols(active, work, [&](int jb, int je) noexcept {
+                        double lb = -1., rb = -1.;
                         for (int j = jb; j < je; ++j) {
-                            const int feat = order[std::size_t(known + j)];
+                            const int feat = ord_ptr[j];
+                            const Entry* in = source + std::size_t(feat) * std::size_t(t.size);
+                            if (la) {
+                                if (sync_l) lb = std::max(lb, atomic_load_double(sb_l));
+                                const double pl = lb;
+                                Entry* ol = target + std::size_t(feat) * std::size_t(lsz);
+                                remove_one_entry(in, t.size, drop_id, ol);
+                                score_split_raw(lc[feat], lsz, l.total, l.squares, ol, sub_y, &lb);
+                                if (sync_l && lb > pl) atomic_max_double(sb_l, lb);
+                            } else {
+                                if (sync_r) rb = std::max(rb, atomic_load_double(sb_r));
+                                const double pr = rb;
+                                Entry* or_ = target + std::size_t(d) * std::size_t(lsz) +
+                                             std::size_t(feat) * std::size_t(rsz);
+                                remove_one_entry(in, t.size, drop_id, or_);
+                                score_split_raw(rc[feat], rsz, r.total, r.squares, or_, sub_y, &rb);
+                                if (sync_r && rb > pr) atomic_max_double(sb_r, rb);
+                            }
+                        }
+                    });
+                } else {
+                    dispatch_small_cols(active, work, [&](int jb, int je) noexcept {
+                        double lb = -1., rb = -1.;
+                        for (int j = jb; j < je; ++j) {
+                            if (sync_l) lb = std::max(lb, atomic_load_double(sb_l));
+                            if (sync_r) rb = std::max(rb, atomic_load_double(sb_r));
+                            const double pl = lb, pr = rb;
+                            const int feat = ord_ptr[j];
                             const Entry* in = source + std::size_t(feat) * std::size_t(t.size);
                             Entry* ol = target + std::size_t(feat) * std::size_t(lsz);
                             Entry* or_ = target + std::size_t(d) * std::size_t(lsz) +
                                          std::size_t(feat) * std::size_t(rsz);
                             partition_small_entries(in, t.size, rptr, row_mask, la, ol, ra, or_);
-                            if (la) score_split_raw(lc[feat], lsz, l.total, l.squares, ol, sub_y);
-                            if (ra) score_split_raw(rc[feat], rsz, r.total, r.squares, or_, sub_y);
+                            if (la) score_split_raw(lc[feat], lsz, l.total, l.squares, ol, sub_y, &lb);
+                            if (ra) score_split_raw(rc[feat], rsz, r.total, r.squares, or_, sub_y, &rb);
+                            if (sync_l && lb > pl) atomic_max_double(sb_l, lb);
+                            if (sync_r && rb > pr) atomic_max_double(sb_r, rb);
                         }
                     });
-                } else {
-                    for (int j = 0; j < active; ++j) {
-                        const int feat = order[std::size_t(known + j)];
-                        const Entry* in = source + std::size_t(feat) * std::size_t(t.size);
-                        Entry* ol = target + std::size_t(feat) * std::size_t(lsz);
-                        Entry* or_ = target + std::size_t(d) * std::size_t(lsz) +
-                                     std::size_t(feat) * std::size_t(rsz);
-                        partition_small_entries(in, t.size, rptr, row_mask, la, ol, ra, or_);
-                        if (la) score_split_raw(lc[feat], lsz, l.total, l.squares, ol, sub_y);
-                        if (ra) score_split_raw(rc[feat], rsz, r.total, r.squares, or_, sub_y);
-                    }
                 }
             }
             sub_stack.push_back(r);

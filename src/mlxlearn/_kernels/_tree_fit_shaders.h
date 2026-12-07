@@ -95,19 +95,20 @@ struct SimdShared {
     uint savedR[4][(K > 2u) ? (K - 1u) : 1u];
 };
 
-template <uint K>
+template <uint K, bool Full>
 inline void simd_flush_one(thread SimdSideState& st,
                            thread uint* carry,
                            threadgroup float* vals,
                            threadgroup uchar* labs,
                            threadgroup uint* saved,
                            device const uint* total,
-                           uint t0_reg,
+                           thread const uint* tot_reg,
                            uint n, uint k, uint minleaf,
                            uint cnt, uint lane, uint below) {
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (st.prefix == 0u) st.first_v = vals[0];
-    const bool ok = lane < cnt;
+    const uint eff_cnt = Full ? 32u : cnt;
+    const bool ok = Full ? true : (lane < eff_cnt);
     const float v_cur = ok ? vals[lane] : 0.f;
     const float v_prev = (lane == 0u) ? st.prev_v : vals[lane - 1u];
     const uint l_cur = ok ? uint(labs[lane]) : k;
@@ -119,7 +120,7 @@ inline void simd_flush_one(thread SimdSideState& st,
         const uint l0 = carry[0] + popcount(votes0 & below);
         carry[0] += popcount(votes0);
         if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
-            const float fd = float(as_type<int>(n * l0 - cut * t0_reg));
+            const float fd = float(as_type<int>(n * l0 - cut * tot_reg[0]));
             s = (fd * fd) / (float(cut) * float(n - cut));
         }
         const float fmax = simd_max(s);
@@ -150,7 +151,8 @@ inline void simd_flush_one(thread SimdSideState& st,
                 carry[c] += popcount(votes);
             }
             remain -= lc;
-            const float fd = float(as_type<int>(n * lc - cut * total[c]));
+            const uint tc = (K <= 4u) ? tot_reg[c] : total[c];
+            const float fd = float(as_type<int>(n * lc - cut * tc));
             sum_d2 = fma(fd, fd, sum_d2);
         }
         if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
@@ -176,16 +178,20 @@ inline void simd_flush_one(thread SimdSideState& st,
         }
     }
 
-    st.prev_v = vals[cnt - 1u];
-    st.prefix += cnt;
-    const uint rem = st.buf_n - cnt;
-    st.buf_n = rem;
-    if (rem > 0u) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < rem) {
-            vals[lane] = vals[32u + lane];
-            labs[lane] = labs[32u + lane];
+    st.prev_v = vals[eff_cnt - 1u];
+    st.prefix += eff_cnt;
+    if (Full) {
+        const uint rem = st.buf_n - 32u;
+        st.buf_n = rem;
+        if (rem > 0u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < rem) {
+                vals[lane] = vals[32u + lane];
+                labs[lane] = labs[32u + lane];
+            }
         }
+    } else {
+        st.buf_n = 0u;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -240,8 +246,20 @@ inline void frontier_simd_impl(device const Entry* src,
     const uint minleaf = cfg.minleaf;
     const bool packed = cfg.shift < 32u;
     const uint below = (1u << lane) - 1u;
-    const uint t0L = fam.totalL[0];
-    const uint t0R = fam.totalR[0];
+    constexpr uint TR = (K <= 4u) ? K : 1u;
+    uint totL[TR] = {};
+    uint totR[TR] = {};
+    if (K == 2u) {
+        totL[0] = fam.totalL[0];
+        totR[0] = fam.totalR[0];
+    } else if (K <= 4u) {
+        for (uint c = 0u; c < K; ++c) {
+            if (c < k) {
+                totL[c] = fam.totalL[c];
+                totR[c] = fam.totalR[c];
+            }
+        }
+    }
 
     device const Entry* in = src + ulong(fam.base) + ulong(task.slot) * size;
     device Entry* dstL = dst + ulong(fam.base) + ulong(task.slot) * left_n;
@@ -294,23 +312,28 @@ inline void frontier_simd_impl(device const Entry* src,
         }
         woffL += nl;
         woffR += nr;
-        const bool last = (at + 32u >= size);
         if (activeL) {
             stL.buf_n += nl;
-            while (stL.buf_n >= 32u || (last && stL.buf_n > 0u)) {
-                const uint cnt = min(stL.buf_n, 32u);
-                simd_flush_one<K>(stL, carryL, vL, lL, sh.savedL[simd], fam.totalL, t0L,
-                                  left_n, k, minleaf, cnt, lane, below);
+            if (stL.buf_n >= 32u) {
+                simd_flush_one<K, true>(stL, carryL, vL, lL, sh.savedL[simd], fam.totalL, totL,
+                                        left_n, k, minleaf, 32u, lane, below);
             }
         }
         if (activeR) {
             stR.buf_n += nr;
-            while (stR.buf_n >= 32u || (last && stR.buf_n > 0u)) {
-                const uint cnt = min(stR.buf_n, 32u);
-                simd_flush_one<K>(stR, carryR, vR, lR, sh.savedR[simd], fam.totalR, t0R,
-                                  right_n, k, minleaf, cnt, lane, below);
+            if (stR.buf_n >= 32u) {
+                simd_flush_one<K, true>(stR, carryR, vR, lR, sh.savedR[simd], fam.totalR, totR,
+                                        right_n, k, minleaf, 32u, lane, below);
             }
         }
+    }
+    if (activeL && stL.buf_n > 0u) {
+        simd_flush_one<K, false>(stL, carryL, vL, lL, sh.savedL[simd], fam.totalL, totL,
+                                 left_n, k, minleaf, stL.buf_n, lane, below);
+    }
+    if (activeR && stR.buf_n > 0u) {
+        simd_flush_one<K, false>(stR, carryR, vR, lR, sh.savedR[simd], fam.totalR, totR,
+                                 right_n, k, minleaf, stR.buf_n, lane, below);
     }
 
     if (!lane) {
@@ -359,7 +382,7 @@ struct TgShared {
     uint savedR[(K > 2u) ? (K - 1u) : 1u];
 };
 
-template <uint K>
+template <uint K, bool Full>
 inline void tg_flush_one(thread TgSideState& st,
                          thread uint* carry,
                          threadgroup float* vals,
@@ -371,12 +394,13 @@ inline void tg_flush_one(thread TgSideState& st,
                          threadgroup TgWinner& winner,
                          threadgroup uint* saved,
                          device const uint* total,
-                         uint t0_reg,
+                         thread const uint* tot_reg,
                          uint n, uint k, uint minleaf,
                          uint cnt, uint tid, uint simd, uint lane, uint below) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (st.prefix == 0u) st.first_v = vals[0];
-    const bool ok = tid < cnt;
+    const uint eff_cnt = Full ? 128u : cnt;
+    const bool ok = Full ? true : (tid < eff_cnt);
     const float v_cur = ok ? vals[tid] : 0.f;
     const float v_prev = (tid == 0u) ? st.prev_v : vals[tid - 1u];
     const uint l_cur = ok ? uint(labs[tid]) : k;
@@ -392,7 +416,7 @@ inline void tg_flush_one(thread TgSideState& st,
         const uint l0 = carry[0] + sg_pre + popcount(votes0 & below);
         carry[0] += c0 + c1 + c2 + c3;
         if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
-            const float fd = centered_diff(n, l0, cut, t0_reg);
+            const float fd = centered_diff(n, l0, cut, tot_reg[0]);
             s = (fd * fd) / (float(cut) * float(n - cut));
         }
         const float sm1 = simd_max(s);
@@ -443,7 +467,8 @@ inline void tg_flush_one(thread TgSideState& st,
                 carry[c] += c0 + c1 + c2 + c3;
             }
             remain -= lc;
-            const float fd = centered_diff(n, lc, cut, total[c]);
+            const uint tc = (K <= 4u) ? tot_reg[c] : total[c];
+            const float fd = centered_diff(n, lc, cut, tc);
             sum_d2 = fma(fd, fd, sum_d2);
         }
         if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
@@ -488,16 +513,20 @@ inline void tg_flush_one(thread TgSideState& st,
         }
     }
 
-    st.prev_v = vals[cnt - 1u];
-    st.prefix += cnt;
-    const uint rem = st.buf_n - cnt;
-    st.buf_n = rem;
-    if (rem > 0u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < rem) {
-            vals[tid] = vals[128u + tid];
-            labs[tid] = labs[128u + tid];
+    st.prev_v = vals[eff_cnt - 1u];
+    st.prefix += eff_cnt;
+    if (Full) {
+        const uint rem = st.buf_n - 128u;
+        st.buf_n = rem;
+        if (rem > 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < rem) {
+                vals[tid] = vals[128u + tid];
+                labs[tid] = labs[128u + tid];
+            }
         }
+    } else {
+        st.buf_n = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -552,8 +581,20 @@ inline void frontier_tg_impl(device const Entry* src,
     const uint minleaf = cfg.minleaf;
     const bool packed = cfg.shift < 32u;
     const uint below = (1u << lane) - 1u;
-    const uint t0L = fam.totalL[0];
-    const uint t0R = fam.totalR[0];
+    constexpr uint TR = (K <= 4u) ? K : 1u;
+    uint totL[TR] = {};
+    uint totR[TR] = {};
+    if (K == 2u) {
+        totL[0] = fam.totalL[0];
+        totR[0] = fam.totalR[0];
+    } else if (K <= 4u) {
+        for (uint c = 0u; c < K; ++c) {
+            if (c < k) {
+                totL[c] = fam.totalL[c];
+                totR[c] = fam.totalR[c];
+            }
+        }
+    }
 
     device const Entry* in = src + ulong(fam.base) + ulong(task.slot) * size;
     device Entry* dstL = dst + ulong(fam.base) + ulong(task.slot) * left_n;
@@ -610,29 +651,36 @@ inline void frontier_tg_impl(device const Entry* src,
         }
         woffL += tot_nl;
         woffR += tot_nr;
-        const bool last = (at + 128u >= size);
         bool flushed = false;
         if (activeL) {
             stL.buf_n += tot_nl;
-            while (stL.buf_n >= 128u || (last && stL.buf_n > 0u)) {
-                const uint cnt = min(stL.buf_n, 128u);
-                tg_flush_one<K>(stL, carryL, sh.valL, sh.labL, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
-                                sh.winL, sh.savedL, fam.totalL, t0L, left_n, k, minleaf,
-                                cnt, tid, simd, lane, below);
+            if (stL.buf_n >= 128u) {
+                tg_flush_one<K, true>(stL, carryL, sh.valL, sh.labL, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
+                                      sh.winL, sh.savedL, fam.totalL, totL, left_n, k, minleaf,
+                                      128u, tid, simd, lane, below);
                 flushed = true;
             }
         }
         if (activeR) {
             stR.buf_n += tot_nr;
-            while (stR.buf_n >= 128u || (last && stR.buf_n > 0u)) {
-                const uint cnt = min(stR.buf_n, 128u);
-                tg_flush_one<K>(stR, carryR, sh.valR, sh.labR, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
-                                sh.winR, sh.savedR, fam.totalR, t0R, right_n, k, minleaf,
-                                cnt, tid, simd, lane, below);
+            if (stR.buf_n >= 128u) {
+                tg_flush_one<K, true>(stR, carryR, sh.valR, sh.labR, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
+                                      sh.winR, sh.savedR, fam.totalR, totR, right_n, k, minleaf,
+                                      128u, tid, simd, lane, below);
                 flushed = true;
             }
         }
         if (!flushed) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (activeL && stL.buf_n > 0u) {
+        tg_flush_one<K, false>(stL, carryL, sh.valL, sh.labL, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
+                               sh.winL, sh.savedL, fam.totalL, totL, left_n, k, minleaf,
+                               stL.buf_n, tid, simd, lane, below);
+    }
+    if (activeR && stR.buf_n > 0u) {
+        tg_flush_one<K, false>(stR, carryR, sh.valR, sh.labR, sh.sg_counts, sh.sg_b1, sh.sg_b2, sh.sg_wl,
+                               sh.winR, sh.savedR, fam.totalR, totR, right_n, k, minleaf,
+                               stR.buf_n, tid, simd, lane, below);
     }
 
     if (!tid) {
