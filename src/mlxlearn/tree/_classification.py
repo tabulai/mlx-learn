@@ -27,7 +27,14 @@ from .._common.rng import resolve_seed
 from .._common.validation import check_sample_weight
 from ..exceptions import DeviceError, UnsupportedInputError, UnsupportedParameterError
 from ._fit_policy import intermediate_choice
-from ._structure import NODE_DTYPE, Tree, native_fit, native_predict
+from ._structure import (
+    NODE_DTYPE,
+    Tree,
+    native_encode_labels,
+    native_fit,
+    native_predict,
+    native_prepare_query,
+)
 
 
 def _sample_limit(value, n_samples):
@@ -122,6 +129,19 @@ def _fit_uniform(args, device):
     if use_histogram:
         metal = _metal_module("_tree_fit_metal", explicit)
         if metal is not None:
+            hist_ready = getattr(metal, "hist_ready", None)
+            prepare_hist = getattr(metal, "prepare_hist", None)
+            if (
+                not explicit
+                and hist_ready is not None
+                and not hist_ready()
+                and X.size * min(depth, 16) < 2**27
+            ):
+                if prepare_hist is not None and not prepare_hist():
+                    reason = "device-unavailable"
+                else:
+                    reason = "preparing-metal"
+                return native_fit(*args), "presorted-native", "cpu", reason, {}
             tree = metal.fit_hist(*args, bins)
             if tree is not None:
                 return tree, "metal-histogram", "mlx", reason, {}
@@ -176,6 +196,7 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
         """Build the tree on dense features and a one-dimensional class target."""
         self._clear_backend()
         self.__dict__.pop("_metal_plan", None)
+        self.__dict__.pop("_cpu_plan", None)
         if hasattr(self, "tree_"):
             del self.tree_
         self._validate_params()
@@ -196,17 +217,52 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
         # Native presort checks each coordinate as it loads it. All other fits
         # keep sklearn's finite check, including the weighted NumPy splitter.
         native_checks_X = native_fit is not None and sample_weight is None and self.class_weight is None
-        X, y = validate_data(
-            self, X, y, dtype=np.float32, order="C", accept_sparse=False,
-            ensure_all_finite=not native_checks_X,
-        )
-        X = np.require(X, requirements=["A", "C"])
-        # validate_data already produced a nonempty 1-D target. Integer,
-        # boolean and Unicode vectors are always discrete classification labels.
+        if (
+            native_checks_X
+            and type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] > 0
+            and X.shape[1] > 0
+            and X.dtype == np.float32
+            and X.flags.c_contiguous
+            and X.flags.aligned
+            and type(y) is np.ndarray
+            and y.ndim == 1
+            and y.shape[0] == X.shape[0]
+            and y.dtype.kind in "biu"
+            and y.flags.c_contiguous
+            and y.flags.aligned
+        ):
+            self.n_features_in_ = X.shape[1]
+            self.__dict__.pop("feature_names_in_", None)
+        else:
+            X, y = validate_data(
+                self, X, y, dtype=np.float32, order="C", accept_sparse=False,
+                ensure_all_finite=not native_checks_X,
+            )
+            X = np.require(X, requirements=["A", "C"])
+        # Both paths produce a nonempty 1-D target. Integer, boolean and
+        # Unicode vectors are always discrete classification labels.
         discrete = y.dtype.kind in "biuU"
         if not discrete:
             check_classification_targets(y)
-        classes, codes = np.unique(y, return_inverse=True)
+        encoded = None
+        if (
+            native_encode_labels is not None
+            and type(y) is np.ndarray
+            and y.ndim == 1
+            and y.dtype.kind in "biu"
+            and y.dtype.isnative
+            and y.flags.c_contiguous
+            and y.flags.aligned
+        ):
+            encoded = native_encode_labels(y)
+        if encoded is not None:
+            raw_classes, raw_codes, _ = encoded
+            classes = np.frombuffer(raw_classes, dtype=y.dtype).copy()
+            codes = np.frombuffer(raw_codes, dtype=np.int32)
+        else:
+            classes, codes = np.unique(y, return_inverse=True)
         if discrete and classes.size * 2 > y.size:
             # Keep the installed sklearn version's high-cardinality warning.
             check_classification_targets(y)
@@ -300,6 +356,7 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
     def __getstate__(self):
         state = dict(super().__getstate__())
         state.pop("_metal_plan", None)
+        state.pop("_cpu_plan", None)
         return state
 
     def _traverse_metal(self, X, check_input, operation, labels, payload):
@@ -348,7 +405,20 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
         ):
             if X.dtype not in (np.float32, np.float64) or not (X.flags.c_contiguous and X.flags.aligned):
                 X = np.require(X, dtype=np.float32, requirements=["C", "A"])
-            raw = native_predict(X, self.tree_._packed, payload, check_input, X.dtype == np.float64)
+            plan = None
+            if native_prepare_query is not None:
+                node_count = self.tree_.node_count
+                if node_count >= 16:
+                    plan = getattr(self, "_cpu_plan", None)
+                    if plan is None and (len(X) >= 64 or node_count <= 2 * len(X)):
+                        values = self._node_labels if isinstance(self._node_labels, bytes) else None
+                        plan = native_prepare_query(self.tree_._packed, values, self.n_features_in_)
+                        if plan is not None:
+                            self._cpu_plan = plan
+            if plan is not None:
+                raw = native_predict(X, self.tree_._packed, payload, check_input, X.dtype == np.float64, plan)
+            else:
+                raw = native_predict(X, self.tree_._packed, payload, check_input, X.dtype == np.float64)
             if raw is not None:
                 self._note_cpu_query(operation, X.shape)
                 if payload is not None:

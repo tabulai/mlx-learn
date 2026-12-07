@@ -15,12 +15,16 @@ except ModuleNotFoundError as exc:
 
 if native_apply is None:
     native_predict = None
+    native_encode_labels = None
+    native_prepare_query = None
     host_cpu_ticks = None
 else:
     from .._kernels import _tree_cpu_native
 
     # Editable source installs can still have the previous extension loaded.
     native_predict = getattr(_tree_cpu_native, "predict", None)
+    native_encode_labels = getattr(_tree_cpu_native, "encode_labels", None)
+    native_prepare_query = getattr(_tree_cpu_native, "prepare_query", None)
     host_cpu_ticks = getattr(_tree_cpu_native, "host_cpu_ticks", None)
 
 NODE_DTYPE = np.dtype([

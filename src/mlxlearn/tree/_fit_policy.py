@@ -54,6 +54,8 @@ class FitHistory:
         self.times = {False: deque(maxlen=5), True: deque(maxlen=5)}
         self.last_gpu = None
         self.steady_fits = 0
+        self.last_winner = None
+        self.confirmations = 0
         self.last_used = 0
 
     def choose(self, ready, prefer_gpu):
@@ -64,6 +66,8 @@ class FitHistory:
                     times.clear()
                 self.last_gpu = None
                 self.steady_fits = 0
+                self.last_winner = None
+                self.confirmations = 0
             self.last_used = now
             if not ready:
                 return False, "preparing-metal"
@@ -77,8 +81,18 @@ class FitHistory:
             # A small deadband avoids chasing timer noise near a tie.
             margin = abs(cpu - gpu) / max(1, min(cpu, gpu))
             use_gpu = prefer_gpu if margin <= 0.03 else gpu < cpu
+            if self.last_winner is None:
+                self.last_winner = use_gpu
+            elif use_gpu != self.last_winner:
+                self.last_winner = use_gpu
+                self.confirmations = 0
+                self.steady_fits = 0
+            elif self.steady_fits == 0:
+                self.confirmations = min(self.confirmations + 1, 4)
             self.steady_fits += 1
-            if self.steady_fits >= (12 if margin <= 0.15 else 36):
+            base = 16 if margin <= 0.15 else 36
+            interval = min(144, base << self.confirmations)
+            if self.steady_fits >= interval:
                 # Refresh the alternative in a consecutive block. An isolated
                 # dispatch measures switching costs instead of sustained speed.
                 self.times[not use_gpu].clear()
