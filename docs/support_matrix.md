@@ -102,7 +102,7 @@ graph helper inputs continue to work for those variants.
 
 ### Decision trees
 
-Import `DecisionTreeClassifier` directly from `mlxlearn.tree`. It fits
+Since 0.1.10, `DecisionTreeClassifier` is available directly from `mlxlearn.tree`. It fits
 single-output trees on dense, finite data with `criterion="gini"`,
 `splitter="best"`, and a feature limit that includes all columns. It supports
 `max_depth`, integer or fractional sample limits, `min_weight_fraction_leaf`,

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.10] — 2026-12-09
+
 ### Added
 
 - `mlxlearn.tree.DecisionTreeClassifier` for dense, single-output CART
@@ -945,7 +947,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/tabulai/mlx-learn/compare/v0.1.6...v0.1.7

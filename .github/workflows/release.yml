@@ -79,6 +79,7 @@ jobs:
           from mlxlearn._kernels import _neighbors_cpu_native, _radius_cpu_native, _ridge_cpu_native, _svc_cpu_native
           from mlxlearn.cluster import EMeans, KMeans, OMeans
           from mlxlearn.decomposition import PCA
+          from mlxlearn.tree import DecisionTreeClassifier
 
           version = re.search(r'^version = "([^"]+)"', pathlib.Path("pyproject.toml").read_text(), re.M).group(1)
           assert mlxlearn.__version__ == importlib.metadata.version("mlx-learn") == version
@@ -113,6 +114,10 @@ jobs:
                   np.testing.assert_allclose(model.predict(X), expected.predict(X), rtol=1e-8, atol=1e-8)
               points = np.arange(4, dtype=np.float32).reshape(-1, 1)
               queries = np.array([[0.5], [2.5]], dtype=np.float32)
+              tree = DecisionTreeClassifier(max_depth=1, random_state=0).fit(points, [0, 0, 1, 1])
+              assert tree.execution_backend_ == "cpu" and tree.get_n_leaves() == 2
+              np.testing.assert_array_equal(tree.predict(queries), [0, 1])
+              np.testing.assert_array_equal(tree.predict_proba(queries), [[1, 0], [0, 1]])
               classifier = sklearn.neighbors.RadiusNeighborsClassifier(radius=0.5).fit(points, [0, 0, 1, 1])
               regressor = sklearn.neighbors.RadiusNeighborsRegressor(radius=0.5).fit(points, [0, 2, 4, 6])
               np.testing.assert_array_equal(classifier.predict(queries), [0, 1])
