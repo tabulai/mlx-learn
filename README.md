@@ -53,13 +53,14 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | 0.1.9, dense CPU and Metal fits with dual-gap checks |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
+| `mlxlearn.ensemble.RandomForestClassifier` | unreleased; exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
-| tree ensembles | out of scope |
+| other tree ensembles (`RandomForestRegressor`, `ExtraTrees*`) | out of scope |
 
 ## Decision tree classification
 
@@ -347,6 +348,42 @@ The fit benchmark covers dense, finite, unweighted, single-output data and
 the best Gini split over all features. Nonuniform sample or class weights
 use the NumPy splitter and can use fused prediction.
 [Supported options](docs/support_matrix.md#decision-trees)
+
+## Random forest classification
+
+```python
+from mlxlearn.ensemble import RandomForestClassifier
+
+forest = RandomForestClassifier(n_estimators=100, criterion="entropy", random_state=42)
+forest.fit(X_train, y_train)          # dense with NaN, SciPy sparse, or multi-output y
+proba = forest.predict_proba(X_test)  # one array per output when y has several
+```
+
+Every tree matches scikit-learn's node for node, including the direction of
+missing values. Dense, finite, single-output Gini forests train on the
+specialized CPU and Metal engines. Entropy and log-loss forests, missing values,
+sparse inputs and multi-output targets train on a multithreaded native port of
+scikit-learn's best splitter. See the
+[support matrix](docs/support_matrix.md#random-forests) for details.
+
+**Entropy, missing values, sparse inputs and multi-output targets** (idle Apple
+M4 Max, 16 CPU cores; scikit-learn 1.9.0; 100 trees; median of three warm runs;
+mlx-learn `predict_proba` includes compiling the query plan). Probabilities match
+scikit-learn's to within `1e-15` in every case.
+
+| Case (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict_proba` 10k rows mlx-learn / sklearn (ms) |
+|---|---:|---:|---:|
+| Entropy, binary, depth 8 (`20,000 × 16`) | 48.0 / 273.7 / 2,632.5 | **5.7×** / 54.8× | 0.7 / 16.6 |
+| Entropy, 4 classes (`20,000 × 32`) | 135.0 / 535.6 / 5,485.3 | **4.0×** / 40.6× | 2.4 / 16.6 |
+| Entropy, digits (`1,350 × 64`) | 4.9 / 69.1 / 139.7 | **14.1×** / 28.6× | 0.4 / 14.4 |
+| Entropy, 16 integer levels, depth 10 (`100,000 × 64`) | 122.5 / 945.0 / 10,563.7 | **7.7×** / 86.2× | 3.0 / 13.6 |
+| Gini, 10% missing (`20,000 × 16`) | 124.8 / 389.0 / 3,711.9 | **3.1×** / 29.8× | 5.5 / 15.0 |
+| Entropy, 10% missing, 4 classes (`20,000 × 32`) | 178.6 / 836.3 / 7,643.1 | **4.7×** / 42.8× | 5.8 / 15.3 |
+| Gini, sparse CSR at 1% density (`20,000 × 2,000`) | 472.9 / 495.0 / 5,139.7 | **1.05×** / 10.9× | 8.6 / 31.8 |
+| Gini, three outputs (`20,000 × 32`) | 173.9 / 538.5 / 5,443.6 | **3.1×** / 31.3× | 17.1 / 29.7 |
+
+Reproduce with `python -m benchmarks.random_forest_general --output results.json`.
+[Raw M4 Max JSON](benchmarks/results/random-forest-general-m4-max-2026-12-10.json).
 
 ## Recent benchmark highlights
 

@@ -1,0 +1,992 @@
+// Exact CART forest training for the cases the specialized Gini engines do not
+// cover: the entropy (log_loss) criterion, missing values, sparse CSC features
+// and multi-output targets.
+//
+// The builder follows scikit-learn 1.9's DepthFirstTreeBuilder, BestSplitter
+// (dense and sparse partitioners) and ClassificationCriterion:
+//   - the same xorshift feature draws, constant-feature bookkeeping and DFS order;
+//   - the same candidate positions (runs merged within FEATURE_THRESHOLD), the
+//     same two missing-value search passes, and the same evaluation order, so a
+//     strict ">" comparison resolves ties the way scikit-learn does;
+//   - the floating-point contractions of scikit-learn's compiled criterion
+//     (verified bit for bit against its stored node impurities).
+// Integer sample weights (bootstrap counts, unit or uniform weights) reproduce
+// scikit-learn's trees exactly. With fractional weights the class sums can be
+// accumulated in a different order, which only matters for exact score ties.
+//
+// Speed comes from multithreading across trees, column-major features,
+// per-node histograms for features with at most 256 distinct values, LSD radix
+// sorts for continuous features, and nonzero-only extraction for sparse columns.
+#pragma once
+#include "_forest_builder.h"
+
+#pragma GCC visibility push(hidden)
+namespace mlx_forest {
+namespace general {
+
+enum : int { kGini = 0, kEntropy = 1 };
+constexpr std::uint8_t kNanCode = 255u;
+constexpr std::size_t kNotCoded = ~std::size_t(0);
+
+// Read-only data shared by every tree of one fit.
+struct Dataset {
+    int n = 0;
+    int d = 0;
+    int outputs = 1;
+    int kt = 0;      // total classes over all outputs
+    int max_k = 0;
+    int criterion = kGini;
+    std::vector<int> k_of;
+    std::vector<int> k_off;
+    std::vector<std::int32_t> lab;  // n * outputs flat class indices (k_off[o] + code)
+
+    bool sparse = false;
+    // Dense: column-major copy of X.
+    RawVector<float> colx;
+    // Sparse: CSC with sorted indices, borrowed from the caller.
+    const float* sp_data = nullptr;
+    const std::int32_t* sp_idx = nullptr;
+    const std::int64_t* sp_ptr = nullptr;
+
+    std::vector<std::uint8_t> has_nan;   // dense only
+    std::vector<std::uint8_t> constant;  // finite and constant over every row
+    // Dense features with few distinct values get one-byte codes for histograms.
+    std::vector<std::int32_t> n_codes;
+    std::vector<std::size_t> code_off;
+    std::vector<float> code_vals;  // d * 256 ascending distinct values
+    RawVector<std::uint8_t> codes;
+
+    const float* col(int f) const noexcept { return colx.data() + std::size_t(f) * std::size_t(n); }
+};
+
+// Assign one-byte codes to a dense column with at most 256 distinct values
+// (255 when NaN needs the reserved code). Returns the number of codes, or 0.
+inline int collect_codes(const float* __restrict x, int n, bool nan, float* __restrict vals) noexcept {
+    const int limit = nan ? 255 : 256;
+    int u = 0;
+    for (int i = 0; i < n; ++i) {
+        const float v = x[i];
+        if (v != v) continue;
+        int lo = 0, hi = u;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (vals[mid] < v) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < u && vals[lo] == v) continue;
+        if (u == limit) return 0;
+        for (int j = u; j > lo; --j) vals[j] = vals[j - 1];
+        vals[lo] = v;
+        ++u;
+    }
+    return u;
+}
+
+inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
+    const int n = ds.n, d = ds.d;
+    ds.colx.resize(std::size_t(n) * std::size_t(d));
+    float* __restrict colx = ds.colx.data();
+    // Blocked transpose: 64-row tiles keep both sides cache resident.
+    const int row_tiles = (n + 63) / 64;
+    parallel_for(std::size_t(row_tiles), workers, double(n) * double(d) * 1.5, [&](std::size_t t) {
+        const int r0 = int(t) * 64;
+        const int r1 = std::min(n, r0 + 64);
+        for (int f0 = 0; f0 < d; f0 += 64) {
+            const int f1 = std::min(d, f0 + 64);
+            for (int r = r0; r < r1; ++r) {
+                const float* src = x + std::size_t(r) * std::size_t(d);
+                for (int f = f0; f < f1; ++f) colx[std::size_t(f) * std::size_t(n) + std::size_t(r)] = src[f];
+            }
+        }
+    });
+    ds.has_nan.assign(std::size_t(d), 0u);
+    ds.constant.assign(std::size_t(d), 0u);
+    ds.n_codes.assign(std::size_t(d), 0);
+    ds.code_off.assign(std::size_t(d), kNotCoded);
+    ds.code_vals.assign(std::size_t(d) * 256u, 0.f);
+    parallel_for(std::size_t(d), workers, double(n) * double(d) * 4., [&](std::size_t f) {
+        const float* c = colx + f * std::size_t(n);
+        bool nan = false;
+        float lo = std::numeric_limits<float>::infinity();
+        float hi = -lo;
+        for (int i = 0; i < n; ++i) {
+            const float v = c[i];
+            if (v != v) { nan = true; continue; }
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        ds.has_nan[f] = nan ? 1u : 0u;
+        ds.constant[f] = (!nan && hi <= lo + feature_tolerance) ? 1u : 0u;
+        if (!ds.constant[f] && hi >= lo) {
+            ds.n_codes[f] = collect_codes(c, n, nan, ds.code_vals.data() + f * 256u);
+        }
+    });
+    std::size_t total = 0;
+    for (int f = 0; f < d; ++f) {
+        if (ds.n_codes[std::size_t(f)] > 0) {
+            ds.code_off[std::size_t(f)] = total;
+            total += std::size_t(n);
+        }
+    }
+    ds.codes.resize(std::max<std::size_t>(total, 1u));
+    parallel_for(std::size_t(d), workers, double(total) * 8., [&](std::size_t f) {
+        if (ds.code_off[f] == kNotCoded) return;
+        const float* c = colx + f * std::size_t(n);
+        const float* vals = ds.code_vals.data() + f * 256u;
+        const int u = ds.n_codes[f];
+        std::uint8_t* out = ds.codes.data() + ds.code_off[f];
+        for (int i = 0; i < n; ++i) {
+            const float v = c[i];
+            if (v != v) { out[i] = kNanCode; continue; }
+            int lo = 0, hi = u - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (vals[mid] < v) lo = mid + 1;
+                else hi = mid;
+            }
+            out[i] = std::uint8_t(lo);
+        }
+    });
+}
+
+inline void build_sparse(Dataset& ds, int workers) {
+    const int d = ds.d;
+    ds.has_nan.assign(std::size_t(d), 0u);
+    ds.constant.assign(std::size_t(d), 0u);
+    ds.n_codes.assign(std::size_t(d), 0);
+    ds.code_off.assign(std::size_t(d), kNotCoded);
+    parallel_for(std::size_t(d), workers, double(ds.sp_ptr[d]) * 2., [&](std::size_t f) {
+        const std::int64_t a = ds.sp_ptr[f], b = ds.sp_ptr[f + 1];
+        float lo = std::numeric_limits<float>::infinity();
+        float hi = -lo;
+        std::int64_t nonzero = 0;
+        for (std::int64_t k = a; k < b; ++k) {
+            const float v = ds.sp_data[k];
+            if (v == 0.f) continue;
+            ++nonzero;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        if (nonzero < ds.n) {
+            lo = std::min(lo, 0.f);
+            hi = std::max(hi, 0.f);
+        }
+        ds.constant[f] = (hi <= lo + feature_tolerance) ? 1u : 0u;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Criterion: scikit-learn's ClassificationCriterion arithmetic.
+// ---------------------------------------------------------------------------
+
+struct Criterion {
+    int outputs = 1;
+    int kt = 0;
+    int criterion = kGini;
+    const int* k_of = nullptr;
+    const int* k_off = nullptr;
+    double inv_ln2_div = 0.;  // ln(2.0), divided by as in sklearn's log()
+
+    inline double log2s(double x) const noexcept { return std::log(x) / inv_ln2_div; }
+
+    double node_impurity(const double* __restrict t, double w) const noexcept {
+        if (criterion == kGini) {
+            double g = 0.;
+            for (int o = 0; o < outputs; ++o) {
+                const double* to = t + k_off[o];
+                double sq = 0.;
+                for (int c = 0; c < k_of[o]; ++c) sq = std::fma(to[c], to[c], sq);
+                g += 1. - sq / (w * w);
+            }
+            return g / double(outputs);
+        }
+        double e = 0.;
+        for (int c = 0; c < kt; ++c) {
+            double p = t[c];
+            if (p > 0.) {
+                p /= w;
+                e = std::fma(-p, log2s(p), e);
+            }
+        }
+        return e / double(outputs);
+    }
+
+    void children(const double* __restrict l, const double* __restrict t, double wl, double wr,
+                  double& il, double& ir) const noexcept {
+        if (criterion == kGini) {
+            double gl = 0., gr = 0.;
+            for (int o = 0; o < outputs; ++o) {
+                const int off = k_off[o];
+                double sl = 0., sr = 0.;
+                for (int c = off; c < off + k_of[o]; ++c) {
+                    const double lc = l[c];
+                    const double rc = t[c] - lc;
+                    sl = std::fma(lc, lc, sl);
+                    sr = std::fma(rc, rc, sr);
+                }
+                gl += 1. - sl / (wl * wl);
+                gr += 1. - sr / (wr * wr);
+            }
+            il = gl / double(outputs);
+            ir = gr / double(outputs);
+            return;
+        }
+        double el = 0., er = 0.;
+        for (int c = 0; c < kt; ++c) {
+            double p = l[c];
+            if (p > 0.) {
+                p /= wl;
+                el = std::fma(-p, log2s(p), el);
+            }
+            p = t[c] - l[c];
+            if (p > 0.) {
+                p /= wr;
+                er = std::fma(-p, log2s(p), er);
+            }
+        }
+        il = el / double(outputs);
+        ir = er / double(outputs);
+    }
+
+    inline double proxy(const double* __restrict l, const double* __restrict t, double wl, double wr) const noexcept {
+        double il, ir;
+        children(l, t, wl, wr, il, ir);
+        return std::fma(-wr, ir, -(wl * il));
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Per-worker scratch reused across trees.
+// ---------------------------------------------------------------------------
+
+struct Sample {
+    std::int32_t row;
+    std::int32_t pad;
+    double w;
+};
+
+struct VItem {
+    float v;
+    std::int32_t pos;  // node-local sample position; -1 marks the sparse zero block
+};
+
+struct Best {
+    double proxy = -std::numeric_limits<double>::infinity();
+    int feature = -1;
+    double threshold = 0.;
+    bool missing_left = false;
+    int n_left = 0;
+};
+
+struct GenTree {
+    std::vector<Node> nodes;
+    std::vector<double> counts;  // nodes * outputs * max_k
+    std::vector<std::uint8_t> missing_left;
+    int depth = 0;
+};
+
+struct Workspace {
+    RawVector<Sample> bank[2];
+    std::vector<std::int32_t> features, constant_features, slot;
+    std::vector<VItem> items, tmp, neg, pos;
+    std::vector<float> vals;
+    std::vector<double> l, t, m, z, hist, hist_w, child;
+    std::vector<std::int32_t> hist_n, boot;
+    std::vector<double> weights;
+    std::vector<std::int32_t> miss;
+    struct Frame {
+        int begin, size, depth, parent, known;
+        bool left;
+        double impurity;
+    };
+    std::vector<Frame> stack;
+};
+
+inline std::uint32_t radix_key(float v) noexcept { return float_radix_key(v); }
+
+// Ascending sort of (value, position) items. Order among equal values is
+// irrelevant: candidate splits fall only between distinct values.
+inline void sort_vitems(VItem* __restrict a, VItem* __restrict tmp, int m) noexcept {
+    if (m <= 40) {
+        for (int i = 1; i < m; ++i) {
+            const VItem x = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j].v > x.v) {
+                a[j + 1] = a[j];
+                --j;
+            }
+            a[j + 1] = x;
+        }
+        return;
+    }
+    std::uint32_t counts[3][2048];
+    std::memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < m; ++i) {
+        const std::uint32_t k = radix_key(a[i].v);
+        ++counts[0][k & 2047u];
+        ++counts[1][(k >> 11) & 2047u];
+        ++counts[2][k >> 22];
+    }
+    VItem* src = a;
+    VItem* dst = tmp;
+    const unsigned shifts[3] = {0u, 11u, 22u};
+    for (int pass = 0; pass < 3; ++pass) {
+        std::uint32_t* c = counts[pass];
+        const std::uint32_t first = radix_key(src[0].v);
+        const unsigned digit = (first >> shifts[pass]) & 2047u;
+        if (c[digit] == std::uint32_t(m)) continue;  // one bucket: pass is a no-op
+        std::uint32_t sum = 0;
+        for (int b = 0; b < 2048; ++b) {
+            const std::uint32_t x = c[b];
+            c[b] = sum;
+            sum += x;
+        }
+        for (int i = 0; i < m; ++i) {
+            const std::uint32_t k = (radix_key(src[i].v) >> shifts[pass]) & 2047u;
+            dst[c[k]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    if (src != a) std::memcpy(a, src, std::size_t(m) * sizeof(VItem));
+}
+
+// ---------------------------------------------------------------------------
+// Tree builder
+// ---------------------------------------------------------------------------
+
+struct Params {
+    int max_depth = 0;
+    int min_split = 2;
+    int min_leaf = 1;
+    int max_features = 1;
+    double min_weight_leaf = 0.;
+    double min_decrease = 0.;
+    // scikit-learn < 1.9 evaluates the split that sends only missing values
+    // right after both missing-value passes; 1.9 evaluates it after the first.
+    bool missing_split_last = false;
+};
+
+class Builder {
+public:
+    // `xlogx` (k * ln k for k = 0..xlogx_size-1) enables exact candidate
+    // screening when every weight is an integer; see `screened`.
+    Builder(const Dataset& ds, const Criterion& crit, const Params& p, Workspace& ws,
+            const double* xlogx = nullptr, std::size_t xlogx_size = 0)
+        : ds_(ds), crit_(crit), p_(p), ws_(ws), xlogx_(xlogx), xlogx_size_(xlogx_size) {}
+
+    void build(const double* __restrict weights, unsigned seed, GenTree& out) {
+        const int n = ds_.n, d = ds_.d, kt = ds_.kt;
+        seed_ = seed;
+        for (int b = 0; b < 2; ++b)
+            if (int(ws_.bank[b].size()) < n) ws_.bank[b].resize(std::size_t(n));
+        ws_.features.resize(std::size_t(d));
+        ws_.constant_features.resize(std::size_t(d));
+        std::iota(ws_.features.begin(), ws_.features.end(), 0);
+        ws_.l.assign(std::size_t(kt), 0.);
+        ws_.t.assign(std::size_t(kt), 0.);
+        ws_.m.assign(std::size_t(kt), 0.);
+        ws_.z.assign(std::size_t(kt), 0.);
+        ws_.child.assign(std::size_t(kt), 0.);
+        if (ds_.sparse) ws_.slot.assign(std::size_t(n), -1);
+
+        Sample* root = ws_.bank[0].data();
+        int size = 0;
+        total_w_ = 0.;
+        bool integral = true;
+        for (int r = 0; r < n; ++r) {
+            const double w = weights[r];
+            total_w_ += w;
+            integral = integral && w == std::floor(w);
+            if (w != 0.) {
+                if (ds_.sparse) ws_.slot[std::size_t(r)] = size;
+                root[size++] = {r, 0, w};
+            }
+        }
+        // Integer weights keep every class sum an exact integer, so cheap exact
+        // bounds can rule out candidates before the exact sklearn arithmetic.
+        screen_ = integral && total_w_ < 9.0e15 &&
+                  (crit_.criterion == kGini || (xlogx_ && total_w_ < double(xlogx_size_)));
+
+        out.nodes.clear();
+        out.counts.clear();
+        out.missing_left.clear();
+        out.depth = 0;
+        const std::size_t value_stride = std::size_t(ds_.outputs) * std::size_t(ds_.max_k);
+        ws_.stack.clear();
+        ws_.stack.push_back({0, size, 0, -1, 0, false, std::numeric_limits<double>::infinity()});
+        bool first = true;
+
+        while (!ws_.stack.empty()) {
+            const Workspace::Frame fr = ws_.stack.back();
+            ws_.stack.pop_back();
+            const int node_id = int(out.nodes.size());
+            if (fr.parent >= 0) {
+                Node& parent = out.nodes[std::size_t(fr.parent)];
+                (fr.left ? parent.left : parent.right) = node_id;
+            }
+            out.depth = std::max(out.depth, fr.depth);
+            Sample* src = ws_.bank[fr.depth & 1].data() + fr.begin;
+            const int m = fr.size;
+
+            double* __restrict t = ws_.t.data();
+            std::fill(ws_.t.begin(), ws_.t.end(), 0.);
+            double wt = 0.;
+            const int outs = ds_.outputs;
+            const std::int32_t* __restrict lab = ds_.lab.data();
+            for (int i = 0; i < m; ++i) {
+                const double w = src[i].w;
+                const std::int32_t* yl = lab + std::size_t(src[i].row) * std::size_t(outs);
+                for (int o = 0; o < outs; ++o) t[yl[o]] += w;
+                wt += w;
+            }
+
+            bool leaf = fr.depth >= p_.max_depth || m < p_.min_split || m < 2 * p_.min_leaf ||
+                        wt < 2. * p_.min_weight_leaf;
+            double impurity = fr.impurity;
+            if (first) {
+                impurity = m > 0 ? crit_.node_impurity(t, wt) : 0.;
+                first = false;
+            }
+            leaf = leaf || impurity <= eps;
+
+            Best best;
+            int known = fr.known;
+            double il = 0., ir = 0.;
+            if (!leaf) {
+                known = split_node(src, m, wt, fr.known, fr.begin, best);
+                if (best.feature < 0) {
+                    leaf = true;
+                } else {
+                    // Children impurities as sklearn recomputes them after partitioning.
+                    double wl = 0.;
+                    std::fill(ws_.child.begin(), ws_.child.end(), 0.);
+                    partition(fr, best);
+                    const Sample* part = ws_.bank[(fr.depth + 1) & 1].data() + fr.begin;
+                    const int nl = best.n_left;
+                    double* __restrict cl = ws_.child.data();
+                    if (nl <= m - nl) {
+                        for (int i = 0; i < nl; ++i) {
+                            const double w = part[i].w;
+                            const std::int32_t* yl = lab + std::size_t(part[i].row) * std::size_t(outs);
+                            for (int o = 0; o < outs; ++o) cl[yl[o]] += w;
+                            wl += w;
+                        }
+                    } else {
+                        std::copy(ws_.t.begin(), ws_.t.end(), ws_.child.begin());
+                        wl = wt;
+                        for (int i = m - 1; i >= nl; --i) {
+                            const double w = part[i].w;
+                            const std::int32_t* yl = lab + std::size_t(part[i].row) * std::size_t(outs);
+                            for (int o = 0; o < outs; ++o) cl[yl[o]] -= w;
+                            wl -= w;
+                        }
+                    }
+                    const double wr = wt - wl;
+                    crit_.children(cl, t, wl, wr, il, ir);
+                    double gain = std::fma(-(wr / wt), ir, impurity);
+                    gain = std::fma(-(wl / wt), il, gain);
+                    gain *= wt / total_w_;
+                    if (gain + eps < p_.min_decrease) leaf = true;
+                }
+            }
+
+            Node node;
+            node.samples = m;
+            node.impurity = impurity;
+            if (!leaf) {
+                node.feature = best.feature;
+                node.threshold = best.threshold;
+            }
+            out.nodes.push_back(node);
+            out.missing_left.push_back((!leaf && best.missing_left) ? 1u : 0u);
+            const std::size_t base = out.counts.size();
+            out.counts.resize(base + value_stride, 0.);
+            for (int o = 0; o < outs; ++o) {
+                const int off = ds_.k_off[std::size_t(o)];
+                for (int c = 0; c < ds_.k_of[std::size_t(o)]; ++c)
+                    out.counts[base + std::size_t(o) * std::size_t(ds_.max_k) + std::size_t(c)] = t[off + c];
+            }
+
+            if (!leaf) {
+                ws_.stack.push_back({fr.begin + best.n_left, m - best.n_left, fr.depth + 1, node_id,
+                                     known, false, ir});
+                ws_.stack.push_back({fr.begin, best.n_left, fr.depth + 1, node_id, known, true, il});
+            }
+        }
+    }
+
+private:
+    const Dataset& ds_;
+    const Criterion& crit_;
+    const Params& p_;
+    Workspace& ws_;
+    const double* xlogx_ = nullptr;
+    std::size_t xlogx_size_ = 0;
+    unsigned seed_ = 1u;
+    double total_w_ = 0.;
+    // Candidate screening state (integer weights only). Gini keeps the exact
+    // sums of squared class weights of each child; entropy keeps the sums of
+    // c * ln c over the children's class weights.
+    bool screen_ = false;
+    double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
+
+    inline double xlogx(double k) const noexcept { return xlogx_[std::size_t(k)]; }
+
+    // Start screening a scan whose left child currently holds ws_.l.
+    void fast_init() noexcept {
+        if (!screen_) return;
+        const double* l = ws_.l.data();
+        const double* t = ws_.t.data();
+        fast_l_ = fast_r_ = 0.;
+        for (int k = 0; k < ds_.kt; ++k) {
+            const double r = t[k] - l[k];
+            if (crit_.criterion == kGini) {
+                fast_l_ += l[k] * l[k];
+                fast_r_ += r * r;
+            } else {
+                fast_l_ += xlogx(l[k]);
+                fast_r_ += xlogx(r);
+            }
+        }
+    }
+
+    // Move weight w of flat class k from the right child to the left child.
+    inline void fast_move(int k, double w) noexcept {
+        const double l = ws_.l[std::size_t(k)];
+        const double r = ws_.t[std::size_t(k)] - l;
+        if (crit_.criterion == kGini) {
+            fast_l_ += (2. * l + w) * w;
+            fast_r_ += (w - 2. * r) * w;
+        } else {
+            fast_l_ += xlogx(l + w) - xlogx(l);
+            fast_r_ += xlogx(r - w) - xlogx(r);
+        }
+    }
+
+    // Upper estimate of sklearn's proxy; within margin_ of its computed value.
+    inline double fast_proxy(double wl, double wt) const noexcept {
+        const double wr = wt - wl;
+        const double outs = double(ds_.outputs);
+        if (crit_.criterion == kGini) return (fast_l_ / wl + fast_r_ / wr) / outs - wt;
+        return (fast_l_ - outs * xlogx(wl) + fast_r_ - outs * xlogx(wr)) / (outs * crit_.inv_ln2_div);
+    }
+
+    void set_margin(double wt) noexcept {
+        if (!screen_) return;
+        // Both the table estimate and sklearn's own evaluation carry rounding
+        // error of a few ulps per class term; this bound is far above both.
+        const double terms = double(ds_.kt + 2 * ds_.outputs + 4);
+        if (crit_.criterion == kGini) {
+            margin_ = 64. * terms * eps * (wt + 1.);
+        } else {
+            margin_ = 64. * terms * eps * ((xlogx(wt) + wt) / crit_.inv_ln2_div + wt + 1.);
+        }
+    }
+
+    inline void add_left(const Sample& s, double* __restrict l, double& wl) noexcept {
+        const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
+        for (int o = 0; o < ds_.outputs; ++o) {
+            if (screen_) fast_move(yl[o], s.w);
+            l[yl[o]] += s.w;
+        }
+        wl += s.w;
+    }
+
+    inline void add_left_block(const double* __restrict h, double w, double* __restrict l, double& wl) noexcept {
+        for (int k = 0; k < ds_.kt; ++k) {
+            if (h[k] == 0.) continue;
+            if (screen_) fast_move(k, h[k]);
+            l[k] += h[k];
+        }
+        wl += w;
+    }
+
+    inline std::int64_t rand_int(std::int64_t low, std::int64_t high) noexcept {
+        if (seed_ == 0u) seed_ = 1u;
+        seed_ ^= seed_ << 13;
+        seed_ ^= seed_ >> 17;
+        seed_ ^= seed_ << 5;
+        return low + std::int64_t(seed_ & 0x7fffffffu) % (high - low);
+    }
+
+    // sklearn's node_split_best feature loop. Returns n_total_constants.
+    int split_node(const Sample* src, int m, double wt, int n_known, int begin, Best& best) {
+        set_margin(wt);
+        std::int32_t* features = ws_.features.data();
+        std::int32_t* constants = ws_.constant_features.data();
+        int f_i = ds_.d;
+        int n_visited = 0, n_found = 0, n_drawn = 0;
+        int n_total = n_known;
+        while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
+            ++n_visited;
+            int f_j = int(rand_int(n_drawn, f_i - n_found));
+            if (f_j < n_known) {
+                std::swap(features[n_drawn], features[f_j]);
+                ++n_drawn;
+                continue;
+            }
+            f_j += n_found;
+            const int f = features[f_j];
+            if (!evaluate(f, src, m, wt, begin, best)) {
+                std::swap(features[f_j], features[n_total]);
+                ++n_found;
+                ++n_total;
+                continue;
+            }
+            --f_i;
+            std::swap(features[f_i], features[f_j]);
+        }
+        std::memcpy(features, constants, sizeof(std::int32_t) * std::size_t(n_known));
+        std::memcpy(constants + n_known, features + n_known, sizeof(std::int32_t) * std::size_t(n_found));
+        return n_total;
+    }
+
+    inline void add_sample(const Sample& s, double* __restrict l, double& wl) const noexcept {
+        const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
+        for (int o = 0; o < ds_.outputs; ++o) l[yl[o]] += s.w;
+        wl += s.w;
+    }
+
+    inline void consider(int f, double v0, double v1, bool inf_threshold, bool pass_left, int nl, int nm,
+                         int m, double wl, double wt, Best& best) {
+        const double wr = wt - wl;
+        const double sc = crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wr);
+        if (sc > best.proxy) {
+            best.proxy = sc;
+            best.feature = f;
+            best.threshold = inf_threshold ? std::numeric_limits<double>::infinity() : (v0 / 2. + v1 / 2.);
+            best.missing_left = (nm == 0) ? (nl > m - nl) : pass_left;
+            best.n_left = nl;
+        }
+    }
+
+    // Scan an ascending sequence of runs. `add(i)` moves entry i to the left
+    // child and returns the number of samples it holds.
+    template <class ValueAt, class Add>
+    void scan(int f, int len, ValueAt value_at, Add add, int m, int nm, double wt, bool pass_left,
+              int nl, double wl, bool missing_only_split, Best& best) {
+        const int min_leaf = p_.min_leaf;
+        const double mwl = p_.min_weight_leaf;
+        for (int i = 0; i + 1 < len; ++i) {
+            nl += add(i, wl);
+            const float v0 = value_at(i), v1 = value_at(i + 1);
+            if (v1 <= v0 + feature_tolerance) continue;
+            if (nl < min_leaf) continue;
+            if (m - nl < min_leaf) return;
+            if (wl < mwl) continue;
+            if (wt - wl < mwl) return;
+            if (screen_ && fast_proxy(wl, wt) + margin_ < best.proxy) continue;
+            consider(f, double(v0), double(v1), false, pass_left, nl, nm, m, wl, wt, best);
+        }
+        if (missing_only_split && len > 0) {
+            nl += add(len - 1, wl);
+            if (nl >= min_leaf && m - nl >= min_leaf && wl >= mwl && wt - wl >= mwl &&
+                !(screen_ && fast_proxy(wl, wt) + margin_ < best.proxy))
+                consider(f, 0., 0., true, false, nl, nm, m, wl, wt, best);
+        }
+    }
+
+    // The split with every non-missing sample left and every missing one right,
+    // evaluated after both passes (scikit-learn < 1.9). ws_.m holds the missing block.
+    void missing_only_last(int f, int m, int nm, double wm, double wt, Best& best) {
+        const int nl = m - nm;
+        if (nl < p_.min_leaf || nm < p_.min_leaf) return;
+        double* __restrict l = ws_.l.data();
+        for (int k = 0; k < ds_.kt; ++k) l[k] = ws_.t[std::size_t(k)] - ws_.m[std::size_t(k)];
+        const double wl = wt - wm;
+        if (wl < p_.min_weight_leaf || wt - wl < p_.min_weight_leaf) return;
+        fast_init();
+        if (screen_ && fast_proxy(wl, wt) + margin_ < best.proxy) return;
+        consider(f, 0., 0., true, false, nl, nm, m, wl, wt, best);
+    }
+
+    // Evaluate feature f on the node. Returns false if sklearn would consider it constant.
+    bool evaluate(int f, const Sample* src, int m, double wt, int begin, Best& best) {
+        if (ds_.constant[std::size_t(f)]) return false;
+        if (ds_.sparse) return evaluate_sparse(f, src, m, wt, begin, best);
+        const int u = ds_.n_codes[std::size_t(f)];
+        if (u > 0 && std::size_t(u) * std::size_t(ds_.kt + 2) <= 4u * std::size_t(m))
+            return evaluate_hist(f, src, m, wt, best);
+        return evaluate_sorted(f, src, m, wt, best);
+    }
+
+    bool evaluate_sorted(int f, const Sample* src, int m, double wt, Best& best) {
+        const float* __restrict col = ds_.col(f);
+        const bool nan = ds_.has_nan[std::size_t(f)] != 0;
+        if (int(ws_.items.size()) < m) {
+            ws_.items.resize(std::size_t(m));
+            ws_.tmp.resize(std::size_t(m));
+        }
+        VItem* items = ws_.items.data();
+        ws_.miss.clear();
+        int nn = 0;
+        float lo = std::numeric_limits<float>::infinity(), hi = -lo;
+        for (int i = 0; i < m; ++i) {
+            const float v = col[src[i].row];
+            if (nan && v != v) {
+                ws_.miss.push_back(i);
+                continue;
+            }
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+            items[nn++] = {v, i};
+        }
+        const int nm = m - nn;
+        if (nn == 0 || (hi <= lo + feature_tolerance && nm == 0)) return false;
+        sort_vitems(items, ws_.tmp.data(), nn);
+
+        double* __restrict l = ws_.l.data();
+        auto value_at = [items](int i) noexcept { return items[i].v; };
+        auto add = [this, items, src, l](int i, double& wl) noexcept {
+            add_left(src[items[i].pos], l, wl);
+            return 1;
+        };
+        std::fill(ws_.l.begin(), ws_.l.end(), 0.);
+        fast_init();
+        scan(f, nn, value_at, add, m, nm, wt, false, 0, 0., nm > 0 && !p_.missing_split_last, best);
+        if (nm > 0) {
+            std::fill(ws_.m.begin(), ws_.m.end(), 0.);
+            double wm = 0.;
+            for (int idx : ws_.miss) add_sample(src[idx], ws_.m.data(), wm);
+            std::copy(ws_.m.begin(), ws_.m.end(), ws_.l.begin());
+            fast_init();
+            scan(f, nn, value_at, add, m, nm, wt, true, nm, wm, false, best);
+            if (p_.missing_split_last) missing_only_last(f, m, nm, wm, wt, best);
+        }
+        return true;
+    }
+
+    bool evaluate_hist(int f, const Sample* src, int m, double wt, Best& best) {
+        const int u = ds_.n_codes[std::size_t(f)];
+        const int kt = ds_.kt;
+        const int outs = ds_.outputs;
+        const std::uint8_t* __restrict code = ds_.codes.data() + ds_.code_off[std::size_t(f)];
+        const float* __restrict vals = ds_.code_vals.data() + std::size_t(f) * 256u;
+        const bool nan = ds_.has_nan[std::size_t(f)] != 0;
+        ws_.hist.assign(std::size_t(u) * std::size_t(kt), 0.);
+        ws_.hist_w.assign(std::size_t(u), 0.);
+        ws_.hist_n.assign(std::size_t(u), 0);
+        std::fill(ws_.m.begin(), ws_.m.end(), 0.);
+        double* __restrict hist = ws_.hist.data();
+        double* __restrict hw = ws_.hist_w.data();
+        std::int32_t* __restrict hn = ws_.hist_n.data();
+        double* __restrict mis = ws_.m.data();
+        const std::int32_t* __restrict lab = ds_.lab.data();
+        double wm = 0.;
+        int nm = 0;
+        for (int i = 0; i < m; ++i) {
+            const std::int32_t row = src[i].row;
+            const std::uint8_t c = code[row];
+            const double w = src[i].w;
+            const std::int32_t* yl = lab + std::size_t(row) * std::size_t(outs);
+            if (nan && c == kNanCode) {
+                for (int o = 0; o < outs; ++o) mis[yl[o]] += w;
+                wm += w;
+                ++nm;
+                continue;
+            }
+            double* h = hist + std::size_t(c) * std::size_t(kt);
+            for (int o = 0; o < outs; ++o) h[yl[o]] += w;
+            hw[c] += w;
+            ++hn[c];
+        }
+        // Present codes in ascending value order.
+        std::int32_t present[256];
+        int np = 0;
+        for (int c = 0; c < u; ++c)
+            if (hn[c] > 0) present[np++] = c;
+        const int nn = m - nm;
+        if (nn == 0) return false;
+        if (vals[present[np - 1]] <= vals[present[0]] + feature_tolerance && nm == 0) return false;
+
+        double* __restrict l = ws_.l.data();
+        auto value_at = [vals, &present](int i) noexcept { return vals[present[i]]; };
+        auto add = [this, hist, hw, hn, kt, l, &present](int i, double& wl) noexcept {
+            const int c = present[i];
+            add_left_block(hist + std::size_t(c) * std::size_t(kt), hw[c], l, wl);
+            return int(hn[c]);
+        };
+        std::fill(ws_.l.begin(), ws_.l.end(), 0.);
+        fast_init();
+        scan(f, np, value_at, add, m, nm, wt, false, 0, 0., nm > 0 && !p_.missing_split_last, best);
+        if (nm > 0) {
+            std::copy(ws_.m.begin(), ws_.m.end(), ws_.l.begin());
+            fast_init();
+            scan(f, np, value_at, add, m, nm, wt, true, nm, wm, false, best);
+            if (p_.missing_split_last) missing_only_last(f, m, nm, wm, wt, best);
+        }
+        return true;
+    }
+
+    // Collect (value, position) for the nonzero entries of sparse feature f in the node.
+    void sparse_nonzeros(int f, const Sample* src, int m, int begin) {
+        ws_.neg.clear();
+        ws_.pos.clear();
+        const std::int64_t a = ds_.sp_ptr[f], b = ds_.sp_ptr[f + 1];
+        const std::int64_t nnz = b - a;
+        if (nnz == 0) return;
+        const double search = double(m) * std::log2(double(nnz) + 1.);
+        if (double(nnz) <= 2. * search) {
+            const std::int32_t* __restrict slot = ws_.slot.data();
+            for (std::int64_t k = a; k < b; ++k) {
+                const std::int32_t s = slot[ds_.sp_idx[k]] - begin;
+                if (unsigned(s) >= unsigned(m)) continue;
+                const float v = ds_.sp_data[k];
+                if (v > 0.f) ws_.pos.push_back({v, s});
+                else if (v < 0.f) ws_.neg.push_back({v, s});
+            }
+        } else {
+            const std::int32_t* first = ds_.sp_idx + a;
+            const std::int32_t* last = ds_.sp_idx + b;
+            for (int i = 0; i < m; ++i) {
+                const std::int32_t* it = std::lower_bound(first, last, src[i].row);
+                if (it == last || *it != src[i].row) continue;
+                const float v = ds_.sp_data[it - ds_.sp_idx];
+                if (v > 0.f) ws_.pos.push_back({v, i});
+                else if (v < 0.f) ws_.neg.push_back({v, i});
+            }
+        }
+    }
+
+    bool evaluate_sparse(int f, const Sample* src, int m, double wt, int begin, Best& best) {
+        sparse_nonzeros(f, src, m, begin);
+        const int nneg = int(ws_.neg.size()), npos = int(ws_.pos.size());
+        const int nz = m - nneg - npos;
+        if (nneg + npos == 0) return false;
+        if (int(ws_.tmp.size()) < std::max(nneg, npos)) ws_.tmp.resize(std::size_t(std::max(nneg, npos)));
+        if (nneg) sort_vitems(ws_.neg.data(), ws_.tmp.data(), nneg);
+        if (npos) sort_vitems(ws_.pos.data(), ws_.tmp.data(), npos);
+        // Node extremes over the nonzeros plus the implicit zeros, if any.
+        const float lo = nneg ? ws_.neg[0].v : (nz > 0 ? 0.f : ws_.pos[0].v);
+        const float hi = npos ? ws_.pos[std::size_t(npos - 1)].v : (nz > 0 ? 0.f : ws_.neg[std::size_t(nneg - 1)].v);
+        if (hi <= lo + feature_tolerance) return false;
+
+        // Zero block sums: node totals minus the nonzero samples.
+        double* __restrict zs = ws_.z.data();
+        std::copy(ws_.t.begin(), ws_.t.end(), ws_.z.begin());
+        double zw = wt;
+        if (nz > 0) {
+            double nzw = 0.;
+            std::fill(ws_.m.begin(), ws_.m.end(), 0.);
+            for (const VItem& it : ws_.neg) add_sample(src[it.pos], ws_.m.data(), nzw);
+            for (const VItem& it : ws_.pos) add_sample(src[it.pos], ws_.m.data(), nzw);
+            for (int k = 0; k < ds_.kt; ++k) zs[k] = ws_.t[std::size_t(k)] - ws_.m[std::size_t(k)];
+            zw = wt - nzw;
+        }
+        const int len = nneg + (nz > 0 ? 1 : 0) + npos;
+        if (int(ws_.items.size()) < len) ws_.items.resize(std::size_t(len));
+        VItem* items = ws_.items.data();
+        std::copy(ws_.neg.begin(), ws_.neg.end(), items);
+        int at = nneg;
+        if (nz > 0) items[at++] = {0.f, -1};
+        std::copy(ws_.pos.begin(), ws_.pos.end(), items + at);
+
+        double* __restrict l = ws_.l.data();
+        auto value_at = [items](int i) noexcept { return items[i].v; };
+        auto add = [this, items, src, l, zs, zw, nz](int i, double& wl) noexcept {
+            const int p = items[i].pos;
+            if (p < 0) {
+                add_left_block(zs, zw, l, wl);
+                return nz;
+            }
+            add_left(src[p], l, wl);
+            return 1;
+        };
+        std::fill(ws_.l.begin(), ws_.l.end(), 0.);
+        fast_init();
+        scan(f, len, value_at, add, m, 0, wt, false, 0, 0., false, best);
+        return true;
+    }
+
+    // Stable partition of the node into the other bank by the chosen split.
+    void partition(const Workspace::Frame& fr, const Best& best) {
+        const Sample* src = ws_.bank[fr.depth & 1].data() + fr.begin;
+        Sample* dst = ws_.bank[(fr.depth + 1) & 1].data() + fr.begin;
+        const int m = fr.size;
+        const int f = best.feature;
+        const double thr = best.threshold;
+        int nl = 0;
+        if (ds_.sparse) {
+            ws_.vals.assign(std::size_t(m), 0.f);
+            sparse_nonzeros(f, src, m, fr.begin);
+            for (const VItem& it : ws_.neg) ws_.vals[std::size_t(it.pos)] = it.v;
+            for (const VItem& it : ws_.pos) ws_.vals[std::size_t(it.pos)] = it.v;
+            for (int i = 0; i < m; ++i)
+                if (double(ws_.vals[std::size_t(i)]) <= thr) ++nl;
+            int li = 0, ri = nl;
+            std::int32_t* slot = ws_.slot.data();
+            for (int i = 0; i < m; ++i) {
+                const int at = (double(ws_.vals[std::size_t(i)]) <= thr) ? li++ : ri++;
+                dst[at] = src[i];
+                slot[src[i].row] = fr.begin + at;
+            }
+        } else {
+            const float* __restrict col = ds_.col(f);
+            const bool ml = best.missing_left;
+            auto goes_left = [col, thr, ml](std::int32_t row) noexcept {
+                const float v = col[row];
+                return (v != v) ? ml : (double(v) <= thr);
+            };
+            for (int i = 0; i < m; ++i)
+                if (goes_left(src[i].row)) ++nl;
+            int li = 0, ri = nl;
+            for (int i = 0; i < m; ++i) dst[goes_left(src[i].row) ? li++ : ri++] = src[i];
+        }
+        if (nl != best.n_left) throw std::runtime_error("random forest split partition mismatch");
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Per-tree sample weights, matching the specialized engines and sklearn 1.9.
+// ---------------------------------------------------------------------------
+
+struct WeightPlan {
+    int n = 0;
+    bool bootstrap = true;
+    int n_boot = 0;
+    bool balanced_subsample = false;
+    const double* cdf = nullptr;  // weighted bootstrap sampling
+    const double* sw = nullptr;   // bootstrap=False weights
+};
+
+inline void tree_weights(const Dataset& ds, const WeightPlan& wp, std::uint32_t tree_seed, Workspace& ws) {
+    const int n = wp.n;
+    ws.weights.resize(std::size_t(n));
+    double* w = ws.weights.data();
+    if (!wp.bootstrap) {
+        for (int i = 0; i < n; ++i) w[i] = wp.sw ? wp.sw[i] : 1.;
+        return;
+    }
+    ws.boot.resize(std::size_t(n));
+    generate_bootstrap_counts(tree_seed, n, wp.n_boot, wp.cdf, ws.boot.data());
+    for (int i = 0; i < n; ++i) w[i] = double(ws.boot[std::size_t(i)]);
+    if (!wp.balanced_subsample) return;
+    // compute_sample_weight("balanced", y, indices): per output, the balanced
+    // weights of the bootstrap draw (zero for classes it misses), multiplied
+    // across outputs in order.
+    std::vector<double> prod(std::size_t(n), 1.);
+    std::vector<std::int64_t> cnt;
+    std::vector<double> cw;
+    for (int o = 0; o < ds.outputs; ++o) {
+        const int k = ds.k_of[std::size_t(o)], off = ds.k_off[std::size_t(o)];
+        cnt.assign(std::size_t(k), 0);
+        for (int i = 0; i < n; ++i)
+            cnt[std::size_t(ds.lab[std::size_t(i) * std::size_t(ds.outputs) + std::size_t(o)] - off)] +=
+                ws.boot[std::size_t(i)];
+        int present = 0;
+        for (int c = 0; c < k; ++c) present += cnt[std::size_t(c)] > 0;
+        cw.assign(std::size_t(k), 0.);
+        for (int c = 0; c < k; ++c)
+            if (cnt[std::size_t(c)] > 0)
+                cw[std::size_t(c)] = double(wp.n_boot) / (double(present) * double(cnt[std::size_t(c)]));
+        for (int i = 0; i < n; ++i) {
+            const double v = cw[std::size_t(ds.lab[std::size_t(i) * std::size_t(ds.outputs) + std::size_t(o)] - off)];
+            prod[std::size_t(i)] = (o == 0) ? v : prod[std::size_t(i)] * v;
+        }
+    }
+    for (int i = 0; i < n; ++i) w[i] *= prod[std::size_t(i)];
+}
+
+}  // namespace general
+}  // namespace mlx_forest
+#pragma GCC visibility pop
