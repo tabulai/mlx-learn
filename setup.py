@@ -37,6 +37,8 @@ class MetalBuildExt(build_ext):
             self._embed_tree_library(ext)
         elif ext.name == "mlxlearn._kernels._tree_metal_query":
             self._embed_tree_query_library(ext)
+        elif ext.name == "mlxlearn._kernels._forest_metal":
+            self._embed_forest_library(ext)
         if ext.name != _RIDGE_LIBRARY:
             return super().build_extension(ext)
         out = Path(self.get_ext_fullpath(ext.name))
@@ -117,18 +119,19 @@ class MetalBuildExt(build_ext):
         sdk = [xcrun, "-sdk", "macosx"]
         objects = []
         try:
-            for name, delimiter in programs:
+            for item in programs:
+                name, delimiter = item[0], item[1]
+                fast_math = bool(item[2]) if len(item) > 2 else False
                 # The raw C++ literals also serve as the runtime compiler fallback.
                 source = (_KERNELS / name).read_text().split(f'R"{delimiter}(', 1)[1].split(f'){delimiter}"', 1)[0]
                 shader = directory / (Path(name).stem + ".metal")
                 obj = shader.with_suffix(".air")
                 shader.write_text(source)
-                subprocess.run(
-                    [*sdk, "metal", "-std=macos-metal2.3", "-mmacosx-version-min=11.0",
-                     "-fno-fast-math", f"-fmodules-cache-path={directory}/modules",
-                     "-c", str(shader), "-o", str(obj)],
-                    check=True, capture_output=True,
-                )
+                cmd = [*sdk, "metal", "-std=macos-metal2.3", "-mmacosx-version-min=11.0"]
+                if not fast_math:
+                    cmd.append("-fno-fast-math")
+                cmd.extend([f"-fmodules-cache-path={directory}/modules", "-c", str(shader), "-o", str(obj)])
+                subprocess.run(cmd, check=True, capture_output=True)
                 objects.append(str(obj))
             library = directory / f"{label}.metallib"
             subprocess.run([*sdk, "metallib", *objects, "-o", str(library)],
@@ -227,6 +230,20 @@ class MetalBuildExt(build_ext):
             macro="MLX_TREE_QUERY_EMBEDDED_LIBRARY",
         )
 
+    def _embed_forest_library(self, extension):
+        """Compile the forest training and query shaders to AIR plus an Apple Silicon archive."""
+        self._embed_metallib(
+            extension,
+            label="forest",
+            programs=(
+                ("_forest_shaders.h", "FOREST"),
+                ("_forest_train_shaders.h", "FOREST_TRAIN", True),
+            ),
+            header_name="_forest_metallib.h",
+            symbol="forest_metallib",
+            macro="MLX_FOREST_EMBEDDED_LIBRARY",
+        )
+
 
 extensions = []
 options = {}
@@ -301,18 +318,31 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
     )
     for module, source in (
         ("mlxlearn._kernels._tree_cpu_native", "src/mlxlearn/_kernels/_tree_cpu_native.cpp"),
+        ("mlxlearn._kernels._forest_cpu_native", "src/mlxlearn/_kernels/_forest_cpu_native.cpp"),
         ("mlxlearn._solvers._smo_native", "src/mlxlearn/_solvers/_smo_native.cpp"),
         ("mlxlearn._solvers._smo_block_native", "src/mlxlearn/_solvers/_smo_block_native.cpp"),
         ("mlxlearn._kernels._svc_cpu_native", "src/mlxlearn/_kernels/_svc_cpu_native.cpp"),
     ):
+        depends = []
+        if module == "mlxlearn._kernels._tree_cpu_native":
+            depends = ["src/mlxlearn/_kernels/_radius_common.h", "src/mlxlearn/_kernels/_tree_builder.h"]
+        elif module == "mlxlearn._kernels._forest_cpu_native":
+            depends = [
+                "src/mlxlearn/_kernels/_radius_common.h",
+                "src/mlxlearn/_kernels/_tree_builder.h",
+                "src/mlxlearn/_kernels/_forest_builder.h",
+                "src/mlxlearn/_kernels/_forest_fast_cpu.h",
+            ]
+        extra_compile_args = ["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"]
+        if module == "mlxlearn._kernels._forest_cpu_native":
+            extra_compile_args.append("-mcpu=apple-m1")
         extensions.append(
             Extension(
                 module,
                 [source],
-                depends=["src/mlxlearn/_kernels/_radius_common.h", "src/mlxlearn/_kernels/_tree_builder.h"]
-                if module == "mlxlearn._kernels._tree_cpu_native" else [],
+                depends=depends,
                 language="c++",
-                extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"],
+                extra_compile_args=extra_compile_args,
                 extra_link_args=["-framework", "Accelerate"]
                 if module == "mlxlearn._kernels._svc_cpu_native" else [],
                 optional=True,
@@ -322,6 +352,9 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         ("_tree_fit_metal", ["_tree_fit_metal.mm", "_tree_hist_metal.mm"],
          ["_tree_builder.h", "_tree_fit_shaders.h"]),
         ("_tree_metal_query", ["_tree_metal_query.mm"], []),
+        ("_forest_metal", ["_forest_metal.mm"],
+         ["_tree_builder.h", "_forest_builder.h", "_forest_fast_cpu.h",
+          "_forest_shaders.h", "_forest_train_shaders.h"]),
     ):
         directory = "src/mlxlearn/_kernels/"
         extensions.append(Extension(
@@ -329,7 +362,8 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             [directory + source for source in sources],
             depends=[directory + header for header in ["_radius_common.h", *headers]],
             language="c++",
-            extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off"],
+            extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off",
+                                *(["-mcpu=apple-m1"] if module == "_forest_metal" else [])],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
             optional=True,
         ))

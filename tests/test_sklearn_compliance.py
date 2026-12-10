@@ -26,6 +26,7 @@ import pytest
 from sklearn.utils.estimator_checks import check_estimator
 
 from mlxlearn.decomposition import PCA
+from mlxlearn.ensemble import RandomForestClassifier
 from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
@@ -56,6 +57,11 @@ INHERITED_FAILURES: dict[str, set[str]] = {
         "check_sample_weight_equivalence_on_dense_data",
         "check_sample_weight_equivalence_on_sparse_data",
     },
+    "RandomForestClassifier": {
+        "check_sample_weight_equivalence_on_dense_data",
+        "check_sample_weight_equivalence_on_sparse_data",
+        "check_classifiers_one_label_sample_weights",
+    },
 }
 
 #: (estimator class name, check name) -> "RULE: justification", for checks
@@ -79,6 +85,7 @@ LAYER1 = [
     PCA,
     SVC,
     DecisionTreeClassifier,
+    RandomForestClassifier,
 ]
 LAYER2 = [
     patched.NearestNeighbors,
@@ -149,11 +156,16 @@ def test_inherited_failures_match_what_sklearn_declares():
     if get_expected is None:
         pytest.skip("scikit-learn no longer exposes _get_expected_failed_checks")
 
+    import sklearn.ensemble
     import sklearn.linear_model
     import sklearn.svm
 
-    for base, name in ((sklearn.svm.SVC, "SVC"), (sklearn.linear_model.LogisticRegression, "LogisticRegression"),
-                       (sklearn.linear_model.Ridge, "Ridge")):
+    for base, name in (
+        (sklearn.svm.SVC, "SVC"),
+        (sklearn.linear_model.LogisticRegression, "LogisticRegression"),
+        (sklearn.linear_model.Ridge, "Ridge"),
+        (sklearn.ensemble.RandomForestClassifier, "RandomForestClassifier"),
+    ):
         declared = set(get_expected(base()))
         assert INHERITED_FAILURES[name] == declared, (
             f"scikit-learn's expected failures for {name} changed to {sorted(declared)}; "

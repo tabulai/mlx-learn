@@ -56,11 +56,13 @@ def _best_threshold(values, codes, weights, min_leaf, min_weight_leaf):
 # SPDX-License-Identifier: BSD-3-Clause
 # Adapted 2026-12-01 from sklearn/tree/_splitter.pyx and utils/_random.pxd to
 # apply seeded feature ordering to NumPy's weighted split candidates.
-def _split(X, rows, codes, weights, min_leaf, min_weight_leaf, features, constants, seed):
+def _split(X, rows, codes, weights, min_leaf, min_weight_leaf, features, constants, seed, max_features):
     known, end = len(constants), len(features)
     fixed, drawn = known, 0
+    n_visited, n_sampled = 0, 0
     best = None
-    while end > fixed:
+    while end > fixed and (n_visited < max_features or n_sampled == 0):
+        n_visited += 1
         seed = seed or 1
         seed ^= (seed << 13) & 0xFFFFFFFF
         seed ^= seed >> 17
@@ -77,6 +79,7 @@ def _split(X, rows, codes, weights, min_leaf, min_weight_leaf, features, constan
             features[index], features[fixed] = features[fixed], feature
             fixed += 1
             continue
+        n_sampled += 1
         end -= 1
         features[index], features[end] = features[end], feature
         candidate = _best_threshold(values, codes, weights, min_leaf, min_weight_leaf)
@@ -97,11 +100,16 @@ def fit_reference(
     min_impurity_decrease,
     weights,
     min_weight_leaf,
+    max_features=None,
 ):
     """Return preorder nodes, class masses per node, and maximum depth."""
     if weights is None:
         weights = np.ones(len(codes), dtype=np.float64)
+    if max_features is None:
+        max_features = X.shape[1]
     root = np.flatnonzero(weights)
+    if not len(root):
+        return [(-1, -1, -2, 0, -2.0, 0.0)], [np.zeros(n_classes, dtype=np.float64)], 0
     total_weight = weights[root].sum()
     features = list(range(X.shape[1]))
     nodes, counts = [], []
@@ -131,7 +139,7 @@ def fit_reference(
         ):
             continue
         split, constants, seed = _split(
-            X, rows, y, w, min_leaf, min_weight_leaf, features, constants, seed
+            X, rows, y, w, min_leaf, min_weight_leaf, features, constants, seed, max_features
         )
         if split is None:
             continue
