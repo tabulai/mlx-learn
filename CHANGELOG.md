@@ -28,6 +28,17 @@ All notable changes to this project are documented here. The format follows
 
 - Importing `mlxlearn.ensemble` no longer fails when the native forest
   extension is missing.
+- `RandomForestClassifier` bootstraps the way the installed scikit-learn does.
+  With 1.7 and 1.8, rows are drawn uniformly, each tree weighs a row by its
+  sample and class weight times its draw count, a fractional `max_samples` is
+  rounded from the row count, and an integer `max_samples` may not exceed it.
+  `estimators_samples_` and out-of-bag scores use the same draws. Previously
+  every version followed 1.9, which draws rows in proportion to their weights.
+  Integer and uniform weights keep the Metal and fast CPU engines.
+- Cost-complexity pruning computes node risks in the same order as
+  scikit-learn. A branch whose effective alpha equals `ccp_alpha` up to
+  rounding is now kept or pruned as scikit-learn does it, in forests and in
+  `DecisionTreeClassifier`.
 
 ## [0.1.10] — 2026-12-09
 

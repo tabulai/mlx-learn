@@ -128,6 +128,15 @@ def test_entropy_exact_parity(criterion, params):
     _assert_forest_matches_sklearn(model, ref, X[::7])
 
 
+def test_ccp_alpha_boundary_matches_sklearn():
+    # Tree 8 has a weakest link whose effective alpha is 0.005 before rounding;
+    # computing risks as weighted_n * impurity / total, as scikit-learn does,
+    # rounds it just above ccp_alpha and keeps the branch.
+    _, X, y, _ = _mixed_data()
+    model, ref = _fit_pair(X, y, n_estimators=12, random_state=11, ccp_alpha=0.005)
+    _assert_forest_matches_sklearn(model, ref, X[::7])
+
+
 @needs_fixed_missing
 @pytest.mark.parametrize("criterion", ["gini", "entropy"])
 @pytest.mark.parametrize("params", PARAMS)
@@ -206,10 +215,19 @@ def test_sparse_inputs_are_not_modified_and_reject_missing_values():
     ],
 )
 def test_multi_output_exact_parity(criterion, params):
-    if "class_weight" in params and SKLEARN < (1, 9):
-        pytest.skip("bootstrap class weights follow scikit-learn 1.9's weighted sampling")
     rng, X, _, Y = _mixed_data()
     model, ref = _fit_pair(X, Y, n_estimators=10, random_state=6, criterion=criterion, **params)
+    if params.get("class_weight") == "balanced" and SKLEARN < (1, 9):
+        # Before 1.9 bootstrap trees weigh each row by its balanced class weight
+        # times its draw count. Like any non-dyadic sample_weight, such float
+        # weights sum with different rounding than scikit-learn's in near-tied
+        # splits, so only the bootstrap draws and each tree's root must agree.
+        for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
+            t1, t2 = e1.tree_, e2.tree_
+            assert t1.n_node_samples[0] == t2.n_node_samples[0]
+            np.testing.assert_allclose(t1.weighted_n_node_samples[0], t2.weighted_n_node_samples[0], rtol=1e-12)
+            np.testing.assert_allclose(t1.value[0], t2.value[0], atol=1e-12)
+        return
     _assert_forest_matches_sklearn(model, ref, X[::5])
     if SKLEARN < (1, 8):
         return

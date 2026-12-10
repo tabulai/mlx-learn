@@ -35,9 +35,17 @@ from ..tree._structure import NODE_DTYPE, Tree, native_encode_labels
 
 _MAX_INT = int(np.iinfo(np.int32).max)
 _CRITERIA = {"gini": 0, "entropy": 1, "log_loss": 1}
+_SKLEARN = tuple(int(p) for p in sklearn_version.split(".")[:2])
 # scikit-learn 1.9 moved the split that sends only missing values right from
 # after both missing-value search passes to after the first; exact ties follow it.
-_MISSING_SPLIT_LAST = tuple(int(p) for p in sklearn_version.split(".")[:2]) < (1, 9)
+_MISSING_SPLIT_LAST = _SKLEARN < (1, 9)
+# scikit-learn 1.9 draws bootstrap rows in proportion to sample_weight (folded
+# with class weights) and fits each tree on the draw counts. Earlier releases
+# draw uniformly and fit each tree on sample_weight * counts.
+_WEIGHTED_BOOTSTRAP = _SKLEARN >= (1, 9)
+# Total tree weight below which the native engines keep sample_weight * counts
+# as exact integers (see BootstrapWeights in _forest_builder.h).
+_INTEGER_SCALED_LIMIT = 1 << 24
 
 
 def _load_cpu_native():
@@ -98,8 +106,17 @@ def _resolve_max_features(max_features, n_features: int) -> int:
 
 
 def _resolve_n_samples_bootstrap(n_samples: int, max_samples, sample_weight) -> int:
+    """Bootstrap draw size, as the installed scikit-learn's ``_get_n_samples_bootstrap``."""
     if max_samples is None:
         return n_samples
+    if not _WEIGHTED_BOOTSTRAP:
+        if isinstance(max_samples, Integral):
+            if max_samples > n_samples:
+                raise ValueError(
+                    f"`max_samples` must be <= n_samples={n_samples} but got value {max_samples}"
+                )
+            return int(max_samples)
+        return max(round(n_samples * max_samples), 1)
     if isinstance(max_samples, Integral):
         return int(max_samples)
     if sample_weight is None:
@@ -121,10 +138,18 @@ def _resolve_n_samples_bootstrap(n_samples: int, max_samples, sample_weight) -> 
 
 
 def _compute_balanced_class_weight(classes, y, sample_weight):
-    try:
-        return compute_class_weight("balanced", classes=classes, y=y, sample_weight=sample_weight)
-    except TypeError:
+    # scikit-learn < 1.9 forests balance classes by row counts, ignoring sample_weight.
+    if not _WEIGHTED_BOOTSTRAP:
         return compute_class_weight("balanced", classes=classes, y=y)
+    return compute_class_weight("balanced", classes=classes, y=y, sample_weight=sample_weight)
+
+
+def _integer_scaled_bootstrap(sample_weight, n_samples_bootstrap: int) -> bool:
+    """Whether sklearn < 1.9's tree weights ``sample_weight * counts`` stay small integers."""
+    return bool(
+        np.all(sample_weight == np.floor(sample_weight))
+        and float(np.max(sample_weight)) * n_samples_bootstrap < _INTEGER_SCALED_LIMIT
+    )
 
 
 def _validate_multi_output_targets(forest, y, sample_weight):
@@ -132,10 +157,11 @@ def _validate_multi_output_targets(forest, y, sample_weight):
     validate = SklearnRandomForestClassifier._validate_y_class_weight
     if "sample_weight" in signature(validate).parameters:
         return validate(forest, y, sample_weight)
-    return validate(forest, y)  # scikit-learn < 1.8
+    return validate(forest, y)  # scikit-learn < 1.9
 
 
 def _generate_sample_indices_py(seed: int, n_samples: int, n_boot: int, sample_weight):
+    """Bootstrap rows; ``sample_weight`` is the draw weight (None before sklearn 1.9)."""
     rng = check_random_state(int(seed))
     if sample_weight is None:
         return rng.randint(0, n_samples, n_boot).astype(np.int32)
@@ -560,15 +586,18 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
 
         n = len(X)
         n_classes = len(classes)
+        draw_weight = sample_weight if _WEIGHTED_BOOTSTRAP else None
         results = []
         for seed_val in tree_seeds:
             tree_seed = int(seed_val)
             splitter_seed = int(check_random_state(tree_seed).randint(0, _MAX_INT))
             if self.bootstrap:
                 indices = _generate_sample_indices_py(
-                    tree_seed, n, n_samples_bootstrap, sample_weight
+                    tree_seed, n, n_samples_bootstrap, draw_weight
                 )
                 w = np.bincount(indices, minlength=n).astype(np.float64)
+                if sample_weight is not None and not _WEIGHTED_BOOTSTRAP:
+                    w = sample_weight * w
                 if balanced_subsample:
                     w = w * compute_sample_weight("balanced", codes, indices=indices)
             else:
@@ -639,6 +668,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             bool(balanced_subsample),
             n_threads,
             _MISSING_SPLIT_LAST,
+            _WEIGHTED_BOOTSTRAP,
         )
         return packed, counts, depths, [True] * len(packed), missing
 
@@ -835,7 +865,18 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             combined_sw is None
             or (combined_sw[0] > 0.0 and bool(np.all(combined_sw == combined_sw[0])))
         )
-        integer_weight_path = (not balanced_subsample) and (self.bootstrap or sw_uniform)
+        # Largest total weight one bootstrap tree can hold on the integer engines.
+        boot_weight_bound = n_samples_bootstrap
+        if not self.bootstrap:
+            integer_weights = sw_uniform
+        elif _WEIGHTED_BOOTSTRAP or sw_uniform:
+            integer_weights = True  # draw counts, scaled at most by one constant
+        else:
+            # sklearn < 1.9 fits each tree on sample_weight * counts.
+            integer_weights = _integer_scaled_bootstrap(combined_sw, n_samples_bootstrap)
+            if integer_weights:
+                boot_weight_bound = int(np.max(combined_sw)) * n_samples_bootstrap
+        integer_weight_path = not balanced_subsample and integer_weights
         if device == "gpu":
             if general or (native_checks_X and np.isnan(X).any()):
                 raise UnsupportedInputError(
@@ -928,7 +969,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                     min_leaf=min_leaf,
                     min_weight_fraction_leaf=float(self.min_weight_fraction_leaf),
                     min_impurity_decrease=float(self.min_impurity_decrease),
-                    n_samples_bootstrap=int(n_samples_bootstrap) if self.bootstrap else 0,
+                    n_samples_bootstrap=int(boot_weight_bound) if self.bootstrap else 0,
                 )
             ):
                 metal = _metal_module(False)
@@ -970,6 +1011,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                         bool(balanced_subsample),
                         n_threads,
                         1 if device == "auto" else 0,
+                        _WEIGHTED_BOOTSTRAP,
                     )
                     if raw_result is not None:
                         backend = "mlx"
@@ -1000,6 +1042,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                             combined_sw,
                             bool(balanced_subsample),
                             n_threads,
+                            _WEIGHTED_BOOTSTRAP,
                         )
                         backend = "cpu"
                         solver = "quantile-native"
@@ -1171,7 +1214,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 X,
                 tree_seeds,
                 int(self._n_samples_bootstrap),
-                self._sample_weight,
+                self._draw_weight(),
                 n_threads,
                 bool(np.isnan(X).any()),
             )
@@ -1217,17 +1260,21 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         y_true = codes.reshape(n, -1).astype(np.float64)
         self.oob_score_ = scoring_fn(y_true, np.argmax(oob_pred, axis=1))
 
+    def _draw_weight(self):
+        """Weights the bootstrap draws rows by: sklearn >= 1.9 only, else uniform."""
+        return self._sample_weight if _WEIGHTED_BOOTSTRAP else None
+
     def _bootstrap_indices(self, est):
         n_boot = int(self._n_samples_bootstrap)
         if _cpu_native is not None:
             return np.frombuffer(
                 _cpu_native.bootstrap_indices(
-                    int(est.random_state), self._n_samples, n_boot, self._sample_weight
+                    int(est.random_state), self._n_samples, n_boot, self._draw_weight()
                 ),
                 dtype=np.int32,
             )
         return _generate_sample_indices_py(
-            est.random_state, self._n_samples, n_boot, self._sample_weight
+            est.random_state, self._n_samples, n_boot, self._draw_weight()
         )
 
     def _query_metal(self, X, mode: int, operation: str):

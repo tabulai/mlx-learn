@@ -152,26 +152,41 @@ class Tree:
 
         A limit of None records the full pruning path. Otherwise compact the
         surviving preorder nodes and return the subtree for that alpha.
+
+        The float64 arithmetic follows scikit-learn's ``_cost_complexity_prune``
+        operation for operation, so near-tied weakest links resolve the same way.
         """
         nodes = self.nodes
         left, right = nodes["left"], nodes["right"]
         active = left != -1
-        risk = self.weighted_n_node_samples / self.weighted_n_node_samples[0] * self.impurity
-        subtree_risk = risk.copy()
+        weighted = self.weighted_n_node_samples
+        risk = weighted * self.impurity / weighted[0]
         leaves = np.ones(self.node_count, dtype=np.intp)
         end = np.arange(1, self.node_count + 1)
         for i in np.flatnonzero(active)[::-1]:
-            subtree_risk[i] = subtree_risk[left[i]] + subtree_risk[right[i]]
             leaves[i] = leaves[left[i]] + leaves[right[i]]
             end[i] = end[right[i]]
+        parents = self._parents()
+
+        # A branch's risk is the sum of its leaves' risks, added to every
+        # ancestor in leaf index order, as scikit-learn does.
+        risk_list, parent_list = risk.tolist(), parents.tolist()
+        branch_risk = [0.0] * self.node_count
+        for leaf in np.flatnonzero(~active).tolist():
+            leaf_risk = risk_list[leaf]
+            branch_risk[leaf] = leaf_risk
+            node = parent_list[leaf]
+            while node >= 0:
+                branch_risk[node] += leaf_risk
+                node = parent_list[node]
+        subtree_risk = np.array(branch_risk, dtype=np.float64)
 
         alphas, impurities = [0.0], [subtree_risk[0]]
-        parents = self._parents()
         keep = np.ones(self.node_count, dtype=bool)
         while active[0]:
             branches = np.flatnonzero(active)
             candidates = (risk[branches] - subtree_risk[branches]) / (leaves[branches] - 1)
-            pos = np.argmin(candidates)
+            pos = np.argmin(candidates)  # first minimal node, as scikit-learn's strict <
             i, alpha = branches[pos], candidates[pos]
             if max_alpha is not None and alpha > max_alpha:
                 break
@@ -179,6 +194,9 @@ class Tree:
             keep[i + 1:end[i]] = False
             extra_risk = risk[i] - subtree_risk[i]
             removed = leaves[i] - 1
+            leaves[i] = 1
+            subtree_risk[i] = risk[i]
+            i = parents[i]
             while i >= 0:
                 leaves[i] -= removed
                 subtree_risk[i] += extra_risk
