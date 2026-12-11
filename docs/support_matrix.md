@@ -161,9 +161,11 @@ unsupported.
 | Fit | Engine |
 |---|---|
 | Dense, finite, single-output, Gini | Specialized exact engines: NEON CPU histograms, and a hybrid Metal and CPU builder with `device="gpu"` or above the automatic crossover. |
-| Entropy or log loss, missing values, sparse input, or multi-output targets | A multithreaded native port of scikit-learn's best splitter on CPU. Features with at most 256 distinct values use per-node histograms, continuous features use radix sorts, and sparse columns visit only their nonzero entries. With integer weights, exact bounds skip candidate splits that cannot beat the best one. `device="gpu"` raises `UnsupportedInputError` for these fits. |
+| Entropy or log loss, missing values, sparse input, multi-output targets, or fractional weights | A multithreaded native port of scikit-learn's best splitter on CPU. Features with at most 256 distinct values use per-node histograms, continuous features use radix sorts, and sparse columns visit only their nonzero entries. With integer weights, exact bounds skip candidate splits that cannot beat the best one. With fractional weights on dense data, it trains in scikit-learn's own sample order. `device="gpu"` raises `UnsupportedInputError` for these fits. |
 
-A Gini fit on dense data that contains NaN moves to the second engine.
+A Gini fit on dense data that contains NaN moves to the second engine. So does
+a Gini fit with fractional weights: `class_weight="balanced_subsample"`, or
+sample or class weights without bootstrap.
 
 Dense queries may contain missing values for every forest, as in scikit-learn.
 A NaN follows the direction learned in training or, where training saw no
@@ -175,12 +177,25 @@ Multi-output forests return one probability array per output.
 Out-of-bag scores for multi-output targets need binary outputs, as in
 scikit-learn.
 
-Integer sample weights reproduce scikit-learn's trees exactly. Bootstrap
-counts, unit weights and uniform integer weights all qualify. Fractional
-weights can sum class weights in a different order than scikit-learn: for
-example, `class_weight="balanced"` without bootstrap, or
-`"balanced_subsample"`. Two splits that tie exactly in real arithmetic can
-then resolve differently, so those trees may differ.
+Sample and class weights reproduce scikit-learn's trees exactly on dense data.
+Integer weights, such as bootstrap counts, sum exactly in any order. Fractional
+weights round as they accumulate, so scikit-learn's class sums depend on the
+order its samples array visits rows. Splits that tie in real arithmetic, which
+is common at small nodes, are then decided by that rounding. Dense fits with
+fractional weights therefore keep scikit-learn's sample order: the same
+in-place sort, missing-value moves and final partition at every node, and the
+same running class sums. Thresholds and impurities match bit for bit. Three
+gaps remain:
+
+- Sparse input with fractional weights sums in a different order, so trees can
+  differ at near-tied splits.
+- With bootstrap off, a uniform weight that is not a power of two (for example
+  0.1 or 3 on every sample) trains on the Gini engines as unit weights scaled
+  afterwards. Near-tied splits can then resolve differently. Unit weights and
+  other power-of-two constants are exact.
+- With fractional weights, node values and weighted sample counts can differ
+  from scikit-learn's in the last bit. They are rebuilt from the class sums,
+  while scikit-learn adds the sample weights one by one.
 
 Missing values follow scikit-learn 1.8 and later. In two places scikit-learn
 1.7 handled them in a way 1.8 fixed, so trees grown on data with missing values

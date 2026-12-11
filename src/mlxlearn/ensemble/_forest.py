@@ -39,6 +39,10 @@ _CRITERIA = {"gini": 0, "entropy": 1, "log_loss": 1}
 # scikit-learn 1.9 moved the split that sends only missing values right from
 # after both missing-value search passes to after the first; exact ties follow it.
 _MISSING_SPLIT_LAST = tuple(int(p) for p in sklearn_version.split(".")[:2]) < (1, 9)
+# Faithful-order training (scikit-learn's own sample order and rounding): 0 uses
+# it for dense trees with fractional weights, 1 for every dense tree, -1 never.
+# Tests force 1 to check it against integer-weight fits too.
+_FAITHFUL_ORDER = 0
 
 
 def _load_cpu_native():
@@ -640,6 +644,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             bool(balanced_subsample),
             n_threads,
             _MISSING_SPLIT_LAST,
+            _FAITHFUL_ORDER,
         )
         return packed, counts, depths, [True] * len(packed), missing
 
@@ -1001,9 +1006,12 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                             combined_sw,
                             bool(balanced_subsample),
                             n_threads,
+                            _FAITHFUL_ORDER,
                         )
                         backend = "cpu"
-                        solver = "quantile-native"
+                        # Fractional weights train on the port of sklearn's
+                        # splitter, in sklearn's own sample order.
+                        solver = "quantile-native" if integer_weight_path else "exact-native"
                         if device == "auto" and reason == "selected":
                             reason = "below-crossover"
                     else:

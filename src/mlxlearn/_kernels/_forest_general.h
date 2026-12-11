@@ -11,8 +11,13 @@
 //   - the floating-point contractions of scikit-learn's compiled criterion
 //     (verified bit for bit against its stored node impurities).
 // Integer sample weights (bootstrap counts, unit or uniform weights) reproduce
-// scikit-learn's trees exactly. With fractional weights the class sums can be
-// accumulated in a different order, which only matters for exact score ties.
+// scikit-learn's trees exactly: every class sum is an exact integer, whatever
+// the order of accumulation. Fractional weights round, so the sums depend on
+// the order scikit-learn visits samples, and splits that tie in real arithmetic
+// (common at small nodes) are decided by that rounding. For those, dense fits
+// switch to a faithful-order mode that keeps scikit-learn's own `samples` array:
+// the same in-place introsort, missing-value swaps and final partition, and the
+// criterion's forward-or-reverse update rule (see `evaluate_faithful`).
 //
 // Speed comes from multithreading across trees, column-major features,
 // per-node histograms for features with at most 256 distinct values, LSD radix
@@ -49,6 +54,7 @@ struct Dataset {
     const std::int64_t* sp_ptr = nullptr;
 
     std::vector<std::uint8_t> has_nan;   // dense only
+    bool any_nan = false;
     std::vector<std::uint8_t> constant;  // finite and constant over every row
     // Dense features with few distinct values get one-byte codes for histograms.
     std::vector<std::int32_t> n_codes;
@@ -121,6 +127,7 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
             ds.n_codes[f] = collect_codes(c, n, nan, ds.code_vals.data() + f * 256u);
         }
     });
+    for (int f = 0; f < d; ++f) ds.any_nan = ds.any_nan || ds.has_nan[std::size_t(f)] != 0;
     std::size_t total = 0;
     for (int f = 0; f < d; ++f) {
         if (ds.n_codes[std::size_t(f)] > 0) {
@@ -261,7 +268,7 @@ struct Criterion {
 
 struct Sample {
     std::int32_t row;
-    std::int32_t pad;
+    std::int32_t y;  // flat class index of a single-output row (0 otherwise)
     double w;
 };
 
@@ -288,10 +295,10 @@ struct GenTree {
 struct Workspace {
     RawVector<Sample> bank[2];
     std::vector<std::int32_t> features, constant_features, slot;
-    std::vector<VItem> items, tmp, neg, pos;
+    std::vector<VItem> items, tmp, neg, pos, orig;
     std::vector<float> vals;
     std::vector<double> l, t, m, z, hist, hist_w, child;
-    std::vector<std::int32_t> hist_n, boot;
+    std::vector<std::int32_t> hist_n, boot, ties;
     std::vector<double> weights;
     std::vector<std::int32_t> miss;
     struct Frame {
@@ -351,6 +358,172 @@ inline void sort_vitems(VItem* __restrict a, VItem* __restrict tmp, int m) noexc
 }
 
 // ---------------------------------------------------------------------------
+// scikit-learn's simultaneous_sort(use_three_way_partition=True), ported line
+// for line from sklearn/utils/_sorting.pyx. The order it leaves equal values in
+// decides the order the criterion accumulates class weights, so wherever values
+// tie the faithful-order mode must use it, not another (stable or faster) sort.
+// ---------------------------------------------------------------------------
+
+namespace sksort {
+
+// The algorithm swaps (value, index) pairs and compares values only, so the
+// final order is a function of the values alone: sorting compact (value,
+// position) items and then permuting the samples gives sklearn's order.
+using Item = VItem;
+
+inline void swap2(Item* __restrict a, std::ptrdiff_t i, std::ptrdiff_t j) noexcept { std::swap(a[i], a[j]); }
+
+// Median of three pivot selection, after Bentley and McIlroy (1993).
+inline float median3(const Item* a, std::ptrdiff_t n) noexcept {
+    const float x = a[0].v, y = a[n / 2].v, z = a[n - 1].v;
+    if (x < y) {
+        if (y < z) return y;
+        if (x < z) return z;
+        return x;
+    }
+    if (y < z) {
+        if (x < z) return x;
+        return z;
+    }
+    return y;
+}
+
+inline void sift_down(Item* a, std::ptrdiff_t start, std::ptrdiff_t end) noexcept {
+    std::ptrdiff_t root = start;
+    while (true) {
+        const std::ptrdiff_t child = root * 2 + 1;
+        std::ptrdiff_t maxind = root;
+        if (child < end && a[maxind].v < a[child].v) maxind = child;
+        if (child + 1 < end && a[maxind].v < a[child + 1].v) maxind = child + 1;
+        if (maxind == root) break;
+        swap2(a, root, maxind);
+        root = maxind;
+    }
+}
+
+inline void heapsort(Item* a, std::ptrdiff_t n) noexcept {
+    std::ptrdiff_t start = (n - 2) / 2;  // n > 15 here
+    std::ptrdiff_t end = n;
+    while (true) {
+        sift_down(a, start, end);
+        if (start == 0) break;
+        --start;
+    }
+    end = n - 1;
+    while (end > 0) {
+        swap2(a, 0, end);
+        sift_down(a, 0, end);
+        --end;
+    }
+}
+
+inline void insertion_sort(Item* a, std::ptrdiff_t n) noexcept {
+    for (std::ptrdiff_t i = 1; i < n; ++i) {
+        const Item t = a[i];
+        std::ptrdiff_t j = i;
+        while (j > 0 && a[j - 1].v > t.v) {
+            a[j] = a[j - 1];
+            --j;
+        }
+        a[j] = t;
+    }
+}
+
+inline void introsort_3way(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd) noexcept {
+    while (n > 15) {
+        if (maxd <= 0) {  // max depth limit exceeded ("gone quadratic")
+            heapsort(a, n);
+            return;
+        }
+        --maxd;
+        const float pivot = median3(a, n);
+        std::ptrdiff_t i = 0, l = 0, r = n;
+        while (i < r) {
+            const float v = a[i].v;
+            if (v < pivot) {
+                swap2(a, i, l);
+                ++i;
+                ++l;
+            } else if (v > pivot) {
+                --r;
+                swap2(a, i, r);
+            } else {
+                ++i;
+            }
+        }
+        introsort_3way(a, l, maxd);
+        a += r;
+        n -= r;
+    }
+    insertion_sort(a, n);
+}
+
+inline void simultaneous_sort(Item* a, std::ptrdiff_t n) noexcept {
+    if (n == 0) return;
+    const std::ptrdiff_t maxd = 2 * std::ptrdiff_t(std::log2(double(n)));
+    introsort_3way(a, n, maxd);
+}
+
+// The same introsort, shortened with an ascending copy of the input (`sorted`)
+// and `ties[k]`, the number of j in [1, k] with sorted[j] == sorted[j - 1].
+// A three-way partition never separates equal values, so every subarray the
+// introsort visits holds exactly the items of one block sorted[S, S + n). When
+// that block has no ties, its ascending order is unique and the introsort would
+// leave exactly it: copy it instead of sorting.
+struct TieIndex {
+    const Item* sorted;
+    const std::int32_t* ties;
+    bool any(std::ptrdiff_t S, std::ptrdiff_t n) const noexcept { return n > 1 && ties[S + n - 1] != ties[S]; }
+};
+
+inline void introsort_3way_ties(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const TieIndex& t,
+                                std::ptrdiff_t S) noexcept {
+    while (n > 15) {
+        if (!t.any(S, n)) {
+            std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(Item));
+            return;
+        }
+        if (maxd <= 0) {
+            heapsort(a, n);
+            return;
+        }
+        --maxd;
+        const float pivot = median3(a, n);
+        std::ptrdiff_t i = 0, l = 0, r = n;
+        while (i < r) {
+            const float v = a[i].v;
+            if (v < pivot) {
+                swap2(a, i, l);
+                ++i;
+                ++l;
+            } else if (v > pivot) {
+                --r;
+                swap2(a, i, r);
+            } else {
+                ++i;
+            }
+        }
+        introsort_3way_ties(a, l, maxd, t, S);
+        a += r;
+        n -= r;
+        S += r;
+    }
+    if (!t.any(S, n)) {
+        std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(Item));
+        return;
+    }
+    insertion_sort(a, n);
+}
+
+inline void simultaneous_sort_ties(Item* a, std::ptrdiff_t n, const TieIndex& t) noexcept {
+    if (n == 0) return;
+    const std::ptrdiff_t maxd = 2 * std::ptrdiff_t(std::log2(double(n)));
+    introsort_3way_ties(a, n, maxd, t, 0);
+}
+
+}  // namespace sksort
+
+// ---------------------------------------------------------------------------
 // Tree builder
 // ---------------------------------------------------------------------------
 
@@ -364,6 +537,9 @@ struct Params {
     // scikit-learn < 1.9 evaluates the split that sends only missing values
     // right after both missing-value passes; 1.9 evaluates it after the first.
     bool missing_split_last = false;
+    // Faithful-order mode: 0 = when a dense tree's weights are fractional,
+    // 1 = always for dense data (tests), -1 = never.
+    int faithful = 0;
 };
 
 class Builder {
@@ -393,19 +569,26 @@ public:
         int size = 0;
         total_w_ = 0.;
         bool integral = true;
+        const bool single = ds_.outputs == 1;
         for (int r = 0; r < n; ++r) {
             const double w = weights[r];
             total_w_ += w;
             integral = integral && w == std::floor(w);
             if (w != 0.) {
                 if (ds_.sparse) ws_.slot[std::size_t(r)] = size;
-                root[size++] = {r, 0, w};
+                root[size++] = {r, single ? ds_.lab[std::size_t(r)] : 0, w};
             }
         }
         // Integer weights keep every class sum an exact integer, so cheap exact
         // bounds can rule out candidates before the exact sklearn arithmetic.
         screen_ = integral && total_w_ < 9.0e15 &&
                   (crit_.criterion == kGini || (xlogx_ && total_w_ < double(xlogx_size_)));
+        // Fractional weights round, so sums must follow scikit-learn's sample
+        // order. scikit-learn < 1.9 handled missing values with another
+        // criterion protocol, which this mode does not reproduce.
+        faithful_ = !ds_.sparse && p_.faithful >= 0 && (p_.faithful > 0 || !integral) &&
+                    !(p_.missing_split_last && ds_.any_nan);
+        if (faithful_) screen_ = false;
 
         out.nodes.clear();
         out.counts.clear();
@@ -425,7 +608,10 @@ public:
                 (fr.left ? parent.left : parent.right) = node_id;
             }
             out.depth = std::max(out.depth, fr.depth);
-            Sample* src = ws_.bank[fr.depth & 1].data() + fr.begin;
+            // The faithful-order mode permutes one samples array in place, as
+            // scikit-learn does; otherwise each depth reads the bank the parent
+            // partitioned into.
+            Sample* src = ws_.bank[faithful_ ? 0 : (fr.depth & 1)].data() + fr.begin;
             const int m = fr.size;
 
             double* __restrict t = ws_.t.data();
@@ -460,8 +646,14 @@ public:
                     // Children impurities as sklearn recomputes them after partitioning.
                     double wl = 0.;
                     std::fill(ws_.child.begin(), ws_.child.end(), 0.);
-                    partition(fr, best);
-                    const Sample* part = ws_.bank[(fr.depth + 1) & 1].data() + fr.begin;
+                    const Sample* part;
+                    if (faithful_) {
+                        partition_inplace(src, m, best);
+                        part = src;
+                    } else {
+                        partition(fr, best);
+                        part = ws_.bank[(fr.depth + 1) & 1].data() + fr.begin;
+                    }
                     const int nl = best.n_left;
                     double* __restrict cl = ws_.child.data();
                     if (nl <= m - nl) {
@@ -528,6 +720,7 @@ private:
     // sums of squared class weights of each child; entropy keeps the sums of
     // c * ln c over the children's class weights.
     bool screen_ = false;
+    bool faithful_ = false;
     double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
 
     inline double xlogx(double k) const noexcept { return xlogx_[std::size_t(k)]; }
@@ -610,7 +803,7 @@ private:
     }
 
     // sklearn's node_split_best feature loop. Returns n_total_constants.
-    int split_node(const Sample* src, int m, double wt, int n_known, int begin, Best& best) {
+    int split_node(Sample* src, int m, double wt, int n_known, int begin, Best& best) {
         set_margin(wt);
         std::int32_t* features = ws_.features.data();
         std::int32_t* constants = ws_.constant_features.data();
@@ -642,8 +835,12 @@ private:
     }
 
     inline void add_sample(const Sample& s, double* __restrict l, double& wl) const noexcept {
-        const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
-        for (int o = 0; o < ds_.outputs; ++o) l[yl[o]] += s.w;
+        if (ds_.outputs == 1) {
+            l[s.y] += s.w;
+        } else {
+            const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
+            for (int o = 0; o < ds_.outputs; ++o) l[yl[o]] += s.w;
+        }
         wl += s.w;
     }
 
@@ -701,7 +898,11 @@ private:
     }
 
     // Evaluate feature f on the node. Returns false if sklearn would consider it constant.
-    bool evaluate(int f, const Sample* src, int m, double wt, int begin, Best& best) {
+    bool evaluate(int f, Sample* src, int m, double wt, int begin, Best& best) {
+        // scikit-learn sorts every drawn feature that is not yet known to be
+        // constant, and a nearly constant one (within FEATURE_THRESHOLD) can
+        // still be reordered, so the faithful mode does not skip them.
+        if (faithful_) return evaluate_faithful(f, src, m, wt, best);
         if (ds_.constant[std::size_t(f)]) return false;
         if (ds_.sparse) return evaluate_sparse(f, src, m, wt, begin, best);
         const int u = ds_.n_codes[std::size_t(f)];
@@ -896,6 +1097,174 @@ private:
         fast_init();
         scan(f, len, value_at, add, m, 0, wt, false, 0, 0., false, best);
         return true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Faithful-order mode: scikit-learn 1.9's DensePartitioner and
+    // ClassificationCriterion, operation for operation, on its samples array
+    // (the node's slice of bank 0, permuted in place like sklearn's).
+    // ---------------------------------------------------------------------
+
+    inline void sub_sample(const Sample& s, double* __restrict l, double& wl) const noexcept {
+        if (ds_.outputs == 1) {
+            l[s.y] -= s.w;
+        } else {
+            const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
+            for (int o = 0; o < ds_.outputs; ++o) l[yl[o]] -= s.w;
+        }
+        wl -= s.w;
+    }
+
+    // ClassificationCriterion.update(new_pos): move samples [pos, new_pos) to the
+    // left child, adding from pos forward when that is the shorter walk, or else
+    // restarting from the node totals (reverse_reset) and subtracting
+    // [new_pos, end) from the end backward.
+    inline void update_faithful(const Sample* s, int m, int& pos, int new_pos, double* __restrict l,
+                                double& wl, double wt) const noexcept {
+        if (new_pos - pos <= m - new_pos) {
+            for (int p = pos; p < new_pos; ++p) add_sample(s[p], l, wl);
+        } else {
+            std::copy(ws_.t.begin(), ws_.t.end(), l);
+            wl = wt;
+            for (int p = m - 1; p >= new_pos; --p) sub_sample(s[p], l, wl);
+        }
+        pos = new_pos;
+    }
+
+    // Leave items[0, n) in the order sklearn's simultaneous_sort would. Distinct
+    // values have exactly one ascending order, which any sort finds, so a radix
+    // sort serves unless two values compare equal (-0.0 == 0.0 included). Only
+    // the introsort's history orders tied values, so it then runs on the
+    // original input, copying from the radix result every subarray it reaches
+    // that holds no tie.
+    void sort_like_sklearn(int f, VItem* items, int n) {
+        const int codes = ds_.n_codes[std::size_t(f)];
+        if (n <= 64 || (codes > 0 && n > codes)) {  // small, or ties certain
+            sksort::simultaneous_sort(items, n);
+            return;
+        }
+        VItem* sorted = ws_.orig.data();
+        std::memcpy(sorted, items, std::size_t(n) * sizeof(VItem));
+        sort_vitems(sorted, ws_.tmp.data(), n);
+        if (int(ws_.ties.size()) < n) ws_.ties.resize(std::size_t(n));
+        std::int32_t* ties = ws_.ties.data();
+        ties[0] = 0;
+        for (int i = 1; i < n; ++i) ties[i] = ties[i - 1] + (sorted[i].v == sorted[i - 1].v ? 1 : 0);
+        if (ties[n - 1] == 0) {
+            std::memcpy(items, sorted, std::size_t(n) * sizeof(VItem));
+            return;
+        }
+        sksort::simultaneous_sort_ties(items, n, sksort::TieIndex{sorted, ties});
+    }
+
+    bool evaluate_faithful(int f, Sample* s, int m, double wt, Best& best) {
+        const float* __restrict col = ds_.col(f);
+        if (int(ws_.items.size()) < m) {
+            ws_.items.resize(std::size_t(m));
+            ws_.tmp.resize(std::size_t(m));
+            ws_.orig.resize(std::size_t(m));
+        }
+        VItem* items = ws_.items.data();
+
+        // sort_samples_and_feature_values: missing values are swapped to the end
+        // (the samples array keeps that order), then the rest is introsorted.
+        int n_missing = 0;
+        if (ds_.has_nan[std::size_t(f)]) {
+            int i = 0, cur_end = m - 1;
+            while (i <= cur_end) {
+                if (std::isnan(col[s[cur_end].row])) {
+                    ++n_missing;
+                    --cur_end;
+                    continue;
+                }
+                if (std::isnan(col[s[i].row])) {
+                    std::swap(s[i], s[cur_end]);
+                    ++n_missing;
+                    --cur_end;
+                }
+                items[i] = {col[s[i].row], std::int32_t(i)};
+                ++i;
+            }
+        } else {
+            for (int i = 0; i < m; ++i) items[i] = {col[s[i].row], std::int32_t(i)};
+        }
+        const int nn = m - n_missing;  // end_non_missing
+        sort_like_sklearn(f, items, nn);
+        // Apply the sorted order to the samples (bank 1 is free in this mode).
+        Sample* scratch = ws_.bank[1].data();
+        for (int i = 0; i < nn; ++i) scratch[i] = s[items[i].pos];
+        std::memcpy(s, scratch, std::size_t(nn) * sizeof(Sample));
+        if (nn == 0 || (items[nn - 1].v <= items[0].v + feature_tolerance && n_missing == 0)) return false;
+
+        const int min_leaf = p_.min_leaf;
+        const double mwl = p_.min_weight_leaf;
+        double* __restrict l = ws_.l.data();
+        const int n_searches = n_missing ? 2 : 1;
+        for (int pass = 0; pass < n_searches; ++pass) {
+            const bool missing_left = pass == 1;
+            // feature_values[p] is items[p - off]: in the second pass the
+            // non-missing values follow the missing block, which is never read.
+            const int off = missing_left ? n_missing : 0;
+            if (missing_left) {
+                // shift_missing_to_the_left: rotate the missing block to the
+                // front, keeping the order inside each block.
+                std::rotate(s, s + nn, s + m);
+            }
+            std::fill(ws_.l.begin(), ws_.l.end(), 0.);  // criterion.reset()
+            double wl = 0.;
+            int pos = 0;
+            const int end_non_missing = missing_left ? m : nn;  // next_p's bound
+            int p = 0, p_prev = 0;
+            while (p < m) {
+                // DensePartitioner.next_p
+                if (p == end_non_missing && !missing_left) {
+                    p = m;
+                    p_prev = m;
+                } else {
+                    if (missing_left && p == 0) p = n_missing;
+                    ++p;
+                    while (p < end_non_missing && items[p - off].v <= items[p - 1 - off].v + feature_tolerance) ++p;
+                    p_prev = p - 1;
+                }
+                if (p == m) continue;
+                const int n_left = p, n_right = m - p;
+                if (n_left < min_leaf || n_right < min_leaf) continue;
+                update_faithful(s, m, pos, p, l, wl, wt);
+                const double wr = wt - wl;
+                if (wl < mwl || wr < mwl) continue;
+                const double sc = crit_.proxy(l, ws_.t.data(), wl, wr);
+                if (sc > best.proxy) {
+                    best.proxy = sc;
+                    best.feature = f;
+                    // Only missing values on the right: nan <= inf is false.
+                    best.threshold = (p == nn && !missing_left)
+                                         ? std::numeric_limits<double>::infinity()
+                                         : double(items[p_prev - off].v) / 2. + double(items[p - off].v) / 2.;
+                    best.missing_left = n_missing == 0 ? (n_left > n_right) : missing_left;
+                    best.n_left = p;
+                }
+            }
+        }
+        return true;
+    }
+
+    // partition_samples_final: in-place swaps from both ends of the node.
+    void partition_inplace(Sample* s, int m, const Best& best) {
+        const float* __restrict col = ds_.col(best.feature);
+        const double thr = best.threshold;
+        const bool ml = best.missing_left;
+        int ps = 0, pe = m;
+        while (ps < pe) {
+            const float v = col[s[ps].row];
+            const bool left = std::isnan(v) ? ml : (double(v) <= thr);
+            if (left) {
+                ++ps;
+            } else {
+                --pe;
+                std::swap(s[ps], s[pe]);
+            }
+        }
+        if (ps != best.n_left) throw std::runtime_error("random forest split partition mismatch");
     }
 
     // Stable partition of the node into the other bank by the chosen split.
