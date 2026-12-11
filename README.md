@@ -367,23 +367,29 @@ scikit-learn's best splitter. See the
 [support matrix](docs/support_matrix.md#random-forests) for details.
 
 **Entropy, missing values, sparse inputs and multi-output targets** (idle Apple
-M4 Max, 16 CPU cores; scikit-learn 1.9.0; 100 trees; median of three warm runs;
+M4 Max, 16 CPU cores; scikit-learn 1.9.0; 100 trees; median of five warm runs;
 mlx-learn `predict_proba` includes compiling the query plan). Probabilities match
 scikit-learn's to within `1e-15` in every case.
 
 | Case (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict_proba` 10k rows mlx-learn / sklearn (ms) |
 |---|---:|---:|---:|
-| Entropy, binary, depth 8 (`20,000 × 16`) | 48.0 / 273.7 / 2,632.5 | **5.7×** / 54.8× | 0.7 / 16.6 |
-| Entropy, 4 classes (`20,000 × 32`) | 135.0 / 535.6 / 5,485.3 | **4.0×** / 40.6× | 2.4 / 16.6 |
-| Entropy, digits (`1,350 × 64`) | 4.9 / 69.1 / 139.7 | **14.1×** / 28.6× | 0.4 / 14.4 |
-| Entropy, 16 integer levels, depth 10 (`100,000 × 64`) | 122.5 / 945.0 / 10,563.7 | **7.7×** / 86.2× | 3.0 / 13.6 |
-| Gini, 10% missing (`20,000 × 16`) | 124.8 / 389.0 / 3,711.9 | **3.1×** / 29.8× | 5.5 / 15.0 |
-| Entropy, 10% missing, 4 classes (`20,000 × 32`) | 178.6 / 836.3 / 7,643.1 | **4.7×** / 42.8× | 5.8 / 15.3 |
-| Gini, sparse CSR at 1% density (`20,000 × 2,000`) | 472.9 / 495.0 / 5,139.7 | **1.05×** / 10.9× | 8.6 / 31.8 |
-| Gini, three outputs (`20,000 × 32`) | 173.9 / 538.5 / 5,443.6 | **3.1×** / 31.3× | 17.1 / 29.7 |
+| Entropy, binary, depth 8 (`20,000 × 16`) | 45.7 / 272.2 / 2,627.4 | **6.0×** / 57.5× | 0.7 / 15.9 |
+| Entropy, 4 classes (`20,000 × 32`) | 129.5 / 539.3 / 5,476.6 | **4.2×** / 42.3× | 2.5 / 15.7 |
+| Entropy, digits (`1,350 × 64`) | 4.8 / 65.8 / 138.7 | **13.6×** / 28.6× | 0.4 / 13.9 |
+| Entropy, 16 integer levels, depth 10 (`100,000 × 64`) | 107.0 / 911.3 / 10,465.8 | **8.5×** / 97.8× | 2.8 / 13.4 |
+| Gini, 10% missing (`20,000 × 16`) | 116.3 / 365.9 / 3,700.3 | **3.1×** / 31.8× | 5.8 / 16.5 |
+| Entropy, 10% missing, 4 classes (`20,000 × 32`) | 160.8 / 763.8 / 7,626.4 | **4.7×** / 47.4× | 5.9 / 13.2 |
+| Gini, sparse CSR at 1% density (`20,000 × 2,000`) | 194.1 / 466.9 / 5,094.3 | **2.4×** / 26.2× | 8.8 / 34.0 |
+| Gini, three outputs (`20,000 × 32`) | 174.3 / 552.0 / 5,433.9 | **3.2×** / 31.2× | 17.0 / 28.5 |
 
-Reproduce with `python -m benchmarks.random_forest_general --output results.json`.
-[Raw M4 Max JSON](benchmarks/results/random-forest-general-m4-max-2026-12-10.json).
+The sparse forest's trees are deep (training paths average 145 splits) and
+lopsided. Its CSR queries, and dense queries on the same rows (7.7 ms against
+scikit-learn's 42.7 ms), walk a preorder copy of each tree that stores the
+child most rows take right after its parent.
+
+Reproduce with `python -m benchmarks.random_forest_general --repeats 5 --output results.json`.
+[Raw M4 Max JSON](benchmarks/results/random-forest-general-m4-max-2026-12-10.json) ·
+[deep-tree speedups](docs/random-forest-deep-trees-2026-12-10.md).
 
 ## Recent benchmark highlights
 

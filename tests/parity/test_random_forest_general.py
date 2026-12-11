@@ -334,3 +334,89 @@ def test_auto_metal_queries_skip_forests_with_missing_value_splits(monkeypatch):
     X_query = np.nan_to_num(X[::3], nan=0.25)
     np.testing.assert_allclose(model.predict_proba(X_query), ref.predict_proba(X_query), atol=1e-12)
     assert get_last_backend_event().backend == "cpu"
+
+
+def _counts_data(seed=0, n=1500, d=200, density=0.02):
+    """Bag-of-words-like counts: deep, lopsided trees whose paths mostly take the zero side."""
+    rng = np.random.default_rng(seed)
+    X = sp.random(n, d, density=density, format="csr", random_state=seed + 1, dtype=np.float32)
+    X.data = np.ceil(X.data * 5).astype(np.float32)
+    score = X @ rng.normal(size=d) + rng.normal(0, 0.5, n)
+    return rng, X, np.digitize(score, np.quantile(score, [0.33, 0.66]))
+
+
+def _plan_info(model, sparse=False):
+    from mlxlearn.ensemble import _forest
+
+    return _forest._cpu_native.forest_plan_info(model._ensure_cpu_plan(sparse))
+
+
+@pytest.mark.parametrize("sign", [1, -1])  # -1: the zero side, the hot child, is the right child
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+def test_deep_forests_answer_dense_queries_with_preorder_plans(sign, criterion):
+    rng, X, y = _counts_data()
+    X = sign * X
+    model, ref = _fit_pair(X, y, n_estimators=8, random_state=2, criterion=criterion, oob_score=True)
+    info = _plan_info(model)
+    assert info["preorder"] and info["path_depth"] > 32, info
+    dense = X.toarray()[::4]
+    _assert_forest_matches_sklearn(model, ref, dense)
+    _assert_forest_matches_sklearn(model, ref, dense.astype(np.float64))
+    dense[rng.random(dense.shape) < 0.05] = np.nan
+    _assert_forest_matches_sklearn(model, ref, dense)
+    # Multi-output forests use the same plans.
+    Y = np.column_stack([y, rng.integers(0, 2, len(y))])
+    model, ref = _fit_pair(X, Y, n_estimators=4, random_state=3, criterion=criterion)
+    assert _plan_info(model)["preorder"]
+    _assert_forest_matches_sklearn(model, ref, X.toarray()[::4])
+
+
+def test_dense_fits_of_deep_forests_use_preorder_plans_for_oob_and_queries():
+    rng, X, y = _counts_data(seed=3)
+    dense = X.toarray()
+    y = (y > 0).astype(int)
+    model, ref = _fit_pair(dense, y, n_estimators=8, random_state=6, oob_score=True)
+    assert get_last_backend_event().extra["solver"] != "exact-native"
+    assert _plan_info(model)["preorder"]
+    _assert_forest_matches_sklearn(model, ref, dense[::3])
+
+
+def test_moderate_depth_forests_keep_breadth_first_plans():
+    _, X, y, _ = _mixed_data()
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(n_estimators=5, random_state=0, criterion="entropy").fit(X, y)
+    info = _plan_info(model)
+    assert not info["preorder"] and info["path_depth"] < 14, info
+    assert _plan_info(model, sparse=True)["preorder"]
+
+
+def test_auto_metal_queries_skip_very_deep_forests(monkeypatch):
+    from mlxlearn.ensemble import _forest
+
+    _, X, y = _counts_data(seed=5, n=3000, d=400, density=0.01)
+    with config_context(device="auto"):
+        model = RandomForestClassifier(n_estimators=6, random_state=1).fit(X, y)
+    ref = SkRandomForestClassifier(n_estimators=6, random_state=1).fit(X, y)
+    stats = _forest._cpu_native.forest_path_stats([e.tree_._packed for e in model.estimators_], 1)
+    assert stats["preorder"] and stats["path_depth"] >= _forest._METAL_MAX_PATH_DEPTH, stats
+    # Force the Metal crossover with a ready Metal module that must not be used.
+    class ReadyMetal:
+        @staticmethod
+        def ready():
+            return True
+
+    def no_metal(*args, **kwargs):
+        raise AssertionError("query routed to Metal")
+
+    monkeypatch.setattr(_forest, "_metal_query_eligible", lambda *args: True)
+    monkeypatch.setattr(_forest, "_metal_module", lambda required: ReadyMetal)
+    monkeypatch.setattr(RandomForestClassifier, "_query_metal", no_metal)
+    dense = X.toarray()
+    np.testing.assert_allclose(model.predict_proba(dense), ref.predict_proba(dense), atol=1e-12)
+    assert get_last_backend_event().backend == "cpu"
+    # A moderately deep forest still goes to Metal.
+    _, X, y, _ = _mixed_data()
+    with config_context(device="auto"):
+        model = RandomForestClassifier(n_estimators=4, random_state=1, criterion="entropy").fit(X, y)
+    with pytest.raises(AssertionError, match="Metal"):
+        model.predict_proba(X)

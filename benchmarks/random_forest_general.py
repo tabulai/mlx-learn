@@ -1,7 +1,8 @@
 """Benchmark RandomForestClassifier entropy, missing-value, sparse and multi-output fits.
 
 Every case trains the same forest with mlx-learn and scikit-learn and checks that
-both produce the same class probabilities.
+both produce the same class probabilities. The sparse case also times dense
+queries (the CSR query rows densified), which walk its deep trees on the CPU.
 
 Run with:
     python -m benchmarks.random_forest_general
@@ -72,10 +73,23 @@ def fixture(case: str, seed: int):
     return X[:rows], X[rows:], y[:rows], depth, criterion
 
 
+def _time_dense_queries(model, query, repeats):
+    """Median predict_proba time of an already fitted forest on dense rows."""
+    times = []
+    for r in range(repeats + 1):
+        t0 = perf_counter_ns()
+        model.predict_proba(query)
+        t1 = perf_counter_ns()
+        if r:
+            times.append((t1 - t0) / 1e6)
+    return statistics.median(times)
+
+
 def _time(ctor, params, train, labels, query, repeats, device=None):
     import mlxlearn
 
     fits, probas = [], []
+    model = None
     for r in range(repeats + 1):
         model = ctor(**params)
         if device is not None:
@@ -94,7 +108,7 @@ def _time(ctor, params, train, labels, query, repeats, device=None):
         if r:
             fits.append((t1 - t0) / 1e6)
             probas.append((t2 - t1) / 1e6)
-    return statistics.median(fits), statistics.median(probas), proba
+    return statistics.median(fits), statistics.median(probas), proba, model
 
 
 def run_case(case, n_estimators, seed, repeats, skip_sk1):
@@ -102,11 +116,17 @@ def run_case(case, n_estimators, seed, repeats, skip_sk1):
 
     train, query, labels, depth, criterion = fixture(case, seed)
     params = {"n_estimators": n_estimators, "max_depth": depth, "random_state": seed, "criterion": criterion}
-    mlx_fit, mlx_proba, p_mlx = _time(MlxRF, params, train, labels, query, repeats, "auto")
-    sk_fit, sk_proba, p_sk = _time(SklearnRF, {**params, "n_jobs": -1}, train, labels, query, repeats)
+    mlx_fit, mlx_proba, p_mlx, mlx_model = _time(MlxRF, params, train, labels, query, repeats, "auto")
+    sk_fit, sk_proba, p_sk, sk_model = _time(SklearnRF, {**params, "n_jobs": -1}, train, labels, query, repeats)
     sk1_fit = float("nan")
     if not skip_sk1:
-        sk1_fit, _, _ = _time(SklearnRF, {**params, "n_jobs": None}, train, labels, query, max(1, repeats - 1))
+        sk1_fit, _, _, _ = _time(SklearnRF, {**params, "n_jobs": None}, train, labels, query, max(1, repeats - 1))
+    dense_ms = None
+    if sp.issparse(query):
+        dense = query.toarray()
+        dense_ms = {"mlx-auto": _time_dense_queries(mlx_model, dense, repeats),
+                    "sk-all": _time_dense_queries(sk_model, dense, repeats)}
+        np.testing.assert_allclose(mlx_model.predict_proba(dense), sk_model.predict_proba(dense), atol=1e-12)
     if isinstance(p_sk, list):
         diff = max(float(np.max(np.abs(a - b))) for a, b in zip(p_mlx, p_sk, strict=True))
     else:
@@ -119,6 +139,7 @@ def run_case(case, n_estimators, seed, repeats, skip_sk1):
         "n_estimators": n_estimators,
         "fit_ms": {"mlx-auto": mlx_fit, "sk-all": sk_fit, "sk-1": sk1_fit},
         "predict_proba_ms": {"mlx-auto": mlx_proba, "sk-all": sk_proba},
+        **({"predict_proba_dense_ms": dense_ms} if dense_ms else {}),
         "max_proba_diff": diff,
     }
 
@@ -151,6 +172,10 @@ def main():
             f"{res['max_proba_diff']:.1e}",
             flush=True,
         )
+        if "predict_proba_dense_ms" in res:
+            d = res["predict_proba_dense_ms"]
+            print(f"{'':19s} dense queries: mlx {d['mlx-auto']:.1f}m sk {d['sk-all']:.1f}m "
+                  f"{d['sk-all'] / d['mlx-auto']:.1f}x", flush=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
