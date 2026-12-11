@@ -28,6 +28,12 @@ enum : int { kGini = 0, kEntropy = 1 };
 constexpr std::uint8_t kNanCode = 255u;
 constexpr std::size_t kNotCoded = ~std::size_t(0);
 
+// One stored nonzero of a sparse column (value-sorted copy) or row (CSR copy).
+struct SpEntry {
+    float v;
+    std::int32_t at;  // row (column copy) or feature (row copy)
+};
+
 // Read-only data shared by every tree of one fit.
 struct Dataset {
     int n = 0;
@@ -47,6 +53,16 @@ struct Dataset {
     const float* sp_data = nullptr;
     const std::int32_t* sp_idx = nullptr;
     const std::int64_t* sp_ptr = nullptr;
+    // Sparse: each column's nonzeros sorted by value (ties in row order), so a
+    // column scan yields a node's nonzeros already sorted. vs_pos[f] is the
+    // first positive entry of column f. Explicit zeros are dropped.
+    RawVector<SpEntry> vs;
+    std::vector<std::int64_t> vs_ptr, vs_pos;
+    // Sparse: a CSR copy (row -> nonzero features), for small nodes whose
+    // nonzeros are cheaper to gather row by row than column by column.
+    RawVector<SpEntry> csr;
+    std::vector<std::int64_t> csr_ptr;
+    double avg_col_nnz = 0.;
 
     std::vector<std::uint8_t> has_nan;   // dense only
     std::vector<std::uint8_t> constant;  // finite and constant over every row
@@ -173,6 +189,47 @@ inline void build_sparse(Dataset& ds, int workers) {
         }
         ds.constant[f] = (hi <= lo + feature_tolerance) ? 1u : 0u;
     });
+
+    // Value-sorted column copies without explicit zeros.
+    ds.vs_ptr.assign(std::size_t(d) + 1u, 0);
+    ds.vs_pos.assign(std::size_t(d), 0);
+    for (int f = 0; f < d; ++f) {
+        std::int64_t c = 0;
+        for (std::int64_t k = ds.sp_ptr[f]; k < ds.sp_ptr[f + 1]; ++k) c += ds.sp_data[k] != 0.f;
+        ds.vs_ptr[std::size_t(f) + 1u] = ds.vs_ptr[std::size_t(f)] + c;
+    }
+    const std::int64_t stored = ds.vs_ptr[std::size_t(d)];
+    ds.vs.resize(std::size_t(std::max<std::int64_t>(stored, 1)));
+    ds.avg_col_nnz = double(stored) / double(d);
+    parallel_for(std::size_t(d), workers, double(stored) * 30., [&](std::size_t f) {
+        SpEntry* out = ds.vs.data() + ds.vs_ptr[f];
+        std::int64_t c = 0;
+        for (std::int64_t k = ds.sp_ptr[f]; k < ds.sp_ptr[f + 1]; ++k)
+            if (ds.sp_data[k] != 0.f) out[c++] = {ds.sp_data[k], ds.sp_idx[k]};
+        // Rows arrive ascending, so a stable sort keeps equal values in row order,
+        // the order every other extraction path produces.
+        std::stable_sort(out, out + c, [](const SpEntry& a, const SpEntry& b) { return a.v < b.v; });
+        std::int64_t neg = 0;
+        while (neg < c && out[neg].v < 0.f) ++neg;
+        ds.vs_pos[f] = ds.vs_ptr[f] + neg;
+    });
+
+    // CSR copy: counting transpose of the stored nonzeros.
+    const int n = ds.n;
+    ds.csr_ptr.assign(std::size_t(n) + 1u, 0);
+    for (int f = 0; f < d; ++f)
+        for (std::int64_t k = ds.vs_ptr[std::size_t(f)]; k < ds.vs_ptr[std::size_t(f) + 1u]; ++k)
+            ++ds.csr_ptr[std::size_t(ds.vs[std::size_t(k)].at) + 1u];
+    for (int r = 0; r < n; ++r) ds.csr_ptr[std::size_t(r) + 1u] += ds.csr_ptr[std::size_t(r)];
+    ds.csr.resize(std::size_t(std::max<std::int64_t>(stored, 1)));
+    {
+        std::vector<std::int64_t> fill(ds.csr_ptr.begin(), ds.csr_ptr.end() - 1);
+        for (int f = 0; f < d; ++f)
+            for (std::int64_t k = ds.vs_ptr[std::size_t(f)]; k < ds.vs_ptr[std::size_t(f) + 1u]; ++k) {
+                const SpEntry e = ds.vs[std::size_t(k)];
+                ds.csr[std::size_t(fill[std::size_t(e.at)]++)] = {e.v, f};
+            }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +345,15 @@ struct GenTree {
 struct Workspace {
     RawVector<Sample> bank[2];
     std::vector<std::int32_t> features, constant_features, slot;
-    std::vector<VItem> items, tmp, neg, pos;
+    RawVector<VItem> items, tmp, neg, pos;
+    // Sparse small-node lists: for each feature with a nonzero in the node
+    // (stamp == epoch), a singly linked list of its (value, position) entries
+    // in ascending position, threaded through list_next from list_head.
+    std::vector<std::uint32_t> stamp;
+    std::vector<std::int32_t> list_head;
+    RawVector<std::int32_t> list_next;
+    RawVector<VItem> list_item;
+    std::uint32_t epoch = 0;
     std::vector<float> vals;
     std::vector<double> l, t, m, z, hist, hist_w, child;
     std::vector<std::int32_t> hist_n, boot;
@@ -298,8 +363,11 @@ struct Workspace {
         int begin, size, depth, parent, known;
         bool left;
         double impurity;
+        bool carried;  // class totals stored in frame_t (integer weights only)
     };
     std::vector<Frame> stack;
+    // Class totals and total weight of each pending frame, kt + 1 per frame.
+    std::vector<double> frame_t;
 };
 
 inline std::uint32_t radix_key(float v) noexcept { return float_radix_key(v); }
@@ -387,7 +455,15 @@ public:
         ws_.m.assign(std::size_t(kt), 0.);
         ws_.z.assign(std::size_t(kt), 0.);
         ws_.child.assign(std::size_t(kt), 0.);
-        if (ds_.sparse) ws_.slot.assign(std::size_t(n), -1);
+        if (ds_.sparse) {
+            ws_.slot.assign(std::size_t(n), -1);
+            if (ws_.stamp.size() != std::size_t(d)) {
+                ws_.stamp.assign(std::size_t(d), 0u);
+                ws_.list_head.assign(std::size_t(d), -1);
+                ws_.epoch = 0;
+            }
+        }
+        lists_ = false;
 
         Sample* root = ws_.bank[0].data();
         int size = 0;
@@ -413,10 +489,15 @@ public:
         out.depth = 0;
         const std::size_t value_stride = std::size_t(ds_.outputs) * std::size_t(ds_.max_k);
         ws_.stack.clear();
-        ws_.stack.push_back({0, size, 0, -1, 0, false, std::numeric_limits<double>::infinity()});
+        ws_.stack.push_back({0, size, 0, -1, 0, false, std::numeric_limits<double>::infinity(), false});
         bool first = true;
+        // With integer weights every class sum is exact, so a child's totals
+        // follow from its parent's and its sibling's without another pass.
+        const bool carry = integral && total_w_ < 9.0e15;
+        const std::size_t stride = std::size_t(kt) + 1u;
 
         while (!ws_.stack.empty()) {
+            const std::size_t frame_at = ws_.stack.size() - 1u;
             const Workspace::Frame fr = ws_.stack.back();
             ws_.stack.pop_back();
             const int node_id = int(out.nodes.size());
@@ -429,15 +510,21 @@ public:
             const int m = fr.size;
 
             double* __restrict t = ws_.t.data();
-            std::fill(ws_.t.begin(), ws_.t.end(), 0.);
             double wt = 0.;
             const int outs = ds_.outputs;
             const std::int32_t* __restrict lab = ds_.lab.data();
-            for (int i = 0; i < m; ++i) {
-                const double w = src[i].w;
-                const std::int32_t* yl = lab + std::size_t(src[i].row) * std::size_t(outs);
-                for (int o = 0; o < outs; ++o) t[yl[o]] += w;
-                wt += w;
+            if (fr.carried) {
+                const double* stored = ws_.frame_t.data() + frame_at * stride;
+                std::copy(stored, stored + kt, t);
+                wt = stored[kt];
+            } else {
+                std::fill(ws_.t.begin(), ws_.t.end(), 0.);
+                for (int i = 0; i < m; ++i) {
+                    const double w = src[i].w;
+                    const std::int32_t* yl = lab + std::size_t(src[i].row) * std::size_t(outs);
+                    for (int o = 0; o < outs; ++o) t[yl[o]] += w;
+                    wt += w;
+                }
             }
 
             bool leaf = fr.depth >= p_.max_depth || m < p_.min_split || m < 2 * p_.min_leaf ||
@@ -482,6 +569,7 @@ public:
                         }
                     }
                     const double wr = wt - wl;
+                    child_w_ = wl;
                     crit_.children(cl, t, wl, wr, il, ir);
                     double gain = std::fma(-(wr / wt), ir, impurity);
                     gain = std::fma(-(wl / wt), il, gain);
@@ -508,9 +596,24 @@ public:
             }
 
             if (!leaf) {
+                if (carry) {
+                    // Right child at frame_at, left child at frame_at + 1.
+                    if (ws_.frame_t.size() < (frame_at + 2u) * stride) ws_.frame_t.resize((frame_at + 2u) * stride);
+                    double* right = ws_.frame_t.data() + frame_at * stride;
+                    double* left = right + stride;
+                    const double* cl = ws_.child.data();
+                    double wl = 0.;
+                    for (int k = 0; k < kt; ++k) {
+                        left[k] = cl[k];
+                        right[k] = t[k] - cl[k];
+                    }
+                    wl = child_w_;
+                    left[kt] = wl;
+                    right[kt] = wt - wl;
+                }
                 ws_.stack.push_back({fr.begin + best.n_left, m - best.n_left, fr.depth + 1, node_id,
-                                     known, false, ir});
-                ws_.stack.push_back({fr.begin, best.n_left, fr.depth + 1, node_id, known, true, il});
+                                     known, false, ir, carry});
+                ws_.stack.push_back({fr.begin, best.n_left, fr.depth + 1, node_id, known, true, il, carry});
             }
         }
     }
@@ -529,6 +632,11 @@ private:
     // c * ln c over the children's class weights.
     bool screen_ = false;
     double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
+    double child_w_ = 0.;  // left child's weight after the last partition
+    // Sparse: the current node's nonzeros are held in per-feature lists.
+    bool lists_ = false;
+    // Sparse: sparse_nonzeros left ws_.neg and ws_.pos sorted by value.
+    bool nz_sorted_ = false;
 
     inline double xlogx(double k) const noexcept { return xlogx_[std::size_t(k)]; }
 
@@ -612,6 +720,7 @@ private:
     // sklearn's node_split_best feature loop. Returns n_total_constants.
     int split_node(const Sample* src, int m, double wt, int n_known, int begin, Best& best) {
         set_margin(wt);
+        if (ds_.sparse) prepare_sparse_node(src, m, n_known);
         std::int32_t* features = ws_.features.data();
         std::int32_t* constants = ws_.constant_features.data();
         int f_i = ds_.d;
@@ -818,23 +927,104 @@ private:
         return true;
     }
 
-    // Collect (value, position) for the nonzero entries of sparse feature f in the node.
+    // Choose how the node's sparse nonzeros are gathered. A column scan costs
+    // about one column's stored entries per evaluated feature. Row lists cost
+    // the node rows' stored entries once; afterwards a feature without any
+    // nonzero in the node is recognized as constant at O(1), which is what
+    // small deep nodes mostly draw. Every path yields the same entries in the
+    // same order, so the choice affects only speed.
+    void prepare_sparse_node(const Sample* src, int m, int n_known) {
+        lists_ = false;
+        const int d = ds_.d;
+        const int unknown = d - n_known;
+        if (unknown <= 0) return;
+        const double stored = double(ds_.vs_ptr[std::size_t(d)]);
+        const double rows_entries = double(m) * stored / double(ds_.n);
+        const double col = std::min(ds_.avg_col_nnz, 2. * double(m) * std::log2(ds_.avg_col_nnz + 1.));
+        // Share of features with a nonzero among the node's rows, if spread evenly.
+        const double active = std::max(1. - std::exp(-rows_entries / double(d)), 1. / double(unknown));
+        const double evaluations = std::min(double(unknown), double(p_.max_features) / active);
+        // Building the lists costs about twice as much per entry as a column scan
+        // (measured: factors from 1 to 3 timed the same within noise).
+        if (2. * rows_entries > evaluations * col) return;
+
+        if (++ws_.epoch == 0) {
+            std::fill(ws_.stamp.begin(), ws_.stamp.end(), 0u);
+            ws_.epoch = 1;
+        }
+        const std::uint32_t ep = ws_.epoch;
+        const std::int64_t* __restrict cp = ds_.csr_ptr.data();
+        std::int64_t total = 0;
+        for (int i = 0; i < m; ++i) total += cp[src[i].row + 1] - cp[src[i].row];
+        if (std::int64_t(ws_.list_next.size()) < total) {
+            ws_.list_next.resize(std::size_t(total));
+            ws_.list_item.resize(std::size_t(total));
+        }
+        std::uint32_t* __restrict stamp = ws_.stamp.data();
+        std::int32_t* __restrict head = ws_.list_head.data();
+        std::int32_t* __restrict next = ws_.list_next.data();
+        VItem* __restrict item = ws_.list_item.data();
+        const SpEntry* __restrict csr = ds_.csr.data();
+        std::int32_t e = 0;
+        // Prepending in descending position leaves every list ascending.
+        for (int i = m - 1; i >= 0; --i) {
+            const std::int32_t r = src[i].row;
+            for (std::int64_t k = cp[r]; k < cp[r + 1]; ++k) {
+                const SpEntry x = csr[k];
+                const std::int32_t f = x.at;
+                next[e] = (stamp[f] == ep) ? head[f] : -1;
+                stamp[f] = ep;
+                head[f] = e;
+                item[e] = {x.v, i};
+                ++e;
+            }
+        }
+        lists_ = true;
+    }
+
+    // Collect (value, position) for the nonzero entries of sparse feature f in
+    // the node. Sets nz_sorted_ when both lists come out sorted by value.
     void sparse_nonzeros(int f, const Sample* src, int m, int begin) {
         ws_.neg.clear();
         ws_.pos.clear();
+        nz_sorted_ = false;
+        if (lists_) {
+            if (ws_.stamp[std::size_t(f)] != ws_.epoch) return;
+            const std::int32_t* __restrict next = ws_.list_next.data();
+            const VItem* __restrict item = ws_.list_item.data();
+            for (std::int32_t e = ws_.list_head[std::size_t(f)]; e >= 0; e = next[e]) {
+                const VItem it = item[e];
+                if (it.v > 0.f) ws_.pos.push_back(it);
+                else ws_.neg.push_back(it);
+            }
+            return;
+        }
         const std::int64_t a = ds_.sp_ptr[f], b = ds_.sp_ptr[f + 1];
         const std::int64_t nnz = b - a;
         if (nnz == 0) return;
         const double search = double(m) * std::log2(double(nnz) + 1.);
         if (double(nnz) <= 2. * search) {
+            // The value-sorted copy yields each sign's entries already sorted.
             const std::int32_t* __restrict slot = ws_.slot.data();
-            for (std::int64_t k = a; k < b; ++k) {
-                const std::int32_t s = slot[ds_.sp_idx[k]] - begin;
-                if (unsigned(s) >= unsigned(m)) continue;
-                const float v = ds_.sp_data[k];
-                if (v > 0.f) ws_.pos.push_back({v, s});
-                else if (v < 0.f) ws_.neg.push_back({v, s});
+            const SpEntry* __restrict vs = ds_.vs.data();
+            const std::int64_t va = ds_.vs_ptr[std::size_t(f)], vp = ds_.vs_pos[std::size_t(f)],
+                               vb = ds_.vs_ptr[std::size_t(f) + 1u];
+            ws_.neg.resize(std::size_t(std::min<std::int64_t>(vp - va, m)));
+            ws_.pos.resize(std::size_t(std::min<std::int64_t>(vb - vp, m)));
+            VItem* __restrict neg = ws_.neg.data();
+            VItem* __restrict pos = ws_.pos.data();
+            std::size_t nn = 0, np = 0;
+            for (std::int64_t k = va; k < vp; ++k) {
+                const std::int32_t s = slot[vs[k].at] - begin;
+                if (unsigned(s) < unsigned(m)) neg[nn++] = {vs[k].v, s};
             }
+            for (std::int64_t k = vp; k < vb; ++k) {
+                const std::int32_t s = slot[vs[k].at] - begin;
+                if (unsigned(s) < unsigned(m)) pos[np++] = {vs[k].v, s};
+            }
+            ws_.neg.resize(nn);
+            ws_.pos.resize(np);
+            nz_sorted_ = true;
         } else {
             const std::int32_t* first = ds_.sp_idx + a;
             const std::int32_t* last = ds_.sp_idx + b;
@@ -853,9 +1043,11 @@ private:
         const int nneg = int(ws_.neg.size()), npos = int(ws_.pos.size());
         const int nz = m - nneg - npos;
         if (nneg + npos == 0) return false;
-        if (int(ws_.tmp.size()) < std::max(nneg, npos)) ws_.tmp.resize(std::size_t(std::max(nneg, npos)));
-        if (nneg) sort_vitems(ws_.neg.data(), ws_.tmp.data(), nneg);
-        if (npos) sort_vitems(ws_.pos.data(), ws_.tmp.data(), npos);
+        if (!nz_sorted_) {
+            if (int(ws_.tmp.size()) < std::max(nneg, npos)) ws_.tmp.resize(std::size_t(std::max(nneg, npos)));
+            if (nneg) sort_vitems(ws_.neg.data(), ws_.tmp.data(), nneg);
+            if (npos) sort_vitems(ws_.pos.data(), ws_.tmp.data(), npos);
+        }
         // Node extremes over the nonzeros plus the implicit zeros, if any.
         const float lo = nneg ? ws_.neg[0].v : (nz > 0 ? 0.f : ws_.pos[0].v);
         const float hi = npos ? ws_.pos[std::size_t(npos - 1)].v : (nz > 0 ? 0.f : ws_.neg[std::size_t(nneg - 1)].v);

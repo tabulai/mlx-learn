@@ -878,6 +878,7 @@ PyObject* bootstrap_indices(PyObject*, PyObject* args) {
 struct alignas(16) ForestNode32 {
     std::uint32_t column;  // bit 31 = leaf; low 31 bits = raw leaf id (leaf) or feature index (branch)
     std::uint32_t child;   // branch: bit 31 = nan_goes_right, low 31 bits = left BFS idx (relative to tree_offset)
+                           // preorder branch: kNanCold | cold child position << 1 | kHotRight
                            // leaf (K > 2): leaf index into leaf_probs (in units of K doubles)
     union {
         float threshold;   // branch
@@ -904,11 +905,112 @@ struct ForestCpuPlan {
     std::uint32_t n_trees = 0;
     std::uint32_t n_features = 0;
     std::uint32_t n_classes = 0;
-    // Preorder plans (sparse queries) index nodes32 by sklearn's node id: the
-    // left child is the next node and `child` holds the right child, which keeps
-    // deep, lopsided trees cache friendly. They have no nodes64.
+    // Preorder plans lay each tree out depth first with the child that holds
+    // more training samples (the hot child) right after its parent; a branch's
+    // `child` holds the other (cold) child's position plus kHotRight when the
+    // hot child is the right one. Deep, lopsided trees then walk memory
+    // sequentially, and a branch that mostly goes to the hot child lets the
+    // core run ahead down the chain. Sparse queries always use them; dense
+    // queries use them when the trees are deep (see prepare_query).
     bool preorder = false;
+    // Expected number of splits on a training sample's path, and the share of
+    // them that go to the child with fewer training samples, averaged over
+    // trees (computed for automatic layouts). Few such turns mean predictable
+    // branches.
+    double path_depth = 0.;
+    double minority_share = 0.;
+    double depth_cv = 0.;  // spread of path lengths: standard deviation / mean
 };
+
+// Layout requests for prepare_query.
+enum : int { kLayoutBfs = 0, kLayoutPreorder = 1, kLayoutAuto = 2 };
+
+// Preorder branch `child` fields: bit 31 sends NaN to the cold child, bits
+// 1-30 hold the cold child's position, and bit 0 marks a hot right child, so
+// (value > threshold) XOR child has bit 0 set exactly when the row goes cold.
+constexpr std::uint32_t kNanCold = 0x80000000u;
+constexpr std::uint32_t kHotRight = 1u;
+constexpr std::uint32_t kColdMask = 0x3fffffffu;  // after shifting right by one
+
+// Automatic layout for dense queries, measured on M4 Max over 45 forests
+// (benchmarks/random_forest_layout.py: sparse counts, one-hot, imbalanced,
+// noisy and benchmark data, with and without depth caps; spot checks from 200
+// to 20,000 query rows). The breadth-first plan walks 8 rows in lockstep, which
+// stays efficient while their paths end at similar depths; the preorder plan
+// relies on predictable branches instead.
+//  - Nearly every split sends most rows the same way: preorder won 1.7-2.3x
+//    from depth 8 on.
+//  - Long paths of uneven length (depth caps make them even) whose branches
+//    mostly take the hot child: preorder won 1.2-13x.
+// Elsewhere (depth-capped and shallow forests) breadth first won by up to 4x.
+constexpr double kLopsidedMaxMinorityShare = 0.03;
+constexpr double kLopsidedMinDepth = 6.;
+constexpr double kDeepMinDepth = 14.;
+constexpr double kDeepMaxMinorityShare = 0.22;
+constexpr double kDeepMinDepthCv = 0.2;
+
+inline Node load_packed_node(const char* bytes, Index id) noexcept;
+
+// Expected number of splits on a training sample's path, and the share of them
+// that go to the child with fewer training samples, from node sample counts and
+// averaged over trees. Malformed trees stop early here and are rejected when a
+// plan is built.
+inline void forest_path_stats_impl(const std::vector<const char*>& packed, const std::vector<std::size_t>& counts,
+                                   int workers, double& path_depth, double& minority_share, double& depth_cv) {
+    const std::size_t n_trees = packed.size();
+    std::vector<double> depth_sum(n_trees, 0.), minority_sum(n_trees, 0.), cv(n_trees, 0.);
+    std::size_t total = 0;
+    for (std::size_t c : counts) total += c;
+    parallel_for(n_trees, std::min<int>(workers, int(n_trees)), double(total) * 4., [&](std::size_t t) {
+        const char* bytes = packed[t];
+        const std::size_t count = counts[t];
+        std::vector<std::uint32_t> depth(count, 0u), minority(count, 0u);
+        double dsum = 0., d2sum = 0., msum = 0.;
+        for (std::size_t id = 0; id < count; ++id) {
+            const Node p = load_packed_node(bytes, Index(id));
+            if (p.left == -1) {
+                const double dd = double(depth[id]);
+                dsum += double(p.samples) * dd;
+                d2sum += double(p.samples) * dd * dd;
+                msum += double(p.samples) * double(minority[id]);
+                continue;
+            }
+            if (p.left <= Index(id) || p.right <= Index(id) || std::size_t(p.left) >= count ||
+                std::size_t(p.right) >= count)
+                break;
+            const std::size_t l = std::size_t(p.left), r = std::size_t(p.right);
+            depth[l] = depth[r] = depth[id] + 1u;
+            const bool left_small = load_packed_node(bytes, p.left).samples < load_packed_node(bytes, p.right).samples;
+            minority[l] = minority[id] + (left_small ? 1u : 0u);
+            minority[r] = minority[id] + (left_small ? 0u : 1u);
+        }
+        const double root = std::max(1., double(load_packed_node(bytes, 0).samples));
+        const double mean = dsum / root;
+        depth_sum[t] = mean;
+        minority_sum[t] = msum / root;
+        cv[t] = mean > 0. ? std::sqrt(std::max(0., d2sum / root - mean * mean)) / mean : 0.;
+    });
+    double dmean = 0., mmean = 0., cmean = 0.;
+    for (std::size_t t = 0; t < n_trees; ++t) {
+        dmean += depth_sum[t];
+        mmean += minority_sum[t];
+        cmean += cv[t];
+    }
+    path_depth = n_trees ? dmean / double(n_trees) : 0.;
+    minority_share = dmean > 0. ? mmean / dmean : 0.;
+    depth_cv = n_trees ? cmean / double(n_trees) : 0.;
+}
+
+inline bool preorder_pays(double path_depth, double minority_share, double depth_cv) noexcept {
+    if (minority_share <= kLopsidedMaxMinorityShare && path_depth >= kLopsidedMinDepth) return true;
+    return path_depth >= kDeepMinDepth && minority_share <= kDeepMaxMinorityShare && depth_cv >= kDeepMinDepthCv;
+}
+
+// The child of a preorder branch that follows it in memory: the one with more
+// training samples (the left one on ties).
+inline bool hot_child_is_right(const char* bytes, const Node& p) noexcept {
+    return load_packed_node(bytes, p.right).samples > load_packed_node(bytes, p.left).samples;
+}
 
 void destroy_forest_plan(PyObject* capsule) {
     auto* plan = static_cast<ForestCpuPlan*>(PyCapsule_GetPointer(capsule, forest_query_capsule));
@@ -932,10 +1034,14 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
     PyObject* missing_obj = Py_None;
     int is_counts = 0;
     int n_threads = 0;
-    int preorder = 0;
-    if (!PyArg_ParseTuple(args, "O!O!ii|pOiOp", &PyList_Type, &packed_list,
+    int layout = kLayoutBfs;
+    if (!PyArg_ParseTuple(args, "O!O!ii|pOiOi", &PyList_Type, &packed_list,
                           &PyList_Type, &values_list, &n_features, &n_classes,
-                          &is_counts, &f64_flags_obj, &n_threads, &missing_obj, &preorder)) {
+                          &is_counts, &f64_flags_obj, &n_threads, &missing_obj, &layout)) {
+        return nullptr;
+    }
+    if (layout < kLayoutBfs || layout > kLayoutAuto) {
+        PyErr_SetString(PyExc_ValueError, "invalid forest plan layout");
         return nullptr;
     }
     const Py_ssize_t n_trees = PyList_GET_SIZE(packed_list);
@@ -1035,9 +1141,8 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
         plan->n_trees = std::uint32_t(n_trees);
         plan->n_features = std::uint32_t(n_features);
         plan->n_classes = std::uint32_t(n_classes);
-        plan->preorder = preorder != 0;
         plan->nodes32.resize(total_nodes);
-        if (!plan->preorder) plan->nodes64.resize(total_nodes);
+        plan->nodes64.resize(total_nodes);
         plan->tree_offsets.resize(std::size_t(n_trees));
 
         std::vector<std::size_t> leaf_offsets(static_cast<std::size_t>(n_trees));
@@ -1050,136 +1155,222 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
         }
         if (n_classes > 2) plan->leaf_probs.resize(total_leaves * std::size_t(n_classes));
 
-        parallel_for(std::size_t(n_trees), std::min(workers, int(n_trees)),
-                     double(total_nodes) * 18., [&](std::size_t t) {
-            const char* bytes = packed_ptrs[t];
-            const std::size_t count = node_counts[t];
-            const std::size_t max_leaves = (count + 1u) / 2u;
-            const std::size_t base_off = std::size_t(plan->tree_offsets[t]);
-            const std::size_t base_leaf = leaf_offsets[t];
-            const bool f64_c = is_f64_tree[t] != 0u;
-            const std::int32_t* cnt32 = (is_counts && !f64_c)
-                ? reinterpret_cast<const std::int32_t*>(raw_ptrs[t]) : nullptr;
-            const double* cnt64 = (is_counts && f64_c)
-                ? reinterpret_cast<const double*>(raw_ptrs[t]) : nullptr;
-            const double* vals = (!is_counts) ? val_bufs[t].data<const double>() : nullptr;
+        // Path statistics per tree, gathered by a breadth-first build for the
+        // automatic layout (see forest_path_stats_impl for their meaning).
+        std::vector<double> stat_depth(static_cast<std::size_t>(n_trees), 0.);
+        std::vector<double> stat_minority(static_cast<std::size_t>(n_trees), 0.);
+        std::vector<double> stat_cv(static_cast<std::size_t>(n_trees), 0.);
 
-            std::vector<std::uint32_t> ids;
-            ids.reserve(count);
-            ids.push_back(0u);
-            std::vector<unsigned char> seen(count, 0u);
-            seen[0] = 1u;
+        auto build = [&](const bool pre, const bool collect) {
+            parallel_for(std::size_t(n_trees), std::min(workers, int(n_trees)),
+                         double(total_nodes) * 18., [&](std::size_t t) {
+                const char* bytes = packed_ptrs[t];
+                const std::size_t count = node_counts[t];
+                const std::size_t max_leaves = (count + 1u) / 2u;
+                const std::size_t base_off = std::size_t(plan->tree_offsets[t]);
+                const std::size_t base_leaf = leaf_offsets[t];
+                const bool f64_c = is_f64_tree[t] != 0u;
+                const std::int32_t* cnt32 = (is_counts && !f64_c)
+                    ? reinterpret_cast<const std::int32_t*>(raw_ptrs[t]) : nullptr;
+                const double* cnt64 = (is_counts && f64_c)
+                    ? reinterpret_cast<const double*>(raw_ptrs[t]) : nullptr;
+                const double* vals = (!is_counts) ? val_bufs[t].data<const double>() : nullptr;
 
-            ForestNode32* dst32 = plan->nodes32.data() + base_off;
-            ForestNode64* dst64 = plan->preorder ? nullptr : plan->nodes64.data() + base_off;
-            const bool pre = plan->preorder;
-            std::size_t leaf_local = 0;
+                std::vector<std::uint32_t> ids;
+                ids.reserve(count);
+                ids.push_back(0u);
+                std::vector<unsigned char> seen(count, 0u);
+                seen[0] = 1u;
 
-            for (std::size_t i = 0; i < ids.size(); ++i) {
-                const std::uint32_t id = ids[i];
-                const Node p = load_packed_node(bytes, Index(id));
-                if (p.left == -1) {
-                    if (p.right != -1) throw InputError("invalid leaf");
-                    if (leaf_local >= max_leaves) throw InputError("invalid leaf count");
-                    ForestNode32 n32{};
-                    ForestNode64 n64{};
-                    n32.column = n64.column = query_leaf_bit | id;
-                    if (n_classes == 2) {
-                        double p0;
-                        if (is_counts) {
-                            if (f64_c) {
-                                const double c0 = cnt64[std::size_t(id) * 2u];
-                                const double c1 = cnt64[std::size_t(id) * 2u + 1u];
-                                p0 = c0 / (c0 + c1);
-                            } else {
-                                const double c0 = double(cnt32[std::size_t(id) * 2u]);
-                                const double c1 = double(cnt32[std::size_t(id) * 2u + 1u]);
-                                p0 = c0 / (c0 + c1);
-                            }
-                        } else {
-                            p0 = vals[std::size_t(id) * 2u];
-                        }
-                        n32.p0 = n64.p0 = p0;
-                        n32.child = n64.child = 0u;
-                    } else if (n_classes == 1) {
-                        n32.p0 = n64.p0 = is_counts ? 1. : vals[std::size_t(id)];
-                        n32.child = n64.child = 0u;
-                    } else {
-                        const std::uint32_t leaf_idx = std::uint32_t(base_leaf + leaf_local);
-                        double* dst_p = plan->leaf_probs.data() + std::size_t(leaf_idx) * std::size_t(n_classes);
-                        if (is_counts) {
-                            double tot = 0.;
-                            if (f64_c) {
-                                const double* sp = cnt64 + std::size_t(id) * std::size_t(n_classes);
-                                for (int c = 0; c < n_classes; ++c) tot += sp[c];
-                                const double inv = 1. / tot;
-                                for (int c = 0; c < n_classes; ++c) dst_p[c] = sp[c] * inv;
-                            } else {
-                                const std::int32_t* sp = cnt32 + std::size_t(id) * std::size_t(n_classes);
-                                for (int c = 0; c < n_classes; ++c) tot += double(sp[c]);
-                                const double inv = 1. / tot;
-                                for (int c = 0; c < n_classes; ++c) dst_p[c] = double(sp[c]) * inv;
-                            }
-                        } else {
-                            const double* src_p = vals + std::size_t(id) * std::size_t(n_classes);
-                            std::memcpy(dst_p, src_p, std::size_t(n_classes) * sizeof(double));
-                        }
-                        n32.child = n64.child = leaf_idx;
-                    }
-                    ++leaf_local;
-                    if (pre) {
-                        dst32[id] = n32;
-                    } else {
-                        dst32[i] = n32;
-                        dst64[i] = n64;
-                    }
-                    continue;
+                ForestNode32* dst32 = plan->nodes32.data() + base_off;
+                ForestNode64* dst64 = plan->nodes64.data() + base_off;
+                std::size_t leaf_local = 0;
+                // Depth and minority turns of each breadth-first slot (collect only).
+                std::vector<std::uint32_t> depth_at, minority_at;
+                double dsum = 0., d2sum = 0., msum = 0.;
+                if (collect) {
+                    depth_at.reserve(count);
+                    minority_at.reserve(count);
+                    depth_at.push_back(0u);
+                    minority_at.push_back(0u);
                 }
-                if (p.left <= int(id) || p.right <= int(id) || std::size_t(p.left) >= count ||
-                    std::size_t(p.right) >= count || p.left == p.right ||
-                    seen[std::size_t(p.left)] || seen[std::size_t(p.right)] ||
-                    p.feature < 0 || std::uint32_t(p.feature) >= plan->n_features ||
-                    std::isnan(p.threshold) || p.threshold == -INFINITY ||
-                    (std::isfinite(p.threshold) && std::abs(p.threshold) > std::numeric_limits<float>::max())) {
-                    throw InputError("invalid tree node");
-                }
-                seen[std::size_t(p.left)] = seen[std::size_t(p.right)] = 1u;
-                const std::uint8_t* missing = missing_ptrs[t];
-                const std::uint32_t nan_right = missing
-                    ? (missing[id] ? 0u : query_leaf_bit)
-                    : ((load_packed_node(bytes, p.left).samples <= load_packed_node(bytes, p.right).samples)
-                       ? query_leaf_bit : 0u);
-                const std::uint32_t child_slot = std::uint32_t(ids.size()) | nan_right;
-                ids.push_back(std::uint32_t(p.left));
-                ids.push_back(std::uint32_t(p.right));
 
-                float f = float(p.threshold);
-                if (double(f) > p.threshold) f = std::nextafter(f, -INFINITY);
-                ForestNode32 n32{};
-                n32.column = std::uint32_t(p.feature);
-                n32.child = child_slot;
-                n32.threshold = f;
+                // Preorder positions: depth first, hot child first. Structural errors
+                // are reported by the breadth-first validation below.
+                std::vector<std::uint32_t> pos;
                 if (pre) {
-                    n32.child = std::uint32_t(p.right) | nan_right;
-                    dst32[id] = n32;
-                    continue;
+                    if (count > std::size_t(kColdMask)) throw InputError("tree too large for a preorder plan");
+                    pos.assign(count, 0u);
+                    std::vector<std::uint32_t> stack{0u};
+                    std::uint32_t next = 0;
+                    while (!stack.empty() && next < count) {
+                        const std::uint32_t id = stack.back();
+                        stack.pop_back();
+                        pos[id] = next++;
+                        const Node p = load_packed_node(bytes, Index(id));
+                        if (p.left == -1) continue;
+                        if (p.left <= Index(id) || p.right <= Index(id) || std::size_t(p.left) >= count ||
+                            std::size_t(p.right) >= count)
+                            break;
+                        const bool hot_right = hot_child_is_right(bytes, p);
+                        stack.push_back(std::uint32_t(hot_right ? p.left : p.right));
+                        stack.push_back(std::uint32_t(hot_right ? p.right : p.left));
+                    }
                 }
-                dst32[i] = n32;
 
-                const float upper = std::nextafter(f, INFINITY);
-                double cutoff = std::isinf(upper) ? (std::ldexp(1., 128) - std::ldexp(1., 103))
-                                                   : (double(f) + double(upper)) * .5;
-                std::uint32_t bits;
-                std::memcpy(&bits, &f, sizeof(bits));
-                if (bits & 1u) cutoff = std::nextafter(cutoff, -INFINITY);
-                ForestNode64 n64{};
-                n64.column = std::uint32_t(p.feature);
-                n64.child = child_slot;
-                n64.cutoff = cutoff;
-                dst64[i] = n64;
+                for (std::size_t i = 0; i < ids.size(); ++i) {
+                    const std::uint32_t id = ids[i];
+                    const Node p = load_packed_node(bytes, Index(id));
+                    if (p.left == -1) {
+                        if (p.right != -1) throw InputError("invalid leaf");
+                        if (leaf_local >= max_leaves) throw InputError("invalid leaf count");
+                        ForestNode32 n32{};
+                        ForestNode64 n64{};
+                        n32.column = n64.column = query_leaf_bit | id;
+                        if (n_classes == 2) {
+                            double p0;
+                            if (is_counts) {
+                                if (f64_c) {
+                                    const double c0 = cnt64[std::size_t(id) * 2u];
+                                    const double c1 = cnt64[std::size_t(id) * 2u + 1u];
+                                    p0 = c0 / (c0 + c1);
+                                } else {
+                                    const double c0 = double(cnt32[std::size_t(id) * 2u]);
+                                    const double c1 = double(cnt32[std::size_t(id) * 2u + 1u]);
+                                    p0 = c0 / (c0 + c1);
+                                }
+                            } else {
+                                p0 = vals[std::size_t(id) * 2u];
+                            }
+                            n32.p0 = n64.p0 = p0;
+                            n32.child = n64.child = 0u;
+                        } else if (n_classes == 1) {
+                            n32.p0 = n64.p0 = is_counts ? 1. : vals[std::size_t(id)];
+                            n32.child = n64.child = 0u;
+                        } else {
+                            const std::uint32_t leaf_idx = std::uint32_t(base_leaf + leaf_local);
+                            double* dst_p = plan->leaf_probs.data() + std::size_t(leaf_idx) * std::size_t(n_classes);
+                            if (is_counts) {
+                                double tot = 0.;
+                                if (f64_c) {
+                                    const double* sp = cnt64 + std::size_t(id) * std::size_t(n_classes);
+                                    for (int c = 0; c < n_classes; ++c) tot += sp[c];
+                                    const double inv = 1. / tot;
+                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = sp[c] * inv;
+                                } else {
+                                    const std::int32_t* sp = cnt32 + std::size_t(id) * std::size_t(n_classes);
+                                    for (int c = 0; c < n_classes; ++c) tot += double(sp[c]);
+                                    const double inv = 1. / tot;
+                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = double(sp[c]) * inv;
+                                }
+                            } else {
+                                const double* src_p = vals + std::size_t(id) * std::size_t(n_classes);
+                                std::memcpy(dst_p, src_p, std::size_t(n_classes) * sizeof(double));
+                            }
+                            n32.child = n64.child = leaf_idx;
+                        }
+                        ++leaf_local;
+                        if (collect) {
+                            const double dd = double(depth_at[i]);
+                            dsum += double(p.samples) * dd;
+                            d2sum += double(p.samples) * dd * dd;
+                            msum += double(p.samples) * double(minority_at[i]);
+                        }
+                        if (pre) {
+                            dst32[pos[id]] = n32;
+                            dst64[pos[id]] = n64;
+                        } else {
+                            dst32[i] = n32;
+                            dst64[i] = n64;
+                        }
+                        continue;
+                    }
+                    if (p.left <= int(id) || p.right <= int(id) || std::size_t(p.left) >= count ||
+                        std::size_t(p.right) >= count || p.left == p.right ||
+                        seen[std::size_t(p.left)] || seen[std::size_t(p.right)] ||
+                        p.feature < 0 || std::uint32_t(p.feature) >= plan->n_features ||
+                        std::isnan(p.threshold) || p.threshold == -INFINITY ||
+                        (std::isfinite(p.threshold) && std::abs(p.threshold) > std::numeric_limits<float>::max())) {
+                        throw InputError("invalid tree node");
+                    }
+                    seen[std::size_t(p.left)] = seen[std::size_t(p.right)] = 1u;
+                    const std::uint8_t* missing = missing_ptrs[t];
+                    const std::uint32_t nan_right = missing
+                        ? (missing[id] ? 0u : query_leaf_bit)
+                        : ((load_packed_node(bytes, p.left).samples <= load_packed_node(bytes, p.right).samples)
+                           ? query_leaf_bit : 0u);
+                    const std::uint32_t child_slot = std::uint32_t(ids.size()) | nan_right;
+                    ids.push_back(std::uint32_t(p.left));
+                    ids.push_back(std::uint32_t(p.right));
+                    if (collect) {
+                        const bool left_small = load_packed_node(bytes, p.left).samples <
+                                                load_packed_node(bytes, p.right).samples;
+                        depth_at.push_back(depth_at[i] + 1u);
+                        depth_at.push_back(depth_at[i] + 1u);
+                        minority_at.push_back(minority_at[i] + (left_small ? 1u : 0u));
+                        minority_at.push_back(minority_at[i] + (left_small ? 0u : 1u));
+                    }
+
+                    float f = float(p.threshold);
+                    if (double(f) > p.threshold) f = std::nextafter(f, -INFINITY);
+                    std::uint32_t child = child_slot;
+                    if (pre) {
+                        const bool hot_right = hot_child_is_right(bytes, p);
+                        const bool nan_cold = (nan_right != 0u) != hot_right;
+                        child = (pos[std::size_t(hot_right ? p.left : p.right)] << 1) | (nan_cold ? kNanCold : 0u) |
+                                (hot_right ? kHotRight : 0u);
+                    }
+                    ForestNode32 n32{};
+                    n32.column = std::uint32_t(p.feature);
+                    n32.child = child;
+                    n32.threshold = f;
+                    dst32[pre ? pos[id] : i] = n32;
+
+                    const float upper = std::nextafter(f, INFINITY);
+                    double cutoff = std::isinf(upper) ? (std::ldexp(1., 128) - std::ldexp(1., 103))
+                                                       : (double(f) + double(upper)) * .5;
+                    std::uint32_t bits;
+                    std::memcpy(&bits, &f, sizeof(bits));
+                    if (bits & 1u) cutoff = std::nextafter(cutoff, -INFINITY);
+                    ForestNode64 n64{};
+                    n64.column = std::uint32_t(p.feature);
+                    n64.child = child;
+                    n64.cutoff = cutoff;
+                    dst64[pre ? pos[id] : i] = n64;
+                }
+                if (ids.size() != count) throw InputError("unreachable tree nodes");
+                if (collect) {
+                    const double root = std::max(1., double(load_packed_node(bytes, 0).samples));
+                    const double mean = dsum / root;
+                    stat_depth[t] = mean;
+                    stat_minority[t] = msum / root;
+                    stat_cv[t] = mean > 0. ? std::sqrt(std::max(0., d2sum / root - mean * mean)) / mean : 0.;
+                }
+            });
+        };
+
+        if (layout == kLayoutAuto) {
+            // Breadth first while measuring the paths; rebuilt as preorder (a
+            // second pass, only for forests deep enough to repay it) if that wins.
+            plan->preorder = false;
+            build(false, true);
+            double dmean = 0., mmean = 0., cmean = 0.;
+            for (Py_ssize_t t = 0; t < n_trees; ++t) {
+                dmean += stat_depth[std::size_t(t)];
+                mmean += stat_minority[std::size_t(t)];
+                cmean += stat_cv[std::size_t(t)];
             }
-            if (ids.size() != count) throw InputError("unreachable tree nodes");
-        });
+            plan->path_depth = dmean / double(n_trees);
+            plan->minority_share = dmean > 0. ? mmean / dmean : 0.;
+            plan->depth_cv = cmean / double(n_trees);
+            if (preorder_pays(plan->path_depth, plan->minority_share, plan->depth_cv)) {
+                plan->preorder = true;
+                build(true, false);
+            }
+        } else {
+            plan->preorder = layout == kLayoutPreorder;
+            build(plan->preorder, false);
+        }
     } catch (...) {
         error = std::current_exception();
     }
@@ -1632,6 +1823,170 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
     return valid.load(std::memory_order_relaxed);
 }
 
+// Next node in a preorder tree, from branch `at` and the row's value at its
+// feature: the hot child follows its parent.
+template <bool check_finite, class QNode, class T>
+inline const QNode* preorder_step(const QNode* tree, const QNode* at, T v) noexcept {
+    T thr;
+    if constexpr (std::is_same_v<T, float>) thr = at->threshold;
+    else thr = at->cutoff;
+    const std::uint32_t child = at->child;
+    // Bit 0 of (value > threshold) XOR child: the row goes to the cold child.
+    std::uint32_t go = std::uint32_t(v > thr) ^ child;
+    if constexpr (!check_finite) {
+        if (v != v) go = child >> 31;
+    }
+    // A predictable branch (rows mostly take the hot child) lets the core run
+    // ahead down the chain before the comparisons resolve. The empty asm keeps
+    // the compiler from turning the branch into a conditional select, which
+    // would make every step wait for its comparison (about 6x slower).
+    if (__builtin_expect((go & 1u) != 0u, 0)) {
+        std::uint32_t far = (child >> 1) & kColdMask;
+        __asm__ volatile("" : "+r"(far));
+        return tree + far;
+    }
+    return at + 1;
+}
+
+// Leaf reached by one row in a preorder tree.
+template <class T, class QNode, bool check_finite>
+inline const QNode& preorder_leaf(const QNode* __restrict qn, const T* __restrict row) noexcept {
+    const QNode* at = qn;
+    while (!(at->column & query_leaf_bit)) at = preorder_step<check_finite>(qn, at, row[at->column]);
+    return *at;
+}
+
+// Turn per-row class sums into the requested output (modes 0 and 1).
+inline void finish_rows(const double* acc, std::size_t acc_k, Py_ssize_t r0, Py_ssize_t m, int mode,
+                        std::size_t n_classes, double inv_t, const char* payload, std::size_t width,
+                        char* out_raw) noexcept {
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double* a = acc + std::size_t(i) * acc_k;
+        if (mode == 0) {
+            double* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0 + i) * n_classes;
+            if (n_classes == 1) dst[0] = 1.;
+            else for (std::size_t c = 0; c < n_classes; ++c) dst[c] = a[c] * inv_t;
+            continue;
+        }
+        std::size_t best_c = 0;
+        if (n_classes == 2) {
+            best_c = a[1] > a[0] ? 1u : 0u;
+        } else if (n_classes > 2) {
+            double best_v = a[0];
+            for (std::size_t c = 1; c < n_classes; ++c)
+                if (a[c] > best_v) { best_v = a[c]; best_c = c; }
+        }
+        if (payload) std::memcpy(out_raw + std::size_t(r0 + i) * width, payload + best_c * width, width);
+        else reinterpret_cast<Py_ssize_t*>(out_raw)[r0 + i] = Py_ssize_t(best_c);
+    }
+}
+
+// Dense queries on a preorder plan. Rows are processed in chunks that stay
+// cache resident; each chunk walks the trees in slabs of about 1 MB of nodes.
+template <class T, class QNode, bool check_finite>
+bool traverse_preorder_impl(const ForestCpuPlan& plan, const T* __restrict data, Py_ssize_t rows, int mode,
+                            const char* payload, std::size_t width, char* __restrict out_raw, int workers) {
+    const Py_ssize_t features = Py_ssize_t(plan.n_features);
+    const std::uint32_t n_trees = plan.n_trees;
+    const std::size_t n_classes = plan.n_classes;
+    const QNode* __restrict all_nodes = nullptr;
+    if constexpr (std::is_same_v<QNode, ForestNode32>) all_nodes = plan.nodes32.data();
+    else all_nodes = plan.nodes64.data();
+    const std::uint32_t* __restrict offsets = plan.tree_offsets.data();
+    const double* __restrict lprobs = plan.leaf_probs.data();
+    const double inv_t = 1. / double(n_trees);
+    const std::size_t forest_bytes = plan.nodes32.size() * sizeof(QNode);
+    const std::size_t avg_tree = std::max<std::size_t>(16u, forest_bytes / n_trees);
+    const std::uint32_t slab = std::max<std::uint32_t>(
+        1u, std::min<std::uint32_t>(n_trees, std::uint32_t((1u << 20) / avg_tree)));
+    // About 256 KB of query rows per chunk, and at least two chunks per worker.
+    const Py_ssize_t row_bytes = std::max<Py_ssize_t>(1, features * Py_ssize_t(sizeof(T)));
+    const Py_ssize_t per_worker = (rows + 2 * Py_ssize_t(workers) - 1) / (2 * Py_ssize_t(std::max(workers, 1)));
+    const Py_ssize_t chunk = std::clamp<Py_ssize_t>(
+        std::min((Py_ssize_t(1) << 18) / row_bytes, per_worker), 4, 256);
+    const Py_ssize_t n_chunks = (rows + chunk - 1) / chunk;
+    std::atomic<bool> valid{true};
+
+    parallel_for(std::size_t(n_chunks), workers, double(rows) * double(n_trees) * 30., [&](std::size_t ci) {
+        const Py_ssize_t r0 = Py_ssize_t(ci) * chunk;
+        const Py_ssize_t r1 = std::min(rows, r0 + chunk);
+        const Py_ssize_t m = r1 - r0;
+        if constexpr (check_finite) {
+            if (!finite_coordinates(data + r0 * features, std::size_t(m * features))) {
+                valid.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+        const std::size_t acc_k = (mode == 2) ? 0u : (n_classes >= 3 ? n_classes : 2u);
+        std::vector<double> acc(std::size_t(m) * acc_k, 0.);
+        auto* leaves = reinterpret_cast<Py_ssize_t*>(out_raw);
+        for (std::uint32_t ts = 0; ts < n_trees; ts += slab) {
+            const std::uint32_t te = std::min(ts + slab, n_trees);
+            for (Py_ssize_t r = r0; r < r1; ++r) {
+                const T* __restrict row = data + r * features;
+                double* a = acc.data() + std::size_t(r - r0) * acc_k;
+                for (std::uint32_t t = ts; t < te; ++t) {
+                    const QNode& n = preorder_leaf<T, QNode, check_finite>(all_nodes + offsets[t], row);
+                    if (mode == 2) {
+                        leaves[std::size_t(r) * n_trees + t] = Py_ssize_t(n.column & 0x7fffffffu);
+                    } else if (n_classes == 2) {
+                        a[0] += n.p0;
+                        a[1] += (1. - n.p0);
+                    } else if (n_classes > 2) {
+                        const double* p = lprobs + std::size_t(n.child) * n_classes;
+                        for (std::size_t c = 0; c < n_classes; ++c) a[c] += p[c];
+                    }
+                }
+            }
+        }
+        if (mode != 2) finish_rows(acc.data(), acc_k, r0, m, mode, n_classes, inv_t, payload, width, out_raw);
+    });
+    return valid.load(std::memory_order_relaxed);
+}
+
+// Path statistics and the automatic layout choice for packed trees, without
+// building a plan (used to keep deep forests that query fastest on the CPU
+// off the Metal traversal).
+PyObject* forest_path_stats(PyObject*, PyObject* args) {
+    PyObject* packed_list;
+    int n_threads = 0;
+    if (!PyArg_ParseTuple(args, "O!i", &PyList_Type, &packed_list, &n_threads)) return nullptr;
+    const Py_ssize_t n_trees = PyList_GET_SIZE(packed_list);
+    if (n_trees <= 0) {
+        PyErr_SetString(PyExc_ValueError, "invalid forest");
+        return nullptr;
+    }
+    std::vector<const char*> packed(static_cast<std::size_t>(n_trees));
+    std::vector<std::size_t> counts(static_cast<std::size_t>(n_trees));
+    for (Py_ssize_t t = 0; t < n_trees; ++t) {
+        PyObject* p_obj = PyList_GET_ITEM(packed_list, t);
+        if (!PyBytes_Check(p_obj) || PyBytes_GET_SIZE(p_obj) <= 0 ||
+            (PyBytes_GET_SIZE(p_obj) % Py_ssize_t(sizeof(Node))) != 0) {
+            PyErr_SetString(PyExc_ValueError, "packed tree must be bytes of whole nodes");
+            return nullptr;
+        }
+        packed[std::size_t(t)] = PyBytes_AS_STRING(p_obj);
+        counts[std::size_t(t)] = std::size_t(PyBytes_GET_SIZE(p_obj)) / sizeof(Node);
+    }
+    const int workers = (n_threads > 0) ? mlx_radius::clamp_threads(n_threads)
+                                        : int(std::max(1u, std::thread::hardware_concurrency()));
+    double depth = 0., minority = 0., cv = 0.;
+    Py_BEGIN_ALLOW_THREADS
+    forest_path_stats_impl(packed, counts, workers, depth, minority, cv);
+    Py_END_ALLOW_THREADS
+    return Py_BuildValue("{s:O,s:d,s:d,s:d}", "preorder", preorder_pays(depth, minority, cv) ? Py_True : Py_False,
+                         "path_depth", depth, "minority_share", minority, "depth_cv", cv);
+}
+
+PyObject* forest_plan_info(PyObject*, PyObject* args) {
+    PyObject* plan_obj;
+    if (!PyArg_ParseTuple(args, "O", &plan_obj)) return nullptr;
+    const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
+    if (!plan) return nullptr;
+    return Py_BuildValue("{s:O,s:d,s:d,s:d}", "preorder", plan->preorder ? Py_True : Py_False, "path_depth",
+                         plan->path_depth, "minority_share", plan->minority_share, "depth_cv", plan->depth_cv);
+}
+
 PyObject* predict_forest(PyObject*, PyObject* args) {
     PyObject *plan_obj, *x_obj, *payload_obj;
     int mode, check_finite, doubles, n_threads;
@@ -1641,10 +1996,6 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
     }
     const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
     if (!plan) return nullptr;
-    if (plan->preorder) {
-        PyErr_SetString(PyExc_ValueError, "dense queries need a breadth-first forest plan");
-        return nullptr;
-    }
 
     Buffer x;
     if (!get_buffer(x_obj, x, false, "X", doubles ? DType::f64 : DType::f32, 2)) return nullptr;
@@ -1689,7 +2040,23 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
     bool valid = true;
     Py_BEGIN_ALLOW_THREADS
     try {
-        if (doubles) {
+        if (plan->preorder) {
+            if (doubles) {
+                const double* data = x.data<const double>();
+                valid = check_finite
+                    ? traverse_preorder_impl<double, ForestNode64, true>(
+                          *plan, data, rows, mode, payload, width, out_raw, workers)
+                    : traverse_preorder_impl<double, ForestNode64, false>(
+                          *plan, data, rows, mode, payload, width, out_raw, workers);
+            } else {
+                const float* data = x.data<const float>();
+                valid = check_finite
+                    ? traverse_preorder_impl<float, ForestNode32, true>(
+                          *plan, data, rows, mode, payload, width, out_raw, workers)
+                    : traverse_preorder_impl<float, ForestNode32, false>(
+                          *plan, data, rows, mode, payload, width, out_raw, workers);
+            }
+        } else if (doubles) {
             const double* data = x.data<const double>();
             valid = check_finite
                 ? traverse_forest_impl<double, ForestNode64, true>(
@@ -1838,18 +2205,9 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
                     double* a = acc.data() + std::size_t(r - r0) * acc_k;
                     for (std::uint32_t t = ts; t < te; ++t) {
                         const ForestNode32* __restrict qn = all_nodes + offsets[t];
-                        std::uint32_t at = 0;
-                        ForestNode32 n = qn[0];
-                        // A predictable branch (most sparse coordinates are zero and go
-                        // left) lets the core run ahead down the preorder chain.
-                        while (!(n.column & query_leaf_bit)) {
-                            if (__builtin_expect(dense[n.column] > n.threshold, 0)) {
-                                at = n.child & 0x7fffffffu;
-                            } else {
-                                ++at;
-                            }
-                            n = qn[at];
-                        }
+                        // Most sparse coordinates are zero and take the hot child.
+                        // Sparse queries hold no missing values.
+                        const ForestNode32& n = preorder_leaf<float, ForestNode32, true>(qn, dense);
                         if (mode == 2) {
                             leaves[std::size_t(r - r0) * n_trees + t] = Py_ssize_t(n.column & 0x7fffffffu);
                         } else if (n_classes == 2) {
@@ -1870,25 +2228,7 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
                 scratch.push_back(std::move(buf));
             }
             if (mode == 2) return;
-            for (Py_ssize_t i = 0; i < m; ++i) {
-                const double* a = acc.data() + std::size_t(i) * acc_k;
-                if (mode == 0) {
-                    double* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0 + i) * n_classes;
-                    if (n_classes == 1) dst[0] = 1.;
-                    else for (std::size_t c = 0; c < n_classes; ++c) dst[c] = a[c] * inv_t;
-                    continue;
-                }
-                std::size_t best_c = 0;
-                if (n_classes == 2) {
-                    best_c = a[1] > a[0] ? 1u : 0u;
-                } else if (n_classes > 2) {
-                    double best_v = a[0];
-                    for (std::size_t c = 1; c < n_classes; ++c)
-                        if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-                }
-                if (payload) std::memcpy(out_raw + std::size_t(r0 + i) * width, payload + best_c * width, width);
-                else reinterpret_cast<Py_ssize_t*>(out_raw)[r0 + i] = Py_ssize_t(best_c);
-            }
+            finish_rows(acc.data(), acc_k, r0, m, mode, n_classes, inv_t, payload, width, out_raw);
         });
     } catch (...) {
         error = std::current_exception();
@@ -1912,10 +2252,6 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
     }
     const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
     if (!plan) return nullptr;
-    if (plan->preorder) {
-        PyErr_SetString(PyExc_ValueError, "OOB evaluation needs a breadth-first forest plan");
-        return nullptr;
-    }
     Buffer x, seeds;
     if (!get_buffer(x_obj, x, false, "X", DType::f32, 2) ||
         !get_buffer(seeds_obj, seeds, false, "tree_seeds", DType::i32, 1)) {
@@ -2014,7 +2350,10 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
                         ++lc[std::size_t(r)];
                         const float* row = data + r * features;
                         ForestNode32 n = qn[0];
-                        if (allow_nan) {
+                        if (plan->preorder) {
+                            n = allow_nan ? preorder_leaf<float, ForestNode32, false>(qn, row)
+                                          : preorder_leaf<float, ForestNode32, true>(qn, row);
+                        } else if (allow_nan) {
                             while (!(n.column & query_leaf_bit))
                                 n = qn[step_node<float, ForestNode32, false>(n, row)];
                         } else {
@@ -2069,13 +2408,17 @@ PyMethodDef methods[] = {
     {"bootstrap_indices", bootstrap_indices, METH_VARARGS,
      "Generate exact sklearn-compatible MT19937 bootstrap sample indices."},
     {"prepare_query", prepare_query, METH_VARARGS,
-     "Pack all trees into a single flat BFS 16-byte CPU forest query plan."},
+     "Pack all trees into a flat 16-byte CPU forest query plan (breadth-first or preorder)."},
     {"predict_forest", predict_forest, METH_VARARGS,
      "Validate coordinates and traverse all trees for predict, predict_proba, or apply."},
     {"fit_forest_general", fit_forest_general, METH_VARARGS,
      "Build exact CART trees with entropy, missing values, sparse CSC input or multi-output targets."},
     {"predict_forest_csr", predict_forest_csr, METH_VARARGS,
      "Traverse all trees for sparse CSR queries."},
+    {"forest_plan_info", forest_plan_info, METH_VARARGS,
+     "Layout and path statistics of a CPU forest query plan."},
+    {"forest_path_stats", forest_path_stats, METH_VARARGS,
+     "Path statistics and automatic layout choice for packed trees."},
     {"oob_predict", oob_predict, METH_VARARGS,
      "Compute exact out-of-bag class probability sums and counts across all trees."},
     {nullptr, nullptr, 0, nullptr},

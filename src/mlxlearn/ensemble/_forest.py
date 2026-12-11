@@ -279,12 +279,19 @@ def _sparse_arrays(X):
     )
 
 
-def _query_plan(trees, n_features, n_outputs, n_threads, preorder=False):
+# Native plan layouts: breadth-first, preorder, or chosen from the trees' depth.
+_LAYOUT_PREORDER = 1
+_LAYOUT_AUTO = 2
+
+
+def _query_plan(trees, n_features, n_outputs, n_threads, sparse=False):
     """Compile a native CPU query plan for the given ``_ForestTree`` objects.
 
-    Dense queries use a breadth-first plan; sparse CSR queries use a preorder
-    plan, whose left children follow their parents in memory.
+    Sparse CSR queries use a preorder plan, whose left children follow their
+    parents in memory. Dense queries use a breadth-first plan, or the preorder
+    plan when training samples' paths are long and mostly go left.
     """
+    layout = _LAYOUT_PREORDER if sparse else _LAYOUT_AUTO
     packed_list = [t._packed for t in trees]
     missing = [t._missing_left for t in trees]
     missing = missing if any(m is not None for m in missing) else None
@@ -294,12 +301,12 @@ def _query_plan(trees, n_features, n_outputs, n_threads, preorder=False):
         f64_flags = [bool(t._is_f64) for t in trees]
         return _cpu_native.prepare_query(
             packed_list, counts_list, n_features, n_classes, True, f64_flags, n_threads, missing,
-            preorder,
+            layout,
         )
     width = _plan_width(trees[0], n_outputs)
     values_list = [_plan_values(t, width) for t in trees]
     return _cpu_native.prepare_query(
-        packed_list, values_list, n_features, width, False, None, n_threads, missing, preorder
+        packed_list, values_list, n_features, width, False, None, n_threads, missing, layout
     )
 
 
@@ -488,20 +495,26 @@ def _metal_query_eligible(total_nodes: int, n_query: int, mode: int) -> bool:
     return mode != 2 and total_nodes >= 250_000 and n_query >= 4096 and total_nodes * n_query >= 4_000_000_000
 
 
+# Forests whose training paths average at least this many splits, and that the
+# CPU walks with a preorder plan, answered 10,000 dense query rows 1.2-3.5x
+# faster on the CPU than on Metal (M4 Max, depth 46-145). The two tied near
+# depth 37, and Metal won below 30 (benchmarks/random_forest_layout.py --metal).
+_METAL_MAX_PATH_DEPTH = 40.0
+
+
 class _QueryPlanCache:
     """Mutable holder for lazily compiled native query plans."""
 
-    __slots__ = ("cpu", "cpu_sparse", "metal")
+    __slots__ = ("cpu", "cpu_sparse", "metal", "cpu_faster")
 
     def __init__(self):
-        self.cpu = None
-        self.cpu_sparse = None
-        self.metal = None
+        self.clear()
 
     def clear(self):
         self.cpu = None
         self.cpu_sparse = None
         self.metal = None
+        self.cpu_faster = None
 
     def __reduce__(self):
         return (_QueryPlanCache, ())
@@ -1121,6 +1134,21 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             ))
         return getattr(cache, slot)
 
+    def _cpu_queries_faster(self):
+        """Whether dense queries run faster on the CPU preorder plan than on Metal."""
+        cache = self._plan_cache
+        if cache.cpu_faster is None:
+            faster = False
+            # Paths averaging _METAL_MAX_PATH_DEPTH splits need trees at least that deep.
+            deep = any(e.tree_.max_depth >= _METAL_MAX_PATH_DEPTH for e in self.estimators_)
+            if deep and _cpu_native is not None:
+                stats = _cpu_native.forest_path_stats(
+                    [e.tree_._packed for e in self.estimators_], _resolve_threads(self.n_jobs)
+                )
+                faster = bool(stats["preorder"]) and stats["path_depth"] >= _METAL_MAX_PATH_DEPTH
+            cache.cpu_faster = faster
+        return cache.cpu_faster
+
     def _ensure_metal_plan(self):
         cache = self._plan_cache
         plan = cache.metal
@@ -1296,6 +1324,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             and type(X) is np.ndarray
             and X.ndim == 2
             and _metal_query_eligible(getattr(self, "_total_nodes", 0), X.shape[0], mode)
+            and not self._cpu_queries_faster()
         ):
             metal = _metal_module(False)
             if metal is not None:

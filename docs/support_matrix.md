@@ -161,16 +161,21 @@ unsupported.
 | Fit | Engine |
 |---|---|
 | Dense, finite, single-output, Gini | Specialized exact engines: NEON CPU histograms, and a hybrid Metal and CPU builder with `device="gpu"` or above the automatic crossover. |
-| Entropy or log loss, missing values, sparse input, or multi-output targets | A multithreaded native port of scikit-learn's best splitter on CPU. Features with at most 256 distinct values use per-node histograms, continuous features use radix sorts, and sparse columns visit only their nonzero entries. With integer weights, exact bounds skip candidate splits that cannot beat the best one. `device="gpu"` raises `UnsupportedInputError` for these fits. |
+| Entropy or log loss, missing values, sparse input, or multi-output targets | A multithreaded native port of scikit-learn's best splitter on CPU. Features with at most 256 distinct values use per-node histograms and continuous features use radix sorts. Sparse columns are sorted by value once per fit; small nodes gather their nonzero entries row by row, so a feature without any in the node costs one lookup. With integer weights, exact bounds skip candidate splits that cannot beat the best one. `device="gpu"` raises `UnsupportedInputError` for these fits. |
 
 A Gini fit on dense data that contains NaN moves to the second engine.
 
 Dense queries may contain missing values for every forest, as in scikit-learn.
 A NaN follows the direction learned in training or, where training saw no
 missing values at that split, the child that held more training samples.
-Sparse inputs must be finite. Dense queries use a breadth-first plan on CPU or
-Metal. CSR queries use a preorder copy of the forest, which keeps deep trees
-cache friendly, and read each row's nonzero entries without densifying it.
+Sparse inputs must be finite. CSR queries read each row's nonzero entries
+without densifying it, on a preorder copy of the forest that stores each node's
+busier child (the one that held more training samples) right after it. A row
+that keeps taking that child walks memory in order, and the core can run ahead
+of the comparisons. Dense queries use the same preorder plan when the trees are
+deep and their splits mostly send rows the same way, and otherwise a
+breadth-first plan on CPU or Metal. Forests whose training paths average 40 or
+more splits answer dense queries on the CPU, which beat Metal there.
 Multi-output forests return one probability array per output.
 Out-of-bag scores for multi-output targets need binary outputs, as in
 scikit-learn.
