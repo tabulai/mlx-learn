@@ -19,13 +19,15 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     int classes, n_estimators, max_depth, min_split, min_leaf, max_features;
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
+    int draw_by_weight = 1;  // 0: sklearn < 1.9 bootstrap weighting
 
-    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi",
+    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|p",
                           &x_obj, &y_obj, &classes, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease,
                           &bootstrap, &n_samples_bootstrap,
-                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads)) {
+                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads,
+                          &draw_by_weight)) {
         return nullptr;
     }
 
@@ -81,11 +83,12 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             if (y_ptr[i] < 0 || y_ptr[i] >= classes) throw InputError("invalid class index");
         }
 
-        // Prepare normalized CDF if bootstrap=True with sample_weight.
+        // Prepare normalized CDF if bootstrap=True with sample_weight (sklearn >= 1.9).
         std::vector<double> cdf;
         double sw_sum = 0.;
         bool sw_uniform = true;
         double sw_const = 1.;
+        BootstrapWeights bw;
         if (has_sw) {
             const double* sw_ptr = sw.data<const double>();
             sw_const = sw_ptr[0];
@@ -97,27 +100,33 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             }
             if (!(sw_sum > 0. && std::isfinite(sw_sum)))
                 throw InputError("sample_weight must have finite positive sum");
-            if (bootstrap) {
-                cdf.resize(std::size_t(n));
-                double acc = 0.;
-                for (int i = 0; i < n; ++i) {
-                    acc += sw_ptr[i] / sw_sum;
-                    cdf[std::size_t(i)] = acc;
-                }
-                const double last = cdf[std::size_t(n - 1)];
-                if (last > 0.) {
-                    for (int i = 0; i < n; ++i) cdf[std::size_t(i)] /= last;
-                }
+        }
+        bw.plan(bootstrap != 0, has_sw ? sw.data<const double>() : nullptr, n, n_samples_bootstrap,
+                draw_by_weight != 0);
+        if (bw.weighted_draw) {
+            const double* sw_ptr = sw.data<const double>();
+            cdf.resize(std::size_t(n));
+            double acc = 0.;
+            for (int i = 0; i < n; ++i) {
+                acc += sw_ptr[i] / sw_sum;
+                cdf[std::size_t(i)] = acc;
+            }
+            const double last = cdf[std::size_t(n - 1)];
+            if (last > 0.) {
+                for (int i = 0; i < n; ++i) cdf[std::size_t(i)] /= last;
             }
         }
 
         const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
         const double* cdf_ptr = cdf.empty() ? nullptr : cdf.data();
         const double* sw_ptr = has_sw ? sw.data<const double>() : nullptr;
+        const std::int32_t* mult_ptr = bw.mult_ptr();
+        // Integer trees whose counts are scaled by the one sample weight at the end.
+        const bool scale_counts = has_sw && sw_const != 1. && (!bootstrap || bw.scale_counts());
 
         // Check if bootstrap=False uses float64 weights vs fast integer path.
         const bool force_f64 = (!bootstrap && has_sw && !(sw_uniform && sw_const > 0.)) ||
-                               (bootstrap && balanced_subsample != 0);
+                               (bootstrap && balanced_subsample != 0) || !bw.integer();
 
         const int tree_workers = std::min(workers, n_estimators);
         const double est_work_ns = double(n_estimators) * double(n) * double(max_features) * 20.;
@@ -127,7 +136,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
         const bool fast_v8_params =
             (!force_f64 && n >= 64 && n <= 65535 && classes >= 2 && classes <= 12 &&
              min_leaf == 1 && min_weight_fraction_leaf == 0. && min_decrease == 0. &&
-             (!bootstrap || n_samples_bootstrap <= 65535) &&
+             (!bootstrap || bw.total_bound <= 65535) &&
              std::size_t(n) * std::size_t(d) <= (128u << 20));
 
         bool fast_u8_done = false;
@@ -179,7 +188,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     const std::int32_t* cnt_ptr = nullptr;
                     if (bootstrap) {
                         if (int(cws.boot_cnt.size()) < n) cws.boot_cnt.resize(std::size_t(n));
-                        generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, cws.boot_cnt.data());
+                        generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, cws.boot_cnt.data(), mult_ptr);
                         cnt_ptr = cws.boot_cnt.data();
                         for (int r = 0; r < n; ++r) {
                             if (cnt_ptr[r] > max_w) max_w = cnt_ptr[r];
@@ -249,7 +258,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                    cws.stk_vec, split_seed, cws, out);
                     fpool.put_fast(std::move(fws));
 
-                    if (!bootstrap && has_sw && sw_const != 1.) {
+                    if (scale_counts) {
                         auto& bt = trees[ti];
                         bt.counts_f64.resize(bt.counts_i32.size());
                         for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
@@ -353,7 +362,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                 const std::int32_t* cnt_ptr = nullptr;
                 if (bootstrap) {
                     if (int(cws.boot_cnt.size()) < n) cws.boot_cnt.resize(std::size_t(n));
-                    generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, cws.boot_cnt.data());
+                    generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, cws.boot_cnt.data(), mult_ptr);
                     cnt_ptr = cws.boot_cnt.data();
                     for (int r = 0; r < n; ++r) {
                         if (cnt_ptr[r] > max_w) max_w = cnt_ptr[r];
@@ -425,7 +434,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     fpool.put_fast(std::move(fws));
                 }
 
-                if (!bootstrap && has_sw && sw_const != 1.) {
+                if (scale_counts) {
                     auto& bt = trees[ti];
                     bt.counts_f64.resize(bt.counts_i32.size());
                     for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
@@ -484,11 +493,13 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                 std::int32_t max_w = 1;
                 if (bootstrap) {
                     counts.resize(std::size_t(n));
-                    generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data());
+                    generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data(), mult_ptr);
                     cnt_ptr = counts.data();
-                    total_w_i = n_samples_bootstrap;
-                    for (int i = 0; i < n; ++i)
+                    total_w_i = 0;
+                    for (int i = 0; i < n; ++i) {
+                        total_w_i += counts[std::size_t(i)];
                         if (counts[std::size_t(i)] > max_w) max_w = counts[std::size_t(i)];
+                    }
                 }
                 const unsigned w_bits = std::max(1u, bit_width_u32(std::uint32_t(max_w)));
                 const unsigned c_bits = (classes > 1) ? bit_width_u32(std::uint32_t(classes - 1)) : 0u;
@@ -499,8 +510,8 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     auto ws = pool.get_int();
                     build_tree_int(dataset, y_ptr, cnt_ptr, tp, split_seed, *ws, trees[ti]);
                     pool.put_int(std::move(ws));
-                    // Scale uniform non-unit weights if bootstrap=False & sw_uniform & sw_const != 1.0
-                    if (!bootstrap && has_sw && sw_const != 1.) {
+                    // Scale by a uniform non-unit sample weight.
+                    if (scale_counts) {
                         auto& bt = trees[ti];
                         bt.counts_f64.resize(bt.counts_i32.size());
                         for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
@@ -516,6 +527,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                 if (bootstrap) {
                     for (int i = 0; i < n; ++i) {
                         w_f64[std::size_t(i)] = double(counts[std::size_t(i)]);
+                        if (scale_counts) w_f64[std::size_t(i)] *= sw_const;
                         tw += w_f64[std::size_t(i)];
                     }
                 } else {
@@ -531,26 +543,33 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                 return;
             }
 
-            // Float64 weight path: bootstrap=False weighted OR balanced_subsample.
+            // Float64 weight path: bootstrap=False weighted, balanced_subsample, or
+            // sklearn < 1.9 bootstrap with non-integer sample weights.
             std::vector<double> w_f64(std::size_t(n), 0.);
             double tw = 0.;
             if (bootstrap) {
                 std::vector<std::int32_t> counts(static_cast<std::size_t>(n));
                 generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data());
                 // balanced_subsample: class_w[c] = n_samples_bootstrap / (n_present * sub_cnt[c])
-                std::vector<std::int64_t> sub_cnt(std::size_t(classes), 0);
-                for (int i = 0; i < n; ++i) sub_cnt[std::size_t(y_ptr[i])] += counts[std::size_t(i)];
-                int n_present = 0;
-                for (int c = 0; c < classes; ++c)
-                    if (sub_cnt[std::size_t(c)] > 0) ++n_present;
-                std::vector<double> cw(std::size_t(classes), 0.);
-                for (int c = 0; c < classes; ++c) {
-                    if (sub_cnt[std::size_t(c)] > 0)
-                        cw[std::size_t(c)] = double(n_samples_bootstrap) /
-                                             (double(n_present) * double(sub_cnt[std::size_t(c)]));
+                std::vector<double> cw;
+                if (balanced_subsample != 0) {
+                    std::vector<std::int64_t> sub_cnt(std::size_t(classes), 0);
+                    for (int i = 0; i < n; ++i) sub_cnt[std::size_t(y_ptr[i])] += counts[std::size_t(i)];
+                    int n_present = 0;
+                    for (int c = 0; c < classes; ++c)
+                        if (sub_cnt[std::size_t(c)] > 0) ++n_present;
+                    cw.assign(std::size_t(classes), 0.);
+                    for (int c = 0; c < classes; ++c) {
+                        if (sub_cnt[std::size_t(c)] > 0)
+                            cw[std::size_t(c)] = double(n_samples_bootstrap) /
+                                                 (double(n_present) * double(sub_cnt[std::size_t(c)]));
+                    }
                 }
                 for (int i = 0; i < n; ++i) {
-                    const double w = double(counts[std::size_t(i)]) * cw[std::size_t(y_ptr[i])];
+                    // sklearn < 1.9: (sample_weight * counts) * balanced weights, in that order.
+                    double w = double(counts[std::size_t(i)]);
+                    if (bw.scaled) w = sw_ptr[i] * w;
+                    if (!cw.empty()) w *= cw[std::size_t(y_ptr[i])];
                     w_f64[std::size_t(i)] = w;
                     tw += w;
                 }
@@ -588,12 +607,13 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
     int missing_split_last = 0;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|p", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    int draw_by_weight = 1;  // 0: sklearn < 1.9 bootstrap weighting
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pp", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
-                          &n_threads, &missing_split_last)) {
+                          &n_threads, &missing_split_last, &draw_by_weight)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -695,7 +715,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
                 total += sw_ptr[i];
             }
             if (!(total > 0. && std::isfinite(total))) throw InputError("sample_weight must have finite positive sum");
-            if (bootstrap) {
+            if (bootstrap && draw_by_weight) {
                 cdf.resize(std::size_t(n_rows));
                 double acc = 0.;
                 for (int i = 0; i < n_rows; ++i) {
@@ -723,6 +743,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         wp.balanced_subsample = bootstrap != 0 && balanced_subsample != 0;
         wp.cdf = cdf.empty() ? nullptr : cdf.data();
         wp.sw = sw_ptr;
+        wp.scaled = bootstrap != 0 && has_sw && !draw_by_weight;
 
         struct Pool {
             std::mutex mu;
@@ -749,6 +770,10 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             if (!bootstrap && has_sw) {
                 max_total = 0.;
                 for (int i = 0; i < n_rows; ++i) max_total += sw_ptr[i];
+            } else if (wp.scaled) {
+                double max_w = 0.;
+                for (int i = 0; i < n_rows; ++i) max_w = std::max(max_w, sw_ptr[i]);
+                max_total *= max_w;
             }
             if (max_total < double(1 << 22)) {
                 xlogx.resize(std::size_t(max_total) + 2u);

@@ -184,10 +184,14 @@ then resolve differently, so those trees may differ.
 
 Missing values follow scikit-learn 1.8 and later. In two places scikit-learn
 1.7 handled them in a way 1.8 fixed, so trees grown on data with missing values
-can differ from 1.7's. With bootstrap sampling, sample and class weights follow
-scikit-learn 1.9: rows are drawn in proportion to their weights. Earlier
-versions draw rows uniformly and multiply the weights into the tree's sample
-weights.
+can differ from 1.7's.
+
+Bootstrap sampling follows the installed scikit-learn. From 1.9, rows are
+drawn in proportion to their sample and class weights, and each tree weighs a
+row by its draw count. 1.7 and 1.8 draw rows uniformly, and each tree weighs a
+row by its weight times its draw count, so fractional sample or class weights
+give fractional tree weights, and those trees can differ as described above.
+Integer and uniform weights keep every engine, Metal included, exact.
 
 ### Not shipped, and why
 

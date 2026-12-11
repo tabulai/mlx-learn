@@ -937,7 +937,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Per-tree sample weights, matching the specialized engines and sklearn 1.9.
+// Per-tree sample weights, matching the specialized engines and sklearn.
 // ---------------------------------------------------------------------------
 
 struct WeightPlan {
@@ -945,8 +945,9 @@ struct WeightPlan {
     bool bootstrap = true;
     int n_boot = 0;
     bool balanced_subsample = false;
-    const double* cdf = nullptr;  // weighted bootstrap sampling
+    const double* cdf = nullptr;  // weighted bootstrap sampling (sklearn >= 1.9)
     const double* sw = nullptr;   // bootstrap=False weights
+    bool scaled = false;          // sklearn < 1.9: bootstrap tree weight = sw * counts
 };
 
 inline void tree_weights(const Dataset& ds, const WeightPlan& wp, std::uint32_t tree_seed, Workspace& ws) {
@@ -960,6 +961,9 @@ inline void tree_weights(const Dataset& ds, const WeightPlan& wp, std::uint32_t 
     ws.boot.resize(std::size_t(n));
     generate_bootstrap_counts(tree_seed, n, wp.n_boot, wp.cdf, ws.boot.data());
     for (int i = 0; i < n; ++i) w[i] = double(ws.boot[std::size_t(i)]);
+    if (wp.scaled) {
+        for (int i = 0; i < n; ++i) w[i] = wp.sw[i] * w[i];
+    }
     if (!wp.balanced_subsample) return;
     // compute_sample_weight("balanced", y, indices): per output, the balanced
     // weights of the bootstrap draw (zero for classes it misses), multiplied
