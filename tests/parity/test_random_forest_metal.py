@@ -96,10 +96,19 @@ def test_metal_validation_rounding_and_pickle():
     np.testing.assert_array_equal(restored.predict(q), pred)
     np.testing.assert_allclose(restored.predict_proba(q), model.predict_proba(q), atol=1e-12)
 
+    # Missing values follow sklearn: the child that held more training samples.
+    from sklearn.ensemble import RandomForestClassifier as SklearnRF
+
+    sk = SklearnRF(n_estimators=6, bootstrap=False, max_features=None, random_state=7).fit(X, y)
     q_nan = q.copy()
     q_nan[-1, 1] = np.nan
-    with pytest.raises(ValueError, match="NaN"):
-        restored.predict(q_nan)
+    q_nan[0, 0] = np.nan
+    np.testing.assert_array_equal(restored.predict(q_nan), sk.predict(q_nan))
+    np.testing.assert_allclose(restored.predict_proba(q_nan), sk.predict_proba(q_nan), atol=1e-12)
+    q_inf = q.copy()
+    q_inf[0, 0] = np.inf
+    with pytest.raises(ValueError, match="infinity"):
+        restored.predict(q_inf)
 
 
 def test_metal_uniform_weights_and_pruning_match_cpu():
@@ -263,12 +272,23 @@ def test_u8_exhaustive_interior_validation_nan_inf_and_non_u8_fallback():
 
     # Pick an interior cell skipped by the 64-stride precheck.
     bad_r, bad_c = 5123, 17
-    for bad_val in (np.nan, np.inf, -np.inf):
+    for bad_val in (np.inf, -np.inf):
         X_bad = X_base.copy()
         X_bad[bad_r, bad_c] = np.float32(bad_val)
         for dev in ("cpu", "gpu", "auto"):
-            with pytest.raises(ValueError, match="NaN|infinit|finite"):
+            with pytest.raises(ValueError, match="infinit"):
                 fit_on(dev, X_bad, y, n_estimators=16, max_depth=5)
+
+    # A missing value moves CPU and automatic fits to the exact general engine;
+    # explicit Metal training refuses it.
+    X_nan = X_base.copy()
+    X_nan[bad_r, bad_c] = np.nan
+    sk = SklearnRF(n_estimators=16, max_depth=5, random_state=7, n_jobs=1).fit(X_nan, y)
+    for dev in ("cpu", "auto"):
+        m = fit_on(dev, X_nan, y, n_estimators=16, max_depth=5)
+        _assert_matches_sklearn(m, sk, X_nan[::23])
+    with pytest.raises(UnsupportedInputError, match="missing values"):
+        fit_on("gpu", X_nan, y, n_estimators=16, max_depth=5)
 
     for non_u8 in (0.5, -1.0, 256.0):
         X_f = X_base.copy()

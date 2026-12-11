@@ -71,6 +71,7 @@ The latest release benchmarks use MLX 0.32.4.
 | `linear_model.Lasso`, `linear_model.ElasticNet` | 0.1.9 | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
+| `ensemble.RandomForestClassifier` | unreleased | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -143,13 +144,58 @@ subsampling, best-first growth with `max_leaf_nodes`, and monotonic constraints
 are unsupported.
 [Apple M5 Ultra measurements](../README.md#decision-tree-classification)
 
+### Random forests
+
+`RandomForestClassifier` is available directly from `mlxlearn.ensemble`. Every
+tree matches scikit-learn's node for node: the same features, thresholds,
+impurities, class weights and missing-value directions. Predictions,
+probabilities, leaf indices, decision paths, out-of-bag scores and feature
+importances follow from that. The estimator supports `criterion="gini"`,
+`"entropy"` and `"log_loss"`, dense input with missing values encoded as NaN,
+SciPy sparse input, and multi-output targets. It also supports sample and class
+weights, including `"balanced_subsample"`, bootstrap sampling with
+`max_samples`, the sample and weight limits, `min_impurity_decrease`,
+`ccp_alpha` and `warm_start`. `max_leaf_nodes` and `monotonic_cst` are
+unsupported.
+
+| Fit | Engine |
+|---|---|
+| Dense, finite, single-output, Gini | Specialized exact engines: NEON CPU histograms, and a hybrid Metal and CPU builder with `device="gpu"` or above the automatic crossover. |
+| Entropy or log loss, missing values, sparse input, or multi-output targets | A multithreaded native port of scikit-learn's best splitter on CPU. Features with at most 256 distinct values use per-node histograms, continuous features use radix sorts, and sparse columns visit only their nonzero entries. With integer weights, exact bounds skip candidate splits that cannot beat the best one. `device="gpu"` raises `UnsupportedInputError` for these fits. |
+
+A Gini fit on dense data that contains NaN moves to the second engine.
+
+Dense queries may contain missing values for every forest, as in scikit-learn.
+A NaN follows the direction learned in training or, where training saw no
+missing values at that split, the child that held more training samples.
+Sparse inputs must be finite. Dense queries use a breadth-first plan on CPU or
+Metal. CSR queries use a preorder copy of the forest, which keeps deep trees
+cache friendly, and read each row's nonzero entries without densifying it.
+Multi-output forests return one probability array per output.
+Out-of-bag scores for multi-output targets need binary outputs, as in
+scikit-learn.
+
+Integer sample weights reproduce scikit-learn's trees exactly. Bootstrap
+counts, unit weights and uniform integer weights all qualify. Fractional
+weights can sum class weights in a different order than scikit-learn: for
+example, `class_weight="balanced"` without bootstrap, or
+`"balanced_subsample"`. Two splits that tie exactly in real arithmetic can
+then resolve differently, so those trees may differ.
+
+Missing values follow scikit-learn 1.8 and later. In two places scikit-learn
+1.7 handled them in a way 1.8 fixed, so trees grown on data with missing values
+can differ from 1.7's. With bootstrap sampling, sample and class weights follow
+scikit-learn 1.9: rows are drawn in proportion to their weights. Earlier
+versions draw rows uniformly and multiply the weights into the tree's sample
+weights.
+
 ### Not shipped, and why
 
 | | |
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
 | `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
-| Tree ensembles (`RandomForest*`, `ExtraTrees*`) | Out of scope. |
+| Other tree ensembles (`RandomForestRegressor`, `ExtraTrees*`) | Out of scope. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
 
 ## Array boundary

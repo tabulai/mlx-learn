@@ -1,0 +1,336 @@
+"""Exact scikit-learn parity for entropy, missing values, sparse inputs and multi-output forests."""
+
+from __future__ import annotations
+
+import pickle
+import warnings
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+import sklearn
+from sklearn.datasets import load_breast_cancer, load_digits
+from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
+from sklearn.exceptions import DataConversionWarning
+
+from mlxlearn import config_context, get_last_backend_event
+from mlxlearn.ensemble import RandomForestClassifier
+from mlxlearn.exceptions import UnsupportedInputError
+
+SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
+# scikit-learn 1.7 treated a feature whose non-missing values were all equal as
+# constant even when values were missing, and its final partition skipped one
+# sample; 1.8 fixed both. The forest follows the fixed behavior.
+needs_fixed_missing = pytest.mark.skipif(
+    SKLEARN < (1, 8), reason="scikit-learn 1.7 mishandles missing values in trees"
+)
+
+
+def _assert_same_proba(a, b, atol=1e-12):
+    if isinstance(b, list):
+        assert isinstance(a, list) and len(a) == len(b)
+        for pa, pb in zip(a, b, strict=True):
+            np.testing.assert_allclose(pa, pb, atol=atol)
+    else:
+        np.testing.assert_allclose(a, b, atol=atol)
+
+
+def _assert_forest_matches_sklearn(model, ref, X_query, *, atol=1e-12):
+    assert model.n_outputs_ == ref.n_outputs_
+    if ref.n_outputs_ == 1:
+        np.testing.assert_array_equal(model.classes_, ref.classes_)
+    else:
+        for a, b in zip(model.classes_, ref.classes_, strict=True):
+            np.testing.assert_array_equal(a, b)
+        assert list(model.n_classes_) == list(ref.n_classes_)
+    assert len(model.estimators_) == len(ref.estimators_)
+    for i, (e1, e2) in enumerate(zip(model.estimators_, ref.estimators_, strict=True)):
+        t1, t2 = e1.tree_, e2.tree_
+        assert t1.node_count == t2.node_count, f"tree {i} node_count mismatch"
+        np.testing.assert_array_equal(t1.children_left, t2.children_left)
+        np.testing.assert_array_equal(t1.children_right, t2.children_right)
+        np.testing.assert_array_equal(t1.feature, t2.feature)
+        np.testing.assert_array_equal(t1.threshold, t2.threshold)
+        np.testing.assert_array_equal(t1.impurity, t2.impurity)
+        np.testing.assert_array_equal(t1.n_node_samples, t2.n_node_samples)
+        np.testing.assert_allclose(t1.weighted_n_node_samples, t2.weighted_n_node_samples, atol=1e-10)
+        np.testing.assert_allclose(t1.value, t2.value, atol=atol)
+        branch = t2.children_left != -1
+        np.testing.assert_array_equal(t1.missing_go_to_left[branch], t2.missing_go_to_left[branch])
+
+    _assert_same_proba(model.predict_proba(X_query), ref.predict_proba(X_query), atol)
+    np.testing.assert_array_equal(model.predict(X_query), ref.predict(X_query))
+    np.testing.assert_array_equal(model.apply(X_query), ref.apply(X_query))
+    np.testing.assert_allclose(model.feature_importances_, ref.feature_importances_, atol=1e-10)
+    dense_query = not sp.issparse(X_query)
+    # scikit-learn 1.7's decision_path ignored where missing values go.
+    if SKLEARN >= (1, 8) or not (dense_query and np.isnan(np.asarray(X_query, dtype=float)).any()):
+        dp_m, ptr_m = model.decision_path(X_query)
+        dp_r, ptr_r = ref.decision_path(X_query)
+        np.testing.assert_array_equal(ptr_m, ptr_r)
+        assert (dp_m != dp_r).nnz == 0
+    if hasattr(ref, "oob_score_"):
+        np.testing.assert_allclose(model.oob_score_, ref.oob_score_, atol=1e-12)
+        np.testing.assert_allclose(model.oob_decision_function_, ref.oob_decision_function_, atol=1e-12)
+
+    # Member trees answer queries the way sklearn's do.
+    m0, r0 = model.estimators_[0], ref.estimators_[0]
+    np.testing.assert_array_equal(m0.apply(X_query), r0.apply(X_query))
+    _assert_same_proba(m0.predict_proba(X_query), r0.predict_proba(X_query), 1e-12)
+
+
+def _fit_pair(X, y, sample_weight=None, **params):
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(**params).fit(X, y, sample_weight=sample_weight)
+    ref = SkRandomForestClassifier(**params).fit(X, y, sample_weight=sample_weight)
+    return model, ref
+
+
+def _mixed_data(seed=42, n=900):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 10)).astype(np.float32)
+    X[:, 3] = rng.integers(0, 5, n)  # few distinct values: histogram path
+    X[:, 4] = rng.integers(0, 2, n)
+    X[:, 7] = np.round(X[:, 7], 1)
+    y = ((X[:, 0] + 0.4 * X[:, 3] - X[:, 4] + rng.normal(scale=0.5, size=n)) > 0.5).astype(int)
+    y += X[:, 1] > 1
+    Y = np.column_stack([y, (X[:, 2] > 0).astype(int), rng.integers(0, 4, n)])
+    return rng, X, y, Y
+
+
+def _with_missing(rng, X, rate=0.15):
+    X = X.copy()
+    X[rng.random(X.shape) < rate] = np.nan
+    # A mostly-missing column produces splits that send only missing values right.
+    X[:, -1] = np.nan
+    X[:5, -1] = 1.0
+    return X
+
+
+PARAMS = [
+    {},
+    {"max_features": None, "max_depth": 6},
+    {"min_samples_leaf": 5, "max_features": 0.5},
+    {"min_samples_split": 12, "min_impurity_decrease": 0.01},
+    {"min_weight_fraction_leaf": 0.03},
+    {"bootstrap": False, "max_depth": 7},
+    {"max_samples": 0.5, "oob_score": True},
+    {"ccp_alpha": 0.005},
+]
+
+
+@pytest.mark.parametrize("criterion", ["entropy", "log_loss"])
+@pytest.mark.parametrize("params", PARAMS)
+def test_entropy_exact_parity(criterion, params):
+    _, X, y, _ = _mixed_data()
+    model, ref = _fit_pair(X, y, n_estimators=12, random_state=11, criterion=criterion, **params)
+    assert get_last_backend_event().extra["solver"] == "exact-native"
+    _assert_forest_matches_sklearn(model, ref, X[::7])
+
+
+@needs_fixed_missing
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("params", PARAMS)
+def test_missing_values_exact_parity(criterion, params):
+    rng, X, y, _ = _mixed_data()
+    X = _with_missing(rng, X)
+    model, ref = _fit_pair(X, y, n_estimators=12, random_state=11, criterion=criterion, **params)
+    _assert_forest_matches_sklearn(model, ref, X[::7])
+
+
+@needs_fixed_missing
+def test_missing_only_split_uses_infinite_threshold():
+    rng, X, y, _ = _mixed_data()
+    X = _with_missing(rng, X)
+    model, ref = _fit_pair(X, y, n_estimators=20, random_state=3, criterion="entropy", max_features=None)
+    thresholds = np.concatenate([e.tree_.threshold for e in model.estimators_])
+    assert np.isinf(thresholds).any()
+    _assert_forest_matches_sklearn(model, ref, X)
+
+
+@needs_fixed_missing
+def test_datasets_exact_parity_with_missing_values():
+    for loader, n_estimators in ((load_breast_cancer, 15), (load_digits, 10)):
+        X, y = loader(return_X_y=True)
+        rng = np.random.default_rng(0)
+        X = X.astype(np.float32)
+        X[rng.random(X.shape) < 0.1] = np.nan
+        for criterion in ("gini", "entropy"):
+            model, ref = _fit_pair(X, y, n_estimators=n_estimators, random_state=5, criterion=criterion)
+            _assert_forest_matches_sklearn(model, ref, X[::9])
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "coo"])
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("params", [{}, {"max_features": None, "min_samples_leaf": 3}, {"bootstrap": False}])
+def test_sparse_exact_parity(fmt, criterion, params):
+    rng, X, y, _ = _mixed_data()
+    X[rng.random(X.shape) < 0.7] = 0.0
+    X[:, 5] = -np.abs(X[:, 5])  # negative values on both sides of the zero block
+    X_sparse = getattr(sp, f"{fmt}_matrix")(X)
+    model, ref = _fit_pair(X_sparse, y, n_estimators=10, random_state=4, criterion=criterion, **params)
+    _assert_forest_matches_sklearn(model, ref, sp.csr_matrix(X[::5]))
+    # Sparse and dense queries agree.
+    np.testing.assert_allclose(model.predict_proba(X[::5]), model.predict_proba(sp.csr_matrix(X[::5])))
+
+
+def test_sparse_inputs_are_not_modified_and_reject_missing_values():
+    rng, X, y, _ = _mixed_data()
+    X[rng.random(X.shape) < 0.6] = 0.0
+    X_csr = sp.csr_matrix(X)
+    X_csr.indptr = X_csr.indptr.astype(np.int32)
+    before = (X_csr.indptr.dtype, X_csr.indices.dtype, X_csr.data.copy())
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(n_estimators=4, random_state=0).fit(X_csr, y)
+    model.predict(X_csr)
+    assert (X_csr.indptr.dtype, X_csr.indices.dtype) == before[:2]
+    np.testing.assert_array_equal(X_csr.data, before[2])
+
+    X_nan = X_csr.copy()
+    X_nan.data[0] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        RandomForestClassifier(n_estimators=4).fit(X_nan, y)
+    with pytest.raises(ValueError, match="NaN"):
+        model.predict(X_nan)
+
+
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"max_depth": 6, "max_features": None},
+        {"bootstrap": False, "min_samples_leaf": 4},
+        {"class_weight": "balanced"},
+        {"class_weight": [{0: 1.0, 1: 2.0, 2: 0.5}, {0: 3.0, 1: 1.0}, {0: 1.0, 1: 1.0, 2: 2.0, 3: 1.0}]},
+    ],
+)
+def test_multi_output_exact_parity(criterion, params):
+    if "class_weight" in params and SKLEARN < (1, 9):
+        pytest.skip("bootstrap class weights follow scikit-learn 1.9's weighted sampling")
+    rng, X, _, Y = _mixed_data()
+    model, ref = _fit_pair(X, Y, n_estimators=10, random_state=6, criterion=criterion, **params)
+    _assert_forest_matches_sklearn(model, ref, X[::5])
+    if SKLEARN < (1, 8):
+        return
+    X_nan = _with_missing(rng, X)
+    model, ref = _fit_pair(X_nan, Y, n_estimators=10, random_state=6, criterion=criterion, **params)
+    _assert_forest_matches_sklearn(model, ref, X_nan[::5])
+    log_m, log_r = model.predict_log_proba(X_nan[:20]), ref.predict_log_proba(X_nan[:20])
+    for a, b in zip(log_m, log_r, strict=True):
+        np.testing.assert_allclose(a, b)
+
+
+def test_multi_output_string_labels_members_and_oob():
+    rng, X, y, _ = _mixed_data()
+    labels = np.array(["lo", "mid", "hi"])[y]
+    Y = np.column_stack([labels, np.where(X[:, 2] > 0, "a", "b")])
+    model, ref = _fit_pair(X, Y, n_estimators=8, random_state=2)
+    _assert_forest_matches_sklearn(model, ref, X[::4])
+    member = model.estimators_[0]
+    proba = member.predict_proba(X[:5])
+    assert isinstance(proba, list) and [p.shape[1] for p in proba] == [3, 2]
+    assert member.predict(X[:5]).shape == (5, 2)
+
+    # Out-of-bag estimates work for multilabel targets and are refused, as in
+    # sklearn, for multiclass-multioutput targets.
+    Y_labels = np.column_stack([(X[:, 2] > 0), (X[:, 0] > 0.3)]).astype(int)
+    model, ref = _fit_pair(X, Y_labels, n_estimators=12, random_state=8, oob_score=True)
+    _assert_forest_matches_sklearn(model, ref, X[::4])
+    with pytest.raises(ValueError, match="multiclass-multioutput"):
+        with config_context(device="cpu"):
+            RandomForestClassifier(n_estimators=4, oob_score=True).fit(X, Y)
+
+
+def test_sparse_multi_output_and_column_vector_target():
+    rng, X, y, Y = _mixed_data()
+    X[rng.random(X.shape) < 0.6] = 0.0
+    model, ref = _fit_pair(sp.csc_matrix(X), Y, n_estimators=8, random_state=1, criterion="entropy")
+    _assert_forest_matches_sklearn(model, ref, sp.csr_matrix(X[::6]))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with config_context(device="cpu"):
+            model = RandomForestClassifier(n_estimators=4, criterion="entropy").fit(X, y[:, None])
+    assert any(issubclass(w.category, DataConversionWarning) for w in caught)
+    assert model.n_outputs_ == 1 and model.classes_.ndim == 1
+
+
+def test_gini_forest_answers_missing_and_sparse_queries():
+    # Trees grown by the specialized Gini engines on finite data send missing
+    # values to the child that held more training samples, like sklearn.
+    rng, X, y, _ = _mixed_data()
+    model, ref = _fit_pair(X, y, n_estimators=10, random_state=9)
+    assert get_last_backend_event().extra["solver"] != "exact-native"
+    X_nan = _with_missing(rng, X)
+    _assert_forest_matches_sklearn(model, ref, X_nan[::3])
+    X_sparse = X.copy()
+    X_sparse[rng.random(X.shape) < 0.5] = 0.0
+    _assert_forest_matches_sklearn(model, ref, sp.csr_matrix(X_sparse[::3]))
+    with pytest.raises(ValueError, match="infinity"):
+        model.predict(np.where(np.isnan(X_nan), np.inf, X_nan))
+
+
+@needs_fixed_missing
+def test_gini_with_missing_values_falls_back_from_specialized_engine():
+    rng, X, y, _ = _mixed_data()
+    X = _with_missing(rng, X, rate=0.02)
+    for device in ("cpu", "auto"):
+        with config_context(device=device):
+            model = RandomForestClassifier(n_estimators=8, random_state=12).fit(X, y)
+        assert get_last_backend_event().extra["solver"] == "exact-native"
+        ref = SkRandomForestClassifier(n_estimators=8, random_state=12).fit(X, y)
+        _assert_forest_matches_sklearn(model, ref, X[::5])
+
+
+@needs_fixed_missing
+def test_warm_start_pickle_and_threads_for_general_forests():
+    rng, X, _, Y = _mixed_data()
+    X = _with_missing(rng, X)
+    params = {"n_estimators": 5, "random_state": 3, "criterion": "entropy", "warm_start": True}
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(**params).fit(X, Y)
+        model.set_params(n_estimators=11).fit(X, Y)
+    ref = SkRandomForestClassifier(**params).fit(X, Y)
+    ref.set_params(n_estimators=11).fit(X, Y)
+    _assert_forest_matches_sklearn(model, ref, X[::5])
+
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored._plan_cache.cpu is None
+    _assert_same_proba(restored.predict_proba(X), model.predict_proba(X), 0)
+    np.testing.assert_array_equal(restored.estimators_[0].apply(X), model.estimators_[0].apply(X))
+
+    with config_context(device="cpu"):
+        one = RandomForestClassifier(n_estimators=8, random_state=1, criterion="log_loss", n_jobs=1).fit(X, Y)
+        many = RandomForestClassifier(n_estimators=8, random_state=1, criterion="log_loss", n_jobs=-1).fit(X, Y)
+    _assert_same_proba(one.predict_proba(X), many.predict_proba(X), 0)
+
+
+def test_explicit_gpu_refuses_general_fits():
+    rng, X, y, Y = _mixed_data()
+    cases = [
+        ({"criterion": "entropy"}, X, y),
+        ({}, sp.csr_matrix(X), y),
+        ({}, X, Y),
+        ({}, _with_missing(rng, X), y),
+    ]
+    for params, X_case, y_case in cases:
+        with config_context(device="gpu"):
+            with pytest.raises(UnsupportedInputError):
+                RandomForestClassifier(n_estimators=4, **params).fit(X_case, y_case)
+
+
+@needs_fixed_missing
+def test_auto_metal_queries_skip_forests_with_missing_value_splits(monkeypatch):
+    from mlxlearn.ensemble import _forest
+
+    rng, X, y, _ = _mixed_data()
+    X = _with_missing(rng, X)
+    with config_context(device="auto"):
+        model = RandomForestClassifier(n_estimators=10, random_state=4, criterion="entropy").fit(X, y)
+    ref = SkRandomForestClassifier(n_estimators=10, random_state=4, criterion="entropy").fit(X, y)
+    # Force the Metal crossover: the forest must still answer on CPU.
+    monkeypatch.setattr(_forest, "_metal_query_eligible", lambda *args: True)
+    X_query = np.nan_to_num(X[::3], nan=0.25)
+    np.testing.assert_allclose(model.predict_proba(X_query), ref.predict_proba(X_query), atol=1e-12)
+    assert get_last_backend_event().backend == "cpu"

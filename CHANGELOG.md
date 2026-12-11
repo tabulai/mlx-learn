@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mlxlearn.ensemble.RandomForestClassifier` trains with `criterion="entropy"`
+  and `"log_loss"`, missing values encoded as NaN, SciPy sparse inputs and
+  multi-output targets. These fits use a multithreaded native port of
+  scikit-learn's best splitter. Features with at most 256 distinct values use
+  per-node histograms, continuous features use radix sorts, and sparse columns
+  visit only their nonzero entries. With integer weights, exact bounds skip
+  candidate splits that cannot win. Trees match scikit-learn's node for node,
+  including where missing values go. Dense, finite, single-output Gini fits
+  keep the existing CPU and Metal engines.
+  [Benchmarks](README.md#random-forest-classification)
+- Forest prediction accepts missing values in dense queries, as scikit-learn
+  does. A missing value follows the direction learned in training or, where
+  training saw none, the child that held more training samples. Sparse CSR
+  queries read each row's nonzero entries without densifying, on a preorder
+  copy of the forest that keeps deep trees cache friendly.
+
+### Fixed
+
+- Importing `mlxlearn.ensemble` no longer fails when the native forest
+  extension is missing.
+
 ## [0.1.10] — 2026-12-09
 
 ### Added

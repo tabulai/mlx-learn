@@ -2,6 +2,7 @@
 // for Apple Silicon CPU.
 #include "_forest_builder.h"
 #include "_forest_fast_cpu.h"
+#include "_forest_general.h"
 
 namespace {
 using namespace mlx_forest;
@@ -576,6 +577,244 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     return pack_trees_to_python(trees, n_estimators, workers);
 }
 
+
+// ---------------------------------------------------------------------------
+// General entry point: entropy, missing values, sparse CSC and multi-output.
+// ---------------------------------------------------------------------------
+
+PyObject* fit_forest_general(PyObject*, PyObject* args) {
+    PyObject *x_obj, *data_obj, *idx_obj, *ptr_obj, *y_obj, *k_obj, *seeds_obj, *sw_obj;
+    int n_rows, n_features, criterion, n_estimators, max_depth, min_split, min_leaf, max_features;
+    double min_weight_fraction_leaf, min_decrease;
+    int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
+    int missing_split_last = 0;
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|p", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+                          &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
+                          &max_depth, &min_split, &min_leaf, &max_features,
+                          &min_weight_fraction_leaf, &min_decrease, &bootstrap,
+                          &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
+                          &n_threads, &missing_split_last)) {
+        return nullptr;
+    }
+    const bool sparse = (x_obj == Py_None);
+    Buffer x, sp_data, sp_idx, sp_ptr, y, kbuf, seeds, sw;
+    if (sparse) {
+        if (!get_buffer(data_obj, sp_data, false, "X.data", DType::f32, 1) ||
+            !get_buffer(idx_obj, sp_idx, false, "X.indices", DType::i32, 1) ||
+            !get_buffer(ptr_obj, sp_ptr, false, "X.indptr", DType::i64, 1)) {
+            return nullptr;
+        }
+    } else if (!get_buffer(x_obj, x, false, "X", DType::f32, 2)) {
+        return nullptr;
+    }
+    if (!get_buffer(y_obj, y, false, "y", DType::i32, 2) ||
+        !get_buffer(k_obj, kbuf, false, "n_classes", DType::i32, 1) ||
+        !get_buffer(seeds_obj, seeds, false, "tree_seeds", DType::i32, 1)) {
+        return nullptr;
+    }
+    const bool has_sw = (sw_obj != Py_None);
+    if (has_sw && !get_buffer(sw_obj, sw, false, "sample_weight", DType::f64, 1)) return nullptr;
+
+    const int outputs = int(y.dim(1));
+    bool ok = n_rows > 0 && n_features > 0 && y.dim(0) == n_rows && outputs >= 1 &&
+              kbuf.dim(0) == outputs && n_estimators >= 1 && int(seeds.dim(0)) == n_estimators &&
+              (criterion == 0 || criterion == 1) && max_depth >= 0 && min_split >= 2 && min_leaf >= 1 &&
+              max_features >= 1 && max_features <= n_features &&
+              min_weight_fraction_leaf >= 0. && min_weight_fraction_leaf <= 0.5 && min_decrease >= 0. &&
+              (!has_sw || sw.dim(0) == n_rows) && (!bootstrap || n_samples_bootstrap >= 1);
+    if (ok && sparse) {
+        ok = sp_ptr.dim(0) == Py_ssize_t(n_features) + 1 && sp_data.dim(0) == sp_idx.dim(0);
+    } else if (ok) {
+        ok = x.dim(0) == n_rows && x.dim(1) == n_features;
+    }
+    if (!ok) {
+        PyErr_SetString(PyExc_ValueError, "invalid random forest dimensions or parameters");
+        return nullptr;
+    }
+
+    const int workers = (n_threads > 0)
+        ? mlx_radius::clamp_threads(n_threads)
+        : int(std::max(1u, std::thread::hardware_concurrency()));
+
+    general::Dataset ds;
+    ds.n = n_rows;
+    ds.d = n_features;
+    ds.outputs = outputs;
+    ds.criterion = criterion;
+    ds.sparse = sparse;
+    std::vector<general::GenTree> trees(static_cast<std::size_t>(n_estimators));
+    std::exception_ptr error;
+
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        const std::int32_t* kp = kbuf.data<const std::int32_t>();
+        ds.k_of.resize(std::size_t(outputs));
+        ds.k_off.resize(std::size_t(outputs));
+        for (int o = 0; o < outputs; ++o) {
+            if (kp[o] < 1 || kp[o] > n_rows) throw InputError("invalid class count");
+            ds.k_of[std::size_t(o)] = kp[o];
+            ds.k_off[std::size_t(o)] = ds.kt;
+            ds.kt += kp[o];
+            ds.max_k = std::max(ds.max_k, int(kp[o]));
+        }
+        const std::int32_t* yp = y.data<const std::int32_t>();
+        ds.lab.resize(std::size_t(n_rows) * std::size_t(outputs));
+        for (std::size_t i = 0; i < ds.lab.size(); ++i) {
+            const int o = int(i % std::size_t(outputs));
+            if (yp[i] < 0 || yp[i] >= kp[o]) throw InputError("invalid class index");
+            ds.lab[i] = ds.k_off[std::size_t(o)] + yp[i];
+        }
+        if (sparse) {
+            ds.sp_data = sp_data.data<const float>();
+            ds.sp_idx = sp_idx.data<const std::int32_t>();
+            ds.sp_ptr = sp_ptr.data<const std::int64_t>();
+            const std::int64_t nnz = ds.sp_ptr[n_features];
+            if (ds.sp_ptr[0] != 0 || nnz != std::int64_t(sp_data.dim(0))) throw InputError("invalid CSC matrix");
+            for (int f = 0; f < n_features; ++f) {
+                const std::int64_t a = ds.sp_ptr[f], b = ds.sp_ptr[f + 1];
+                if (b < a) throw InputError("invalid CSC matrix");
+                for (std::int64_t k = a; k < b; ++k) {
+                    const std::int32_t r = ds.sp_idx[k];
+                    if (r < 0 || r >= n_rows || (k > a && r <= ds.sp_idx[k - 1]))
+                        throw InputError("CSC indices must be sorted, unique and in range");
+                    if (!std::isfinite(ds.sp_data[k])) throw InputError("Input X contains NaN or infinity.");
+                }
+            }
+            general::build_sparse(ds, workers);
+        } else {
+            general::build_dense(ds, x.data<const float>(), workers);
+        }
+
+        std::vector<double> cdf;
+        const double* sw_ptr = has_sw ? sw.data<const double>() : nullptr;
+        if (has_sw) {
+            double total = 0.;
+            for (int i = 0; i < n_rows; ++i) {
+                if (!std::isfinite(sw_ptr[i]) || sw_ptr[i] < 0.)
+                    throw InputError("sample_weight must be finite and non-negative");
+                total += sw_ptr[i];
+            }
+            if (!(total > 0. && std::isfinite(total))) throw InputError("sample_weight must have finite positive sum");
+            if (bootstrap) {
+                cdf.resize(std::size_t(n_rows));
+                double acc = 0.;
+                for (int i = 0; i < n_rows; ++i) {
+                    acc += sw_ptr[i] / total;
+                    cdf[std::size_t(i)] = acc;
+                }
+                const double last = cdf.back();
+                if (last > 0.)
+                    for (double& c : cdf) c /= last;
+            }
+        }
+
+        general::Criterion crit;
+        crit.outputs = outputs;
+        crit.kt = ds.kt;
+        crit.criterion = criterion;
+        crit.k_of = ds.k_of.data();
+        crit.k_off = ds.k_off.data();
+        crit.inv_ln2_div = std::log(2.0);
+
+        general::WeightPlan wp;
+        wp.n = n_rows;
+        wp.bootstrap = bootstrap != 0;
+        wp.n_boot = n_samples_bootstrap;
+        wp.balanced_subsample = bootstrap != 0 && balanced_subsample != 0;
+        wp.cdf = cdf.empty() ? nullptr : cdf.data();
+        wp.sw = sw_ptr;
+
+        struct Pool {
+            std::mutex mu;
+            std::vector<std::unique_ptr<general::Workspace>> free;
+            std::unique_ptr<general::Workspace> get() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (free.empty()) return std::make_unique<general::Workspace>();
+                auto p = std::move(free.back());
+                free.pop_back();
+                return p;
+            }
+            void put(std::unique_ptr<general::Workspace> p) {
+                std::lock_guard<std::mutex> lk(mu);
+                free.push_back(std::move(p));
+            }
+        } pool;
+
+        // k * ln k for every integer class weight a tree can hold, for exact
+        // entropy candidate screening (skipped above 4M, where it costs more
+        // memory than it saves).
+        std::vector<double> xlogx;
+        if (criterion == 1) {
+            double max_total = bootstrap ? double(n_samples_bootstrap) : double(n_rows);
+            if (!bootstrap && has_sw) {
+                max_total = 0.;
+                for (int i = 0; i < n_rows; ++i) max_total += sw_ptr[i];
+            }
+            if (max_total < double(1 << 22)) {
+                xlogx.resize(std::size_t(max_total) + 2u);
+                xlogx[0] = 0.;
+                for (std::size_t k = 1; k < xlogx.size(); ++k) xlogx[k] = double(k) * std::log(double(k));
+            }
+        }
+
+        const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
+        const double est_ns = double(n_estimators) * double(n_rows) * double(max_features) * 40.;
+        parallel_for(std::size_t(n_estimators), std::min(workers, n_estimators), est_ns, [&](std::size_t ti) {
+            const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
+            auto ws = pool.get();
+            general::tree_weights(ds, wp, tseed, *ws);
+            double total = 0.;
+            for (double w : ws->weights) total += w;
+            general::Params params;
+            params.max_depth = max_depth;
+            params.min_split = min_split;
+            params.min_leaf = min_leaf;
+            params.max_features = max_features;
+            params.min_weight_leaf = min_weight_fraction_leaf * total;
+            params.min_decrease = min_decrease;
+            params.missing_split_last = missing_split_last != 0;
+            general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
+            builder.build(ws->weights.data(), derive_splitter_seed(tseed), trees[ti]);
+            pool.put(std::move(ws));
+        });
+    } catch (...) {
+        error = std::current_exception();
+    }
+    Py_END_ALLOW_THREADS
+
+    if (error) return raise_exception(error);
+
+    PyObject* result = PyTuple_New(4);
+    PyObject* lists[4] = {PyList_New(n_estimators), PyList_New(n_estimators), PyList_New(n_estimators),
+                          PyList_New(n_estimators)};
+    if (!result || !lists[0] || !lists[1] || !lists[2] || !lists[3]) {
+        Py_XDECREF(result);
+        for (PyObject* l : lists) Py_XDECREF(l);
+        return nullptr;
+    }
+    for (int i = 0; i < 4; ++i) PyTuple_SET_ITEM(result, i, lists[i]);
+    for (int i = 0; i < n_estimators; ++i) {
+        const auto& t = trees[std::size_t(i)];
+        PyObject* p = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.nodes.data()),
+                                                Py_ssize_t(t.nodes.size() * sizeof(Node)));
+        PyObject* c = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.counts.data()),
+                                                Py_ssize_t(t.counts.size() * sizeof(double)));
+        PyObject* dpt = PyLong_FromLong(t.depth);
+        PyObject* ml = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.missing_left.data()),
+                                                 Py_ssize_t(t.missing_left.size()));
+        if (!p || !c || !dpt || !ml) {
+            Py_XDECREF(p); Py_XDECREF(c); Py_XDECREF(dpt); Py_XDECREF(ml);
+            Py_DECREF(result);
+            return nullptr;
+        }
+        PyList_SET_ITEM(lists[0], i, p);
+        PyList_SET_ITEM(lists[1], i, c);
+        PyList_SET_ITEM(lists[2], i, dpt);
+        PyList_SET_ITEM(lists[3], i, ml);
+    }
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Exact bootstrap indices helper (for estimators_samples_)
 // ---------------------------------------------------------------------------
@@ -665,6 +904,10 @@ struct ForestCpuPlan {
     std::uint32_t n_trees = 0;
     std::uint32_t n_features = 0;
     std::uint32_t n_classes = 0;
+    // Preorder plans (sparse queries) index nodes32 by sklearn's node id: the
+    // left child is the next node and `child` holds the right child, which keeps
+    // deep, lopsided trees cache friendly. They have no nodes64.
+    bool preorder = false;
 };
 
 void destroy_forest_plan(PyObject* capsule) {
@@ -686,11 +929,13 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
     PyObject *packed_list, *values_list;
     PyObject *f64_flags_obj = Py_None;
     int n_features, n_classes;
+    PyObject* missing_obj = Py_None;
     int is_counts = 0;
     int n_threads = 0;
-    if (!PyArg_ParseTuple(args, "O!O!ii|pOi", &PyList_Type, &packed_list,
+    int preorder = 0;
+    if (!PyArg_ParseTuple(args, "O!O!ii|pOiOp", &PyList_Type, &packed_list,
                           &PyList_Type, &values_list, &n_features, &n_classes,
-                          &is_counts, &f64_flags_obj, &n_threads)) {
+                          &is_counts, &f64_flags_obj, &n_threads, &missing_obj, &preorder)) {
         return nullptr;
     }
     const Py_ssize_t n_trees = PyList_GET_SIZE(packed_list);
@@ -704,6 +949,14 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
     std::vector<const char*> raw_ptrs(static_cast<std::size_t>(n_trees), nullptr);
     std::vector<std::uint8_t> is_f64_tree(static_cast<std::size_t>(n_trees), 0u);
     std::vector<Buffer> val_bufs(static_cast<std::size_t>(n_trees));
+    // Optional per-node missing-value directions learned in training (1 = left).
+    // Without them NaN follows the child with more training samples, as in sklearn.
+    std::vector<const std::uint8_t*> missing_ptrs(static_cast<std::size_t>(n_trees), nullptr);
+    if (missing_obj != Py_None &&
+        (!PyList_Check(missing_obj) || PyList_GET_SIZE(missing_obj) != n_trees)) {
+        PyErr_SetString(PyExc_ValueError, "invalid missing-value direction list");
+        return nullptr;
+    }
     std::size_t total_nodes = 0;
     std::size_t total_leaves = 0;
 
@@ -749,6 +1002,16 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                 return nullptr;
             }
         }
+        if (missing_obj != Py_None) {
+            PyObject* m_obj = PyList_GET_ITEM(missing_obj, t);
+            if (m_obj != Py_None) {
+                if (!PyBytes_Check(m_obj) || std::size_t(PyBytes_GET_SIZE(m_obj)) != cnt) {
+                    PyErr_SetString(PyExc_ValueError, "missing-value directions size mismatch");
+                    return nullptr;
+                }
+                missing_ptrs[std::size_t(t)] = reinterpret_cast<const std::uint8_t*>(PyBytes_AS_STRING(m_obj));
+            }
+        }
         packed_ptrs[std::size_t(t)] = PyBytes_AS_STRING(p_obj);
         node_counts[std::size_t(t)] = cnt;
         total_nodes += cnt;
@@ -772,8 +1035,9 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
         plan->n_trees = std::uint32_t(n_trees);
         plan->n_features = std::uint32_t(n_features);
         plan->n_classes = std::uint32_t(n_classes);
+        plan->preorder = preorder != 0;
         plan->nodes32.resize(total_nodes);
-        plan->nodes64.resize(total_nodes);
+        if (!plan->preorder) plan->nodes64.resize(total_nodes);
         plan->tree_offsets.resize(std::size_t(n_trees));
 
         std::vector<std::size_t> leaf_offsets(static_cast<std::size_t>(n_trees));
@@ -807,7 +1071,8 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
             seen[0] = 1u;
 
             ForestNode32* dst32 = plan->nodes32.data() + base_off;
-            ForestNode64* dst64 = plan->nodes64.data() + base_off;
+            ForestNode64* dst64 = plan->preorder ? nullptr : plan->nodes64.data() + base_off;
+            const bool pre = plan->preorder;
             std::size_t leaf_local = 0;
 
             for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -862,21 +1127,28 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                         n32.child = n64.child = leaf_idx;
                     }
                     ++leaf_local;
-                    dst32[i] = n32;
-                    dst64[i] = n64;
+                    if (pre) {
+                        dst32[id] = n32;
+                    } else {
+                        dst32[i] = n32;
+                        dst64[i] = n64;
+                    }
                     continue;
                 }
                 if (p.left <= int(id) || p.right <= int(id) || std::size_t(p.left) >= count ||
                     std::size_t(p.right) >= count || p.left == p.right ||
                     seen[std::size_t(p.left)] || seen[std::size_t(p.right)] ||
                     p.feature < 0 || std::uint32_t(p.feature) >= plan->n_features ||
-                    !std::isfinite(p.threshold) || std::abs(p.threshold) > std::numeric_limits<float>::max()) {
+                    std::isnan(p.threshold) || p.threshold == -INFINITY ||
+                    (std::isfinite(p.threshold) && std::abs(p.threshold) > std::numeric_limits<float>::max())) {
                     throw InputError("invalid tree node");
                 }
                 seen[std::size_t(p.left)] = seen[std::size_t(p.right)] = 1u;
-                const std::uint32_t nan_right =
-                    (load_packed_node(bytes, p.left).samples <= load_packed_node(bytes, p.right).samples)
-                    ? query_leaf_bit : 0u;
+                const std::uint8_t* missing = missing_ptrs[t];
+                const std::uint32_t nan_right = missing
+                    ? (missing[id] ? 0u : query_leaf_bit)
+                    : ((load_packed_node(bytes, p.left).samples <= load_packed_node(bytes, p.right).samples)
+                       ? query_leaf_bit : 0u);
                 const std::uint32_t child_slot = std::uint32_t(ids.size()) | nan_right;
                 ids.push_back(std::uint32_t(p.left));
                 ids.push_back(std::uint32_t(p.right));
@@ -887,6 +1159,11 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                 n32.column = std::uint32_t(p.feature);
                 n32.child = child_slot;
                 n32.threshold = f;
+                if (pre) {
+                    n32.child = std::uint32_t(p.right) | nan_right;
+                    dst32[id] = n32;
+                    continue;
+                }
                 dst32[i] = n32;
 
                 const float upper = std::nextafter(f, INFINITY);
@@ -1364,6 +1641,10 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
     }
     const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
     if (!plan) return nullptr;
+    if (plan->preorder) {
+        PyErr_SetString(PyExc_ValueError, "dense queries need a breadth-first forest plan");
+        return nullptr;
+    }
 
     Buffer x;
     if (!get_buffer(x_obj, x, false, "X", doubles ? DType::f64 : DType::f32, 2)) return nullptr;
@@ -1433,6 +1714,190 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
     return result;
 }
 
+
+// Sparse CSR queries on a preorder plan. Rows are processed in chunks; each
+// chunk walks the trees in slabs that stay cache resident. A row is scattered
+// into a zeroed per-worker buffer once per slab and cleared afterwards, so
+// lookups cost one load and the matrix is never densified.
+PyObject* predict_forest_csr(PyObject*, PyObject* args) {
+    PyObject *plan_obj, *data_obj, *idx_obj, *ptr_obj, *payload_obj;
+    Py_ssize_t rows;
+    int mode, n_threads;
+    if (!PyArg_ParseTuple(args, "OOOOniOi", &plan_obj, &data_obj, &idx_obj, &ptr_obj, &rows, &mode,
+                          &payload_obj, &n_threads)) {
+        return nullptr;
+    }
+    const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
+    if (!plan) return nullptr;
+    if (!plan->preorder) {
+        PyErr_SetString(PyExc_ValueError, "sparse queries need a preorder forest plan");
+        return nullptr;
+    }
+    Buffer data, idx, ptr;
+    if (!get_buffer(data_obj, data, false, "X.data", DType::f32, 1) ||
+        !get_buffer(idx_obj, idx, false, "X.indices", DType::i32, 1) ||
+        !get_buffer(ptr_obj, ptr, false, "X.indptr", DType::i64, 1)) {
+        return nullptr;
+    }
+    if (rows <= 0 || ptr.dim(0) != rows + 1 || data.dim(0) != idx.dim(0) || mode < 0 || mode > 2) {
+        PyErr_SetString(PyExc_ValueError, "invalid sparse forest query");
+        return nullptr;
+    }
+    const std::int64_t* rp = ptr.data<const std::int64_t>();
+    const std::int32_t* ip = idx.data<const std::int32_t>();
+    const float* dp = data.data<const float>();
+    const std::int64_t d = std::int64_t(plan->n_features);
+    if (rp[0] != 0 || rp[rows] != std::int64_t(data.dim(0))) {
+        PyErr_SetString(PyExc_ValueError, "invalid CSR matrix");
+        return nullptr;
+    }
+    for (Py_ssize_t r = 0; r < rows; ++r) {
+        if (rp[r + 1] < rp[r]) {
+            PyErr_SetString(PyExc_ValueError, "invalid CSR matrix");
+            return nullptr;
+        }
+        for (std::int64_t k = rp[r]; k < rp[r + 1]; ++k) {
+            if (ip[k] < 0 || ip[k] >= d || (k > rp[r] && ip[k] <= ip[k - 1])) {
+                PyErr_SetString(PyExc_ValueError, "CSR column indices must be sorted, unique and in range");
+                return nullptr;
+            }
+        }
+    }
+
+    const std::size_t n_classes = plan->n_classes;
+    const char* payload = nullptr;
+    std::size_t width = 0;
+    Py_ssize_t row_bytes = 0;
+    if (mode == 0) {
+        row_bytes = Py_ssize_t(n_classes) * Py_ssize_t(sizeof(double));
+    } else if (mode == 1) {
+        if (payload_obj != Py_None) {
+            if (!PyBytes_Check(payload_obj) || PyBytes_GET_SIZE(payload_obj) <= 0 ||
+                (std::size_t(PyBytes_GET_SIZE(payload_obj)) % n_classes) != 0) {
+                PyErr_SetString(PyExc_ValueError, "invalid class label payload");
+                return nullptr;
+            }
+            payload = PyBytes_AS_STRING(payload_obj);
+            width = std::size_t(PyBytes_GET_SIZE(payload_obj)) / n_classes;
+            row_bytes = Py_ssize_t(width);
+        } else {
+            row_bytes = Py_ssize_t(sizeof(Py_ssize_t));
+        }
+    } else {
+        row_bytes = Py_ssize_t(plan->n_trees) * Py_ssize_t(sizeof(Py_ssize_t));
+    }
+    if (rows > PY_SSIZE_T_MAX / row_bytes) return PyErr_NoMemory();
+    PyObject* result = PyByteArray_FromStringAndSize(nullptr, rows * row_bytes);
+    if (!result) return nullptr;
+    char* out_raw = PyByteArray_AS_STRING(result);
+
+    const int workers = (n_threads > 0)
+        ? mlx_radius::clamp_threads(n_threads)
+        : int(std::max(1u, std::thread::hardware_concurrency()));
+    const std::uint32_t n_trees = plan->n_trees;
+    const ForestNode32* __restrict all_nodes = plan->nodes32.data();
+    const std::uint32_t* __restrict offsets = plan->tree_offsets.data();
+    const double* __restrict lprobs = plan->leaf_probs.data();
+    const double inv_t = 1. / double(n_trees);
+    // Trees per slab: about 1 MB of nodes, so a slab stays cache resident while
+    // every row of the chunk walks it.
+    const std::size_t forest_bytes = plan->nodes32.size() * sizeof(ForestNode32);
+    const std::size_t avg_tree = std::max<std::size_t>(16u, forest_bytes / n_trees);
+    const std::uint32_t slab = std::max<std::uint32_t>(
+        1u, std::min<std::uint32_t>(n_trees, std::uint32_t((1u << 20) / avg_tree)));
+    const Py_ssize_t chunk = 256;
+    const Py_ssize_t n_chunks = (rows + chunk - 1) / chunk;
+
+    std::exception_ptr error;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::mutex mu;
+        std::vector<std::unique_ptr<std::vector<float>>> scratch;
+        parallel_for(std::size_t(n_chunks), workers, double(rows) * double(n_trees) * 30.,
+                     [&](std::size_t ci) {
+            std::unique_ptr<std::vector<float>> buf;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!scratch.empty()) {
+                    buf = std::move(scratch.back());
+                    scratch.pop_back();
+                }
+            }
+            if (!buf) buf = std::make_unique<std::vector<float>>(std::size_t(d), 0.f);
+            float* __restrict dense = buf->data();
+            const Py_ssize_t r0 = Py_ssize_t(ci) * chunk;
+            const Py_ssize_t r1 = std::min(rows, r0 + chunk);
+            const Py_ssize_t m = r1 - r0;
+            const std::size_t acc_k = (mode == 2) ? 0u : (n_classes >= 3 ? n_classes : 2u);
+            std::vector<double> acc(std::size_t(m) * acc_k, 0.);
+            auto* leaves = reinterpret_cast<Py_ssize_t*>(out_raw) + (mode == 2 ? std::size_t(r0) * n_trees : 0u);
+            for (std::uint32_t ts = 0; ts < n_trees; ts += slab) {
+                const std::uint32_t te = std::min(ts + slab, n_trees);
+                for (Py_ssize_t r = r0; r < r1; ++r) {
+                    for (std::int64_t k = rp[r]; k < rp[r + 1]; ++k) dense[ip[k]] = dp[k];
+                    double* a = acc.data() + std::size_t(r - r0) * acc_k;
+                    for (std::uint32_t t = ts; t < te; ++t) {
+                        const ForestNode32* __restrict qn = all_nodes + offsets[t];
+                        std::uint32_t at = 0;
+                        ForestNode32 n = qn[0];
+                        // A predictable branch (most sparse coordinates are zero and go
+                        // left) lets the core run ahead down the preorder chain.
+                        while (!(n.column & query_leaf_bit)) {
+                            if (__builtin_expect(dense[n.column] > n.threshold, 0)) {
+                                at = n.child & 0x7fffffffu;
+                            } else {
+                                ++at;
+                            }
+                            n = qn[at];
+                        }
+                        if (mode == 2) {
+                            leaves[std::size_t(r - r0) * n_trees + t] = Py_ssize_t(n.column & 0x7fffffffu);
+                        } else if (n_classes == 2) {
+                            a[0] += n.p0;
+                            a[1] += (1. - n.p0);
+                        } else if (n_classes == 1) {
+                            a[0] += 1.;
+                        } else {
+                            const double* p = lprobs + std::size_t(n.child) * n_classes;
+                            for (std::size_t c = 0; c < n_classes; ++c) a[c] += p[c];
+                        }
+                    }
+                    for (std::int64_t k = rp[r]; k < rp[r + 1]; ++k) dense[ip[k]] = 0.f;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                scratch.push_back(std::move(buf));
+            }
+            if (mode == 2) return;
+            for (Py_ssize_t i = 0; i < m; ++i) {
+                const double* a = acc.data() + std::size_t(i) * acc_k;
+                if (mode == 0) {
+                    double* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0 + i) * n_classes;
+                    if (n_classes == 1) dst[0] = 1.;
+                    else for (std::size_t c = 0; c < n_classes; ++c) dst[c] = a[c] * inv_t;
+                    continue;
+                }
+                std::size_t best_c = 0;
+                if (n_classes == 2) {
+                    best_c = a[1] > a[0] ? 1u : 0u;
+                } else if (n_classes > 2) {
+                    double best_v = a[0];
+                    for (std::size_t c = 1; c < n_classes; ++c)
+                        if (a[c] > best_v) { best_v = a[c]; best_c = c; }
+                }
+                if (payload) std::memcpy(out_raw + std::size_t(r0 + i) * width, payload + best_c * width, width);
+                else reinterpret_cast<Py_ssize_t*>(out_raw)[r0 + i] = Py_ssize_t(best_c);
+            }
+        });
+    } catch (...) {
+        error = std::current_exception();
+    }
+    Py_END_ALLOW_THREADS
+    if (error) { Py_DECREF(result); return raise_exception(error); }
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Fast parallel native OOB evaluation (zero Python loop, zero X sub-copies)
 // ---------------------------------------------------------------------------
@@ -1440,12 +1905,17 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
 PyObject* oob_predict(PyObject*, PyObject* args) {
     PyObject *plan_obj, *x_obj, *seeds_obj, *sw_obj;
     int n_samples_bootstrap, n_threads;
-    if (!PyArg_ParseTuple(args, "OOOiOi", &plan_obj, &x_obj, &seeds_obj,
-                          &n_samples_bootstrap, &sw_obj, &n_threads)) {
+    int allow_nan = 0;
+    if (!PyArg_ParseTuple(args, "OOOiOi|p", &plan_obj, &x_obj, &seeds_obj,
+                          &n_samples_bootstrap, &sw_obj, &n_threads, &allow_nan)) {
         return nullptr;
     }
     const auto* plan = static_cast<const ForestCpuPlan*>(PyCapsule_GetPointer(plan_obj, forest_query_capsule));
     if (!plan) return nullptr;
+    if (plan->preorder) {
+        PyErr_SetString(PyExc_ValueError, "OOB evaluation needs a breadth-first forest plan");
+        return nullptr;
+    }
     Buffer x, seeds;
     if (!get_buffer(x_obj, x, false, "X", DType::f32, 2) ||
         !get_buffer(seeds_obj, seeds, false, "tree_seeds", DType::i32, 1)) {
@@ -1544,8 +2014,13 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
                         ++lc[std::size_t(r)];
                         const float* row = data + r * features;
                         ForestNode32 n = qn[0];
-                        while (!(n.column & query_leaf_bit))
-                            n = qn[step_node<float, ForestNode32, true>(n, row)];
+                        if (allow_nan) {
+                            while (!(n.column & query_leaf_bit))
+                                n = qn[step_node<float, ForestNode32, false>(n, row)];
+                        } else {
+                            while (!(n.column & query_leaf_bit))
+                                n = qn[step_node<float, ForestNode32, true>(n, row)];
+                        }
                         double* dst = lp.data() + std::size_t(r) * k;
                         if (k == 2) {
                             dst[0] += n.p0;
@@ -1597,6 +2072,10 @@ PyMethodDef methods[] = {
      "Pack all trees into a single flat BFS 16-byte CPU forest query plan."},
     {"predict_forest", predict_forest, METH_VARARGS,
      "Validate coordinates and traverse all trees for predict, predict_proba, or apply."},
+    {"fit_forest_general", fit_forest_general, METH_VARARGS,
+     "Build exact CART trees with entropy, missing values, sparse CSC input or multi-output targets."},
+    {"predict_forest_csr", predict_forest_csr, METH_VARARGS,
+     "Traverse all trees for sparse CSR queries."},
     {"oob_predict", oob_predict, METH_VARARGS,
      "Compute exact out-of-bag class probability sums and counts across all trees."},
     {nullptr, nullptr, 0, nullptr},

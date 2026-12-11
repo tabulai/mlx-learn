@@ -6,13 +6,14 @@ import pickle
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 from sklearn.datasets import load_breast_cancer, load_digits, make_classification
 from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
 from sklearn.metrics import f1_score
 
 from mlxlearn import config_context, get_last_backend_event
 from mlxlearn.ensemble import RandomForestClassifier, _forest
-from mlxlearn.exceptions import UnsupportedParameterError
+from mlxlearn.exceptions import UnsupportedInputError, UnsupportedParameterError
 
 
 def _assert_forest_matches_sklearn(model, ref, X_query, *, check_trees=True, atol=1e-12):
@@ -288,19 +289,24 @@ def test_unsupported_parameters_and_inputs_raise():
     X = np.arange(40, dtype=np.float32).reshape(20, 2)
     y = np.arange(20) % 2
     with pytest.raises(UnsupportedParameterError):
-        RandomForestClassifier(criterion="entropy").fit(X, y)
-    with pytest.raises(UnsupportedParameterError):
         RandomForestClassifier(max_leaf_nodes=4).fit(X, y)
+    with pytest.raises(UnsupportedParameterError):
+        RandomForestClassifier(monotonic_cst=[1, 0]).fit(X, y)
     with pytest.raises(ValueError, match="bootstrap=False"):
         RandomForestClassifier(bootstrap=False, max_samples=0.5).fit(X, y)
     with pytest.raises(ValueError, match="Out of bag"):
         RandomForestClassifier(bootstrap=False, oob_score=True).fit(X, y)
-    with pytest.raises(ValueError, match="1d array"):
-        RandomForestClassifier(n_estimators=5).fit(X, np.column_stack([y, y]))
-    X_nan = X.copy()
-    X_nan[3, 1] = np.nan
+    X_inf = X.copy()
+    X_inf[3, 1] = np.inf
+    for criterion in ("gini", "entropy"):
+        with pytest.raises(ValueError, match="infinity"):
+            RandomForestClassifier(n_estimators=5, criterion=criterion).fit(X_inf, y)
+    X_sparse_nan = sp.csr_matrix(np.where(X > 30, np.nan, X))
     with pytest.raises(ValueError, match="NaN"):
-        RandomForestClassifier(n_estimators=5).fit(X_nan, y)
+        RandomForestClassifier(n_estimators=5).fit(X_sparse_nan, y)
+    with config_context(device="gpu"):
+        with pytest.raises(UnsupportedInputError, match="gini"):
+            RandomForestClassifier(n_estimators=5, criterion="entropy").fit(X, y)
 
 
 @pytest.mark.parametrize(

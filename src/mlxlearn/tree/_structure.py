@@ -144,6 +144,9 @@ class Tree:
             result /= result.sum()
         return result
 
+    def _compact_nodes(self, keep):
+        """Hook for subclasses that store extra per-node arrays to drop pruned nodes."""
+
     def prune(self, max_alpha):
         """Find weakest links, updating their ancestors after each cut.
 
@@ -187,6 +190,7 @@ class Tree:
             return np.asarray(alphas), np.asarray(impurities)
         if np.all(keep):
             return self
+        self._compact_nodes(keep)
         compact = nodes[keep]
         surviving = active[keep]
         new_ids = np.cumsum(keep) - 1

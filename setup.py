@@ -332,6 +332,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
                 "src/mlxlearn/_kernels/_tree_builder.h",
                 "src/mlxlearn/_kernels/_forest_builder.h",
                 "src/mlxlearn/_kernels/_forest_fast_cpu.h",
+                "src/mlxlearn/_kernels/_forest_general.h",
             ]
         extra_compile_args = ["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"]
         if module == "mlxlearn._kernels._forest_cpu_native":
