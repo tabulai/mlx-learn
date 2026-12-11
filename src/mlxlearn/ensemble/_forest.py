@@ -10,8 +10,8 @@ from numbers import Integral
 from warnings import warn
 
 import numpy as np
+import sklearn
 from scipy.sparse import hstack as sparse_hstack
-from sklearn import __version__ as sklearn_version
 from sklearn.ensemble import RandomForestClassifier as SklearnRandomForestClassifier
 from sklearn.exceptions import DataConversionWarning
 from sklearn.metrics import accuracy_score
@@ -33,6 +33,7 @@ from ..exceptions import DeviceError, UnsupportedInputError, UnsupportedParamete
 from ..tree._classification import DecisionTreeClassifier
 from ..tree._structure import NODE_DTYPE, Tree, native_encode_labels
 
+sklearn_version = sklearn.__version__
 _MAX_INT = int(np.iinfo(np.int32).max)
 _CRITERIA = {"gini": 0, "entropy": 1, "log_loss": 1}
 _SKLEARN = tuple(int(p) for p in sklearn_version.split(".")[:2])
