@@ -26,6 +26,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `RandomForestClassifier` now grows scikit-learn's trees node for node with
+  fractional weights on dense data: `class_weight="balanced_subsample"`, and
+  sample or class weights without bootstrap. Fractional class sums round, so
+  splits that tie in real arithmetic were decided by summation order, and every
+  such tree used to differ. These fits now keep scikit-learn's own sample
+  order: its in-place introsort, missing-value moves and final partition, and
+  its running class sums. Gini fits with fractional weights move from the
+  specialized engines to the port of scikit-learn's splitter. Nodes whose
+  values are all distinct still use radix sorts, since their order is unique.
+  On an M4 Max, Gini fits with fractional weights take 1.4 to 2.6 times as long
+  as before. Entropy and missing-value fits take about as long on continuous
+  features and up to 1.6 times as long on features with few distinct values.
 - Importing `mlxlearn.ensemble` no longer fails when the native forest
   extension is missing.
 

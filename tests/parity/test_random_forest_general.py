@@ -160,6 +160,109 @@ def test_datasets_exact_parity_with_missing_values():
             _assert_forest_matches_sklearn(model, ref, X[::9])
 
 
+# Fractional weights round, so scikit-learn's class sums depend on the order its
+# samples array visits rows, and near-tied splits (common at small nodes) are
+# decided by that rounding. Dense fits keep scikit-learn's sample order.
+needs_weighted_sampling = pytest.mark.skipif(
+    SKLEARN < (1, 9), reason="bootstrap weights and missing values follow scikit-learn 1.9"
+)
+
+FRACTIONAL_WEIGHTS = ["balanced_subsample", "class_weight_dict", "class_weight_balanced", "sample_weight"]
+
+
+def _fractional_case(kind, n):
+    if kind == "balanced_subsample":
+        return {"class_weight": "balanced_subsample"}, None
+    if kind == "class_weight_dict":
+        return {"bootstrap": False, "class_weight": {0: 1.0, 1: 2.3, 2: 0.7}}, None
+    if kind == "class_weight_balanced":
+        return {"bootstrap": False, "class_weight": "balanced"}, None
+    sample_weight = np.random.default_rng(5).uniform(0.1, 3.0, n)
+    sample_weight[:20] = 0.0
+    return {"bootstrap": False}, sample_weight
+
+
+def _assert_same_trees_bitwise(model, ref):
+    for i, (e1, e2) in enumerate(zip(model.estimators_, ref.estimators_, strict=True)):
+        t1, t2 = e1.tree_, e2.tree_
+        assert t1.node_count == t2.node_count, f"tree {i} node_count mismatch"
+        np.testing.assert_array_equal(t1.feature, t2.feature)
+        assert t1.threshold.tobytes() == t2.threshold.tobytes(), f"tree {i} thresholds differ"
+        assert t1.impurity.tobytes() == t2.impurity.tobytes(), f"tree {i} impurities differ"
+
+
+@needs_weighted_sampling
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("kind", FRACTIONAL_WEIGHTS)
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"max_features": 3},
+        {"max_features": None, "min_samples_leaf": 4, "max_depth": 9},
+        {"min_weight_fraction_leaf": 0.01, "min_impurity_decrease": 0.001},
+    ],
+)
+def test_fractional_weights_exact_parity(params, kind, criterion, missing):
+    rng, X, y, _ = _mixed_data()
+    if missing:
+        X = _with_missing(rng, X)
+    weight_params, sample_weight = _fractional_case(kind, len(X))
+    model, ref = _fit_pair(
+        X, y, sample_weight, n_estimators=10, random_state=3, criterion=criterion, **weight_params, **params
+    )
+    assert get_last_backend_event().extra["solver"] == "exact-native"
+    _assert_same_trees_bitwise(model, ref)
+    _assert_forest_matches_sklearn(model, ref, X[::7])
+
+
+@needs_weighted_sampling
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+def test_fractional_weights_continuous_ties_and_signed_zeros(criterion):
+    # Nodes whose values are all distinct sort by radix; any tie, including
+    # -0.0 against 0.0, needs scikit-learn's introsort to order the samples.
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(3000, 6)).astype(np.float32)
+    y = ((X[:, 0] + X[:, 1] * X[:, 2]) > 0.3).astype(int) + (X[:, 3] > 1.2)
+    X[rng.random(len(X)) < 0.01, 0] = X[0, 0]
+    X[rng.random(len(X)) < 0.05, 1] = 0.0
+    X[rng.random(len(X)) < 0.05, 1] = -0.0
+    X[:, 2] = np.where(rng.random(len(X)) < 0.5, -0.0, 0.0) + (rng.random(len(X)) < 0.3)
+    sample_weight = rng.uniform(0.2, 2.0, len(X))
+    for X_case in (X, _with_missing(rng, X, rate=0.05)):
+        for params, weights in (({"class_weight": "balanced_subsample"}, None), ({"bootstrap": False}, sample_weight)):
+            model, ref = _fit_pair(X_case, y, weights, n_estimators=6, random_state=6, criterion=criterion, **params)
+            _assert_same_trees_bitwise(model, ref)
+            _assert_forest_matches_sklearn(model, ref, X_case[::11])
+
+
+@needs_weighted_sampling
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+def test_fractional_weights_multi_output_exact_parity(criterion):
+    rng, X, _, Y = _mixed_data()
+    X = _with_missing(rng, X)
+    for params in ({"class_weight": "balanced_subsample"}, {"bootstrap": False, "class_weight": "balanced"}):
+        model, ref = _fit_pair(X, Y, n_estimators=8, random_state=8, criterion=criterion, **params)
+        _assert_same_trees_bitwise(model, ref)
+        _assert_forest_matches_sklearn(model, ref, X[::5])
+
+
+@needs_fixed_missing
+@pytest.mark.parametrize("params", [{}, {"bootstrap": False, "min_samples_leaf": 3, "max_features": None}])
+def test_faithful_order_matches_integer_weight_fits(monkeypatch, params):
+    # Integer weights sum exactly in any order; the faithful-order mode must
+    # still grow scikit-learn's trees when forced on for them.
+    from mlxlearn.ensemble import _forest
+
+    monkeypatch.setattr(_forest, "_FAITHFUL_ORDER", 1)
+    rng, X, y, Y = _mixed_data()
+    X_nan = _with_missing(rng, X)
+    for X_case, y_case, criterion in ((X, y, "entropy"), (X_nan, y, "gini"), (X_nan, y, "entropy"), (X, Y, "gini")):
+        model, ref = _fit_pair(X_case, y_case, n_estimators=6, random_state=2, criterion=criterion, **params)
+        _assert_same_trees_bitwise(model, ref)
+        _assert_forest_matches_sklearn(model, ref, X_case[::7])
+
+
 @pytest.mark.parametrize("fmt", ["csr", "csc", "coo"])
 @pytest.mark.parametrize("criterion", ["gini", "entropy"])
 @pytest.mark.parametrize("params", [{}, {"max_features": None, "min_samples_leaf": 3}, {"bootstrap": False}])
