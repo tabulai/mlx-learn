@@ -15,9 +15,9 @@ All notable changes to this project are documented here. The format follows
   per-node histograms and continuous features use radix sorts. Sparse columns
   are sorted by value once per fit, and small nodes gather their nonzero
   entries row by row, so a feature without any in the node costs one lookup.
-  With integer weights, exact bounds skip candidate splits that cannot win. Trees match scikit-learn's node for node,
-  including where missing values go. Dense, finite, single-output Gini fits
-  keep the existing CPU and Metal engines.
+  With integer weights, exact bounds skip candidate splits that cannot win.
+  Dense, finite, single-output Gini fits with bootstrap counts keep the
+  existing CPU and Metal engines.
   [Benchmarks](README.md#random-forest-classification)
 - Forest prediction accepts missing values in dense queries, as scikit-learn
   does. A missing value follows the direction learned in training or, where
@@ -30,18 +30,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- `RandomForestClassifier` now grows scikit-learn's trees node for node with
-  fractional weights on dense data: `class_weight="balanced_subsample"`, and
-  sample or class weights without bootstrap. Fractional class sums round, so
-  splits that tie in real arithmetic were decided by summation order, and every
-  such tree used to differ. These fits now keep scikit-learn's own sample
-  order: its in-place introsort, missing-value moves and final partition, and
-  its running class sums. Gini fits with fractional weights move from the
-  specialized engines to the port of scikit-learn's splitter. Nodes whose
-  values are all distinct still use radix sorts, since their order is unique.
-  On an M4 Max, Gini fits with fractional weights take 1.4 to 2.6 times as long
-  as before. Entropy and missing-value fits take about as long on continuous
-  features and up to 1.6 times as long on features with few distinct values.
+- Fixed a native crash when a forest worker switched from integer to
+  fractional weights between trees. The native loaders also validate sparse
+  row and column offsets before reading entries.
+- `RandomForestClassifier` preserves sample order for fractional weights on
+  dense and sparse data, including the older sort and missing-value rules in
+  scikit-learn 1.8. Node weights are summed independently of class weights.
+  Uniform weights that can affect split rounding use CPU split search.
+- CPU and Metal predictions now resolve close decisions using averaged
+  probabilities in tree order. Parallel out-of-bag scoring is deterministic.
+  Failed Metal commands now report errors to the caller.
+- Failed fits preserve the previous model. Warm starts reject changes that
+  would relabel existing trees or change reconstructed bootstrap draws.
+  Member trees expose encoded labels, and refits clear stale out-of-bag scores.
 - Importing `mlxlearn.ensemble` no longer fails when the native forest
   extension is missing.
 - `RandomForestClassifier` bootstraps the way the installed scikit-learn does.
@@ -50,7 +51,8 @@ All notable changes to this project are documented here. The format follows
   rounded from the row count, and an integer `max_samples` may not exceed it.
   `estimators_samples_` and out-of-bag scores use the same draws. Previously
   every version followed 1.9, which draws rows in proportion to their weights.
-  Integer and uniform weights keep the Metal and fast CPU engines.
+  Explicit scalar and float32 weights retain the sampling and rounding
+  behavior of the installed version.
 - Cost-complexity pruning computes node risks in the same order as
   scikit-learn. A branch whose effective alpha equals `ccp_alpha` up to
   rounding is now kept or pruned as scikit-learn does it, in forests and in

@@ -172,10 +172,6 @@ def test_datasets_exact_parity_with_missing_values():
 # Fractional weights round, so scikit-learn's class sums depend on the order its
 # samples array visits rows, and near-tied splits (common at small nodes) are
 # decided by that rounding. Dense fits keep scikit-learn's sample order.
-needs_weighted_sampling = pytest.mark.skipif(
-    SKLEARN < (1, 9), reason="bootstrap weights and missing values follow scikit-learn 1.9"
-)
-
 FRACTIONAL_WEIGHTS = ["balanced_subsample", "class_weight_dict", "class_weight_balanced", "sample_weight"]
 
 
@@ -198,10 +194,11 @@ def _assert_same_trees_bitwise(model, ref):
         np.testing.assert_array_equal(t1.feature, t2.feature)
         assert t1.threshold.tobytes() == t2.threshold.tobytes(), f"tree {i} thresholds differ"
         assert t1.impurity.tobytes() == t2.impurity.tobytes(), f"tree {i} impurities differ"
+        np.testing.assert_array_equal(t1.weighted_n_node_samples, t2.weighted_n_node_samples)
+        np.testing.assert_array_equal(t1.value, t2.value)
 
 
-@needs_weighted_sampling
-@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("missing", [False, pytest.param(True, marks=needs_fixed_missing)])
 @pytest.mark.parametrize("criterion", ["gini", "entropy"])
 @pytest.mark.parametrize("kind", FRACTIONAL_WEIGHTS)
 @pytest.mark.parametrize(
@@ -225,7 +222,66 @@ def test_fractional_weights_exact_parity(params, kind, criterion, missing):
     _assert_forest_matches_sklearn(model, ref, X[::7])
 
 
-@needs_weighted_sampling
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("weight", [0.1, 3.0, 3.5])
+def test_uniform_weights_preserve_node_arithmetic(criterion, weight):
+    X = np.random.default_rng(0).normal(size=(200, 4)).astype(np.float32)
+    y = np.arange(len(X)) % 2
+    model, ref = _fit_pair(
+        X, y, np.full(len(y), weight), n_estimators=3, random_state=0, n_jobs=1,
+        criterion=criterion, bootstrap=False,
+    )
+    _assert_same_trees_bitwise(model, ref)
+    np.testing.assert_array_equal(model.predict_proba(X), ref.predict_proba(X))
+
+
+def test_workspaces_reused_across_integer_and_fractional_trees():
+    # With this seed the first tree draws 100 rows per class. The next tree's
+    # unequal counts require a separate sorting buffer in the same workspace.
+    X = np.random.default_rng(0).normal(size=(200, 4)).astype(np.float32)
+    y = np.arange(len(X)) % 2
+    model, ref = _fit_pair(
+        X, y, n_estimators=2, n_jobs=1, random_state=0, class_weight="balanced_subsample"
+    )
+    _assert_same_trees_bitwise(model, ref)
+    np.testing.assert_array_equal(model.predict_proba(X), ref.predict_proba(X))
+
+
+@pytest.mark.parametrize("class_weight", [None, "balanced_subsample"])
+@pytest.mark.parametrize("multi_output", [False, True])
+def test_float32_bootstrap_weight_products(class_weight, multi_output):
+    # Before 1.9 the bootstrap and class factors are applied in place,
+    # rounding each product back to float32 before fitting the tree.
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(128, 5)).astype(np.float32)
+    y = rng.integers(0, 3, len(X))
+    if multi_output:
+        y = np.column_stack([y, rng.integers(0, 2, len(X))])
+    model, ref = _fit_pair(
+        X, y, np.full(len(X), 0.7, dtype=np.float32),
+        n_estimators=4, random_state=1, n_jobs=1, class_weight=class_weight,
+    )
+    _assert_same_trees_bitwise(model, ref)
+    _assert_forest_matches_sklearn(model, ref, X)
+
+
+def test_sparse_indptr_range_checked_before_reading_entries():
+    X = sp.eye(4, format="csc", dtype=np.float32)
+    y = np.arange(4) % 2
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(n_estimators=2, random_state=42).fit(X, y)
+        query = X.tocsr()
+        for matrix in (X, query):
+            # A cached canonical flag doesn't guarantee the offsets are valid.
+            assert matrix.has_canonical_format
+            matrix.indptr[1] = matrix.nnz + 1
+        with pytest.raises(ValueError, match="CSC"):
+            RandomForestClassifier(n_estimators=1).fit(X, y)
+        with pytest.raises(ValueError, match="CSR"):
+            model.predict(query)
+
+
+@needs_fixed_missing
 @pytest.mark.parametrize("criterion", ["gini", "entropy"])
 def test_fractional_weights_continuous_ties_and_signed_zeros(criterion):
     # Nodes whose values are all distinct sort by radix; any tie, including
@@ -245,7 +301,7 @@ def test_fractional_weights_continuous_ties_and_signed_zeros(criterion):
             _assert_forest_matches_sklearn(model, ref, X_case[::11])
 
 
-@needs_weighted_sampling
+@needs_fixed_missing
 @pytest.mark.parametrize("criterion", ["gini", "entropy"])
 def test_fractional_weights_multi_output_exact_parity(criterion):
     rng, X, _, Y = _mixed_data()
@@ -286,6 +342,26 @@ def test_sparse_exact_parity(fmt, criterion, params):
     np.testing.assert_allclose(model.predict_proba(X[::5]), model.predict_proba(sp.csr_matrix(X[::5])))
 
 
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("multi_output", [False, True])
+def test_sparse_fractional_weights_preserve_sample_order(criterion, multi_output):
+    rng, X, y, Y = _mixed_data(n=600)
+    X[rng.random(X.shape) < 0.65] = 0
+    X[:, 6] = -np.abs(X[:, 6])
+    X[:, 9] = 0
+    sparse = sp.csc_matrix(X)
+    for params, weights in (
+        ({"bootstrap": False}, rng.uniform(0.1, 1.9, len(X))),
+        ({"class_weight": "balanced_subsample"}, None),
+    ):
+        model, ref = _fit_pair(
+            sparse, Y if multi_output else y, weights, n_estimators=6,
+            criterion=criterion, random_state=3, **params,
+        )
+        _assert_same_trees_bitwise(model, ref)
+        _assert_forest_matches_sklearn(model, ref, sparse.tocsr()[::7])
+
+
 def test_sparse_inputs_are_not_modified_and_reject_missing_values():
     rng, X, y, _ = _mixed_data()
     X[rng.random(X.shape) < 0.6] = 0.0
@@ -320,17 +396,6 @@ def test_sparse_inputs_are_not_modified_and_reject_missing_values():
 def test_multi_output_exact_parity(criterion, params):
     rng, X, _, Y = _mixed_data()
     model, ref = _fit_pair(X, Y, n_estimators=10, random_state=6, criterion=criterion, **params)
-    if params.get("class_weight") == "balanced" and SKLEARN < (1, 9):
-        # Before 1.9 bootstrap trees weigh each row by its balanced class weight
-        # times its draw count. Like any non-dyadic sample_weight, such float
-        # weights sum with different rounding than scikit-learn's in near-tied
-        # splits, so only the bootstrap draws and each tree's root must agree.
-        for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
-            t1, t2 = e1.tree_, e2.tree_
-            assert t1.n_node_samples[0] == t2.n_node_samples[0]
-            np.testing.assert_allclose(t1.weighted_n_node_samples[0], t2.weighted_n_node_samples[0], rtol=1e-12)
-            np.testing.assert_allclose(t1.value[0], t2.value[0], atol=1e-12)
-        return
     _assert_forest_matches_sklearn(model, ref, X[::5])
     if SKLEARN < (1, 8):
         return

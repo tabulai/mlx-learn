@@ -1,11 +1,12 @@
-"""Exact dense CART random forest classification for Apple Silicon CPU and Metal."""
+"""CART random forest classification for Apple Silicon CPU and Metal."""
 
 from __future__ import annotations
 
 import os
+from copy import copy
 from importlib import import_module
 from inspect import signature
-from math import ceil
+from math import ceil, frexp
 from numbers import Integral
 from warnings import warn
 
@@ -37,9 +38,9 @@ sklearn_version = sklearn.__version__
 _MAX_INT = int(np.iinfo(np.int32).max)
 _CRITERIA = {"gini": 0, "entropy": 1, "log_loss": 1}
 _SKLEARN = tuple(int(p) for p in sklearn_version.split(".")[:2])
-# scikit-learn 1.9 moved the split that sends only missing values right from
-# after both missing-value search passes to after the first; exact ties follow it.
-_MISSING_SPLIT_LAST = _SKLEARN < (1, 9)
+# scikit-learn 1.9 changed the sort order of ties and moved the split that
+# sends only missing values right to the end of the first search pass.
+_LEGACY_SPLITTER = _SKLEARN < (1, 9)
 # scikit-learn 1.9 draws bootstrap rows in proportion to sample_weight (folded
 # with class weights) and fits each tree on the draw counts. Earlier releases
 # draw uniformly and fit each tree on sample_weight * counts.
@@ -48,7 +49,7 @@ _WEIGHTED_BOOTSTRAP = _SKLEARN >= (1, 9)
 # as exact integers (see BootstrapWeights in _forest_builder.h).
 _INTEGER_SCALED_LIMIT = 1 << 24
 # Faithful-order training (scikit-learn's own sample order and rounding): 0 uses
-# it for dense trees with fractional weights, 1 for every dense tree, -1 never.
+# it for trees with fractional weights, 1 for every tree, -1 never.
 # Tests force 1 to check it against integer-weight fits too.
 _FAITHFUL_ORDER = 0
 
@@ -84,12 +85,14 @@ def _metal_module(required: bool):
 
 def _resolve_threads(n_jobs) -> int:
     cores = os.cpu_count() or 1
-    if n_jobs is None or n_jobs == 0:
+    if n_jobs is None:
         return cores
     n_jobs = int(n_jobs)
+    if n_jobs == 0:
+        raise ValueError("n_jobs == 0 has no meaning")
     if n_jobs < 0:
         return max(1, cores + 1 + n_jobs)
-    return n_jobs
+    return min(n_jobs, cores)
 
 
 def _sample_limit(value, n_samples: int) -> int:
@@ -128,7 +131,7 @@ def _resolve_n_samples_bootstrap(n_samples: int, max_samples, sample_weight) -> 
         weighted_n = n_samples
         msg = f"the number of samples is {weighted_n} "
     else:
-        weighted_n = float(np.sum(sample_weight))
+        weighted_n = np.sum(sample_weight)
         msg = f"the total sum of sample weights is {weighted_n} "
     n_boot = max(int(max_samples * weighted_n), 1)
     if n_boot < max(10, n_samples ** (1.0 / 3.0)):
@@ -175,12 +178,12 @@ def _generate_sample_indices_py(seed: int, n_samples: int, n_boot: int, sample_w
 
 
 class _ForestTree(Tree):
-    """Tree that defers float64 ``value`` normalization until explicitly read.
+    """Tree with compact integer counts or independently summed node weights.
 
-    Forest-level inference compiles directly from compact ``_raw_counts`` in
-    parallel C++, avoiding eager O(total_nodes * n_classes) Python/NumPy work
-    during ``fit()``. Accessing ``.value`` or ``.weighted_n_node_samples``
-    materializes the exact same arrays lazily. Multi-output trees store their
+    For exact integer sums, forest inference compiles from ``_raw_counts`` in
+    parallel C++ and tree inspection materializes the arrays lazily. For
+    fractional weights the builder supplies separate totals for normalization
+    during fit. Multi-output trees store their
     counts as ``(node, output, max_n_classes)`` with zero padding, as sklearn
     lays out ``value``. ``_missing_left`` holds the per-node direction for
     missing values learned in training, or ``None`` when training saw none.
@@ -207,6 +210,18 @@ class _ForestTree(Tree):
         self.max_n_classes = int(self.n_classes.max())
         self._weighted_cache = None
         self._value_cache = None
+        # The general builder includes an extra column for fractional weights.
+        # Summing class totals here would round differently from summing samples
+        # in the splitter, affecting probabilities, pruning and importances.
+        width = self.n_outputs * self.max_n_classes
+        if self._is_f64 and len(raw_counts) == self.node_count * (width + 1) * 8:
+            rows = np.frombuffer(raw_counts, dtype=np.float64).reshape(-1, width + 1)
+            self._weighted_cache = rows[:, -1].copy()
+            self._value_cache = (rows[:, :-1] / rows[:, -1:]).reshape(
+                self.node_count, self.n_outputs, self.max_n_classes
+            )
+            # Query compilers must use these values, not renormalize counts.
+            self._raw_counts = None
 
     def _materialize(self):
         if self._value_cache is None:
@@ -450,7 +465,6 @@ def _wrap_tree(
     forest: RandomForestClassifier,
     backend: str,
     device: str,
-    feature_names_in,
     missing_left: bytes | None = None,
 ) -> DecisionTreeClassifier:
     """Wrap a native packed tree as a lightweight fitted DecisionTreeClassifier."""
@@ -479,8 +493,6 @@ def _wrap_tree(
     est.classes_ = classes
     est.n_classes_ = np.array(n_classes, dtype=np.intp) if multi else n_classes
     est.n_features_in_ = n_features
-    if feature_names_in is not None:
-        est.feature_names_in_ = feature_names_in
     est.n_outputs_ = len(classes) if multi else 1
     est.max_features_ = feature_limit
     est._tree_device = device
@@ -579,12 +591,29 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         return tags
 
     def __sklearn_is_fitted__(self):
-        return hasattr(self, "estimators_")
+        return bool(getattr(self, "estimators_", None))
 
-    def _invalidate_plans(self):
-        cache = self.__dict__.get("_plan_cache")
-        if cache is not None:
-            cache.clear()
+    def _check_warm_start(self, previous):
+        """Existing trees and their reconstructed draws must keep their meaning."""
+        if self.n_features_in_ != previous.n_features_in_ or not np.array_equal(
+            getattr(self, "feature_names_in_", None), getattr(previous, "feature_names_in_", None)
+        ):
+            raise ValueError("warm_start requires the same features in the same order.")
+        if self.n_outputs_ != previous.n_outputs_ or not all(
+            np.array_equal(a, b)
+            for a, b in zip(
+                self.classes_ if self.n_outputs_ > 1 else [self.classes_],
+                previous.classes_ if previous.n_outputs_ > 1 else [previous.classes_],
+                strict=True,
+            )
+        ):
+            raise ValueError("warm_start requires the same outputs and classes.")
+        if (
+            self._n_samples != previous._n_samples
+            or self._n_samples_bootstrap != previous._n_samples_bootstrap
+            or (self.bootstrap and not np.array_equal(self._draw_weight(), previous._draw_weight()))
+        ):
+            raise ValueError("warm_start requires the same sample count and bootstrap draws.")
 
     def _fit_portable(
         self,
@@ -615,9 +644,10 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 )
                 w = np.bincount(indices, minlength=n).astype(np.float64)
                 if sample_weight is not None and not _WEIGHTED_BOOTSTRAP:
-                    w = sample_weight * w
+                    w = (sample_weight * w).astype(sample_weight.dtype, copy=False)
                 if balanced_subsample:
-                    w = w * compute_sample_weight("balanced", codes, indices=indices)
+                    w *= compute_sample_weight("balanced", codes, indices=indices)
+                w = w.astype(np.float64, copy=False)
             else:
                 w = sample_weight
             total_w = float(n if w is None else np.sum(w))
@@ -654,6 +684,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         n_samples_bootstrap,
         balanced_subsample,
         n_threads,
+        scaled_f32,
     ):
         """Train with the native port of sklearn's splitter (entropy, NaN, sparse, multi-output)."""
         n, d = X.shape
@@ -685,9 +716,10 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             sample_weight,
             bool(balanced_subsample),
             n_threads,
-            _MISSING_SPLIT_LAST,
+            _LEGACY_SPLITTER,
             _FAITHFUL_ORDER,
             _WEIGHTED_BOOTSTRAP,
+            scaled_f32,
         )
         return packed, counts, depths, [True] * len(packed), missing
 
@@ -697,11 +729,18 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         ``X`` may be dense (missing values encoded as NaN are supported) or a
         SciPy sparse matrix, and ``y`` may hold several outputs.
         """
-        self._invalidate_plans()
-        if not self.warm_start:
-            self._clear_backend()
-            if hasattr(self, "estimators_"):
-                del self.estimators_
+        # Validation and OOB scoring can both fail. Publish the new fitted state
+        # only once all trees, metadata and diagnostics are ready.
+        previous = self if self.warm_start and self.__sklearn_is_fitted__() else None
+        candidate = copy(self)
+        candidate.estimators_ = list(previous.estimators_) if previous is not None else []
+        candidate.__dict__.pop("oob_score_", None)
+        candidate.__dict__.pop("oob_decision_function_", None)
+        candidate._fit(X, y, sample_weight, previous)
+        self.__dict__ = candidate.__dict__
+        return self
+
+    def _fit(self, X, y, sample_weight, previous):
         self._validate_params()
         device = get_config().device
 
@@ -787,7 +826,15 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         multi_output = y.ndim == 2
         n, d = X.shape
         feature_limit = _resolve_max_features(self.max_features, d)
-        weights = check_sample_weight(sample_weight, X, dtype=np.float64)
+        # An explicit 1.0 selects weighted sampling in sklearn 1.9, unlike None.
+        # Preserve float32 until the draw count and probabilities are computed.
+        if sample_weight is not None:
+            sample_weight = np.asarray(sample_weight)
+        weight_dtype = (
+            np.float32 if sample_weight is not None and sample_weight.dtype == np.float32
+            else np.float64
+        )
+        weights = check_sample_weight(sample_weight, X, dtype=weight_dtype)
         balanced_subsample = False
         expanded_cw = None
 
@@ -826,14 +873,8 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             n_classes_list = [len(classes)]
 
             if self.class_weight is not None:
-                if isinstance(self.class_weight, dict):
+                if isinstance(self.class_weight, (dict, list)):
                     expanded_cw = compute_sample_weight(self.class_weight, y)
-                elif isinstance(self.class_weight, list):
-                    if len(self.class_weight) != 1:
-                        raise ValueError(
-                            "class_weight must have length 1 for single-output classification."
-                        )
-                    expanded_cw = compute_sample_weight(self.class_weight[0], y)
                 else:
                     if self.warm_start:
                         warn(
@@ -858,7 +899,6 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             combined_sw = weights
 
         if combined_sw is not None:
-            combined_sw = np.ascontiguousarray(combined_sw, dtype=np.float64)
             if not (0.0 < float(np.sum(combined_sw)) < np.inf):
                 raise ValueError("sample_weight must have a finite, nonzero total weight.")
 
@@ -868,9 +908,17 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             else 0
         )
 
-        # Validate warm_start / estimator counts before any native work.
-        if not self.warm_start or not hasattr(self, "estimators_"):
-            self.estimators_ = []
+        # Older versions multiplied the counts and per-tree class weights
+        # into a copy of the input array, rounding after each operation.
+        scaled_f32 = (
+            self.bootstrap and not _WEIGHTED_BOOTSTRAP and combined_sw is not None
+            and combined_sw.dtype == np.float32
+        )
+        if combined_sw is not None:
+            if self.bootstrap and _WEIGHTED_BOOTSTRAP and combined_sw.dtype == np.float32:
+                combined_sw = combined_sw / combined_sw.sum()
+            # Native training, OOB and estimators_samples_ share this owned copy.
+            combined_sw = np.array(combined_sw, dtype=np.float64, order="C", copy=True)
         n_existing = len(self.estimators_)
         n_more = self.n_estimators - n_existing
         if n_more < 0:
@@ -916,6 +964,23 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 "Entropy, missing values, sparse inputs and multi-output targets need the "
                 "native forest extension _forest_cpu_native. Rebuild mlx-learn."
             )
+        # Only a power-of-two scale preserves the rounding of a unit-weight
+        # split. Other constants need the actual sample weights at each node,
+        # even for a hybrid fit with Metal traversal.
+        weighted_uniform = (
+            combined_sw is not None
+            and sw_uniform
+            and (not self.bootstrap or not _WEIGHTED_BOOTSTRAP)
+            and frexp(float(combined_sw[0]))[0] != 0.5
+        )
+        needs_rounding = weighted_uniform or (scaled_f32 and not integer_weight_path)
+        if needs_rounding and not general and _cpu_native is not None:
+            assert_all_finite(X, allow_nan=True, input_name="X", estimator_name=type(self).__name__)
+            missing_seen = bool(np.isnan(X).any())
+            if device == "gpu":
+                _metal_module(True)
+            general = True
+            native_checks_X = False
 
         self._n_samples = n
         self._n_samples_bootstrap = n_samples_bootstrap if self.bootstrap else None
@@ -925,6 +990,8 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         self.n_classes_ = n_classes
         if not multi_output:
             self.n_outputs_ = 1
+        if previous is not None:
+            self._check_warm_start(previous)
         self._class_payload = (
             classes.tobytes() if not multi_output and classes.dtype.kind in "biufSU" else None
         )
@@ -967,6 +1034,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 n_samples_bootstrap,
                 balanced_subsample,
                 n_threads,
+                scaled_f32,
             )
 
             use_metal = False
@@ -1085,7 +1153,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                             min_split,
                             min_leaf,
                             feature_limit,
-                            combined_sw,
+                            combined_sw.astype(np.float32) if scaled_f32 else combined_sw,
                             n_samples_bootstrap,
                             balanced_subsample,
                         )
@@ -1120,7 +1188,9 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 # Without missing values in training, NaN at prediction follows the
                 # child with more samples, which the tree structure already encodes.
                 missing_list = [None] * n_more
-            feature_names = getattr(self, "feature_names_in_", None)
+            # Member trees fit on encoded targets. Only the forest maps their
+            # predictions back to the original classes and owns column names.
+            member_classes = [np.arange(k, dtype=np.float64) for k in n_classes_list]
             new_trees = [
                 _wrap_tree(
                     packed_list[i],
@@ -1128,13 +1198,12 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                     depths_list[i],
                     bool(f64_flags[i]),
                     d,
-                    classes,
+                    member_classes if multi_output else member_classes[0],
                     feature_limit,
                     int(tree_seeds[i]),
                     self,
                     backend,
                     device,
-                    feature_names,
                     missing_list[i],
                 )
                 for i in range(n_more)
@@ -1147,18 +1216,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         # infinite thresholds of splits that send only missing values right.
         self._missing_splits = any(e.tree_._missing_left is not None for e in self.estimators_)
         self._plan_cache = _QueryPlanCache()
-        self._set_backend(backend)
-        record_event(
-            type(self).__name__,
-            "fit",
-            backend,
-            reason=reason,
-            shape=X.shape,
-            solver=solver,
-            n_estimators=len(self.estimators_),
-        )
-
-        if self.oob_score and (n_more > 0 or not hasattr(self, "oob_score_")):
+        if self.oob_score:
             if multi_output:
                 y_type = type_of_target(codes)
                 if y_type == "unknown" or y_type == "multiclass-multioutput":
@@ -1169,6 +1227,17 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                         "multiclass, multilabel-indicator."
                     )
             self._compute_oob(X, codes, n_threads)
+
+        self._set_backend(backend)
+        record_event(
+            type(self).__name__,
+            "fit",
+            backend,
+            reason=reason,
+            shape=X.shape,
+            solver=solver,
+            n_estimators=len(self.estimators_),
+        )
 
         return self
 
@@ -1333,8 +1402,10 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
 
         metal = _metal_module(True)
         plan = self._ensure_metal_plan()
-        use_payload = (mode == 1) and (self._class_payload is not None)
-        raw = metal.predict_forest(plan, X, mode, use_payload, True, X.dtype == np.float64)
+        # The Metal reduction uses pairs of floats. Inspect the same probability
+        # totals for both public methods so a rounded tie cannot change a label.
+        native_mode = 2 if mode == 2 else 0
+        raw = metal.predict_forest(plan, X, native_mode, False, True, X.dtype == np.float64)
         if raw is None:
             X = validate_data(
                 self, X, reset=False, dtype=np.float32, order="C", accept_sparse=False,
@@ -1342,18 +1413,26 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             )
             if np.isnan(X).any():
                 return None  # Missing values use the CPU traversal.
-            raw = metal.predict_forest(plan, X, mode, use_payload, False, False)
+            raw = metal.predict_forest(plan, X, native_mode, False, False, False)
+        if mode == 2:
+            result = np.frombuffer(raw, dtype=np.intp).reshape(len(X), len(self.estimators_)).copy()
+        else:
+            proba = np.frombuffer(raw, dtype=np.float64).reshape(len(X), self.n_classes_).copy()
+            if self.n_classes_ > 1:
+                # Allow for accumulated rounding in the double-single sums.
+                # Revisit only close decisions, in tree order and float64.
+                tol = 32 * np.finfo(np.float32).eps ** 2 * len(self.estimators_)
+                top = proba if self.n_classes_ == 2 else np.partition(proba, -2, axis=1)
+                close = np.flatnonzero(np.abs(top[:, -1] - top[:, -2]) <= tol)
+                if close.size:
+                    proba[close] = self._predict_validated(
+                        np.ascontiguousarray(X[close], dtype=np.float32), 0
+                    )
+            result = proba if mode == 0 else self.classes_.take(proba.argmax(axis=1))
         record_event(
             type(self).__name__, operation, "mlx", shape=X.shape, solver="metal-forest-traversal"
         )
-        if mode == 0:
-            return np.frombuffer(raw, dtype=np.float64).reshape(len(X), self.n_classes_).copy()
-        if mode == 1:
-            if use_payload:
-                return np.frombuffer(raw, dtype=self.classes_.dtype).copy()
-            idx = np.frombuffer(raw, dtype=np.intp)
-            return self.classes_.take(idx, axis=0)
-        return np.frombuffer(raw, dtype=np.intp).reshape(len(X), len(self.estimators_)).copy()
+        return result
 
     def _query(self, X, mode: int, operation: str):
         if not hasattr(self, "estimators_"):
@@ -1371,7 +1450,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         containers that need sklearn's validation, or no native extension).
         """
         forest_device = getattr(self, "_forest_device", "cpu")
-        if forest_device == "gpu":
+        if forest_device == "gpu" and not self._missing_splits:
             return self._query_metal(X, mode, operation)
         if (
             forest_device == "auto"
@@ -1441,10 +1520,15 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
     def _query_general(self, X, mode: int, operation: str):
         """Validated traversal with missing values, sparse rows and multi-output trees."""
         X = _validate_query(self, X)
+        result = self._predict_validated(X, mode)
+        self._note_query(operation, X.shape)
+        return result
+
+    def _predict_validated(self, X, mode):
+        """CPU traversal shared by general queries and close Metal decisions."""
         n = X.shape[0]
         if _cpu_native is None:
             # Portable fallback without native extension.
-            record_event(type(self).__name__, operation, "cpu", reason="sticky", shape=X.shape)
             leaves = self._all_leaves(X, 1)
             if mode == 2:
                 return leaves
@@ -1468,7 +1552,6 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             )
         else:
             raw = _cpu_native.predict_forest(plan, X, native_mode, payload, False, False, n_threads)
-        self._note_query(operation, X.shape)
         return self._decode(raw, n, mode, native_mode, payload)
 
     def predict(self, X):
@@ -1524,6 +1607,6 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
     def estimators_samples_(self):
         """In-bag sample indices drawn for each base estimator."""
         check_is_fitted(self)
-        if not self.bootstrap:
+        if self._n_samples_bootstrap is None:
             return [np.arange(self._n_samples, dtype=np.int32) for _ in self.estimators_]
         return [self._bootstrap_indices(est).copy() for est in self.estimators_]

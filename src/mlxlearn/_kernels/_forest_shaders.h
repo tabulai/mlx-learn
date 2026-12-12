@@ -283,7 +283,8 @@ inline void forest_query_core(device const T* x,
                 n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
             }
             const float2 p0 = float2(as_type<float>(n.lo), as_type<float>(n.hi));
-            const float2 p1 = df_add(float2(1.f, 0.f), float2(-p0.x, -p0.y));
+            const float2 p1 = n.child ? leaf_probs[n.child - 1u]
+                                      : df_add(float2(1.f, 0.f), float2(-p0.x, -p0.y));
             acc0 = df_add(acc0, p0);
             acc1 = df_add(acc1, p1);
         }

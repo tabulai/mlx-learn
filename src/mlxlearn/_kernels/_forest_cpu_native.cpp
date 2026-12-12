@@ -18,7 +18,7 @@ constexpr std::uint32_t query_leaf_bit = 0x80000000u;
 struct GeneralFit {
     int max_depth = 0, min_split = 2, min_leaf = 1, max_features = 1;
     double min_weight_fraction_leaf = 0., min_decrease = 0.;
-    bool missing_split_last = false;
+    bool legacy_splitter = false;
     int faithful = 0;
 };
 
@@ -76,7 +76,7 @@ void run_general_trees(const general::Dataset& ds, const general::Criterion& cri
         params.max_features = gf.max_features;
         params.min_weight_leaf = gf.min_weight_fraction_leaf * total;
         params.min_decrease = gf.min_decrease;
-        params.missing_split_last = gf.missing_split_last;
+        params.legacy_splitter = gf.legacy_splitter;
         params.faithful = gf.faithful;
         general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
         builder.build(ws->weights.data(), derive_splitter_seed(tseed), trees[ti]);
@@ -102,7 +102,7 @@ inline general::Criterion general_criterion(const general::Dataset& ds) {
 void fit_float_weight_forest(const float* x, int n, int d, const Index* y, int classes,
                              const ForestParams& bp, double min_weight_fraction_leaf, const std::int32_t* seed_ptr,
                              int n_estimators, const double* cdf, const double* sw, int workers, int faithful, bool scaled,
-                             std::vector<BuiltTree>& out) {
+                             bool legacy_splitter, std::vector<BuiltTree>& out) {
     // The specialized engines reject nonfinite coordinates; the caller routes
     // NaN to fit_forest_general on that error.
     const int row_tiles = (n + 255) / 256;
@@ -146,6 +146,7 @@ void fit_float_weight_forest(const float* x, int n, int d, const Index* y, int c
     gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
     gf.min_decrease = bp.min_decrease;
     gf.faithful = faithful;
+    gf.legacy_splitter = legacy_splitter;
 
     std::vector<general::GenTree> trees;
     run_general_trees(ds, crit, wp, gf, seed_ptr, n_estimators, workers, trees);
@@ -426,7 +427,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
         if (force_f64) {
             fit_float_weight_forest(x.data<const float>(), n, d, y_ptr, classes, base_params,
                                     min_weight_fraction_leaf, seed_ptr, n_estimators, cdf_ptr, sw_ptr,
-                                    workers, faithful, bw.scaled, trees);
+                                    workers, faithful, bw.scaled, !draw_by_weight, trees);
         } else if (!fast_u8_done) {
         // Build shared read-only ForestDataset ONCE for the entire forest.
         ForestDataset dataset;
@@ -640,97 +641,53 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             const unsigned split_seed = derive_splitter_seed(tseed);
             ForestParams tp = base_params;
 
-            if (!force_f64) {
-                std::vector<std::int32_t> counts;
-                const std::int32_t* cnt_ptr = nullptr;
-                std::int64_t total_w_i = n;
-                std::int32_t max_w = 1;
-                if (bootstrap) {
-                    counts.resize(std::size_t(n));
-                    generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data(), mult_ptr);
-                    cnt_ptr = counts.data();
-                    total_w_i = 0;
-                    for (int i = 0; i < n; ++i) {
-                        total_w_i += counts[std::size_t(i)];
-                        if (counts[std::size_t(i)] > max_w) max_w = counts[std::size_t(i)];
-                    }
+            std::vector<std::int32_t> counts;
+            const std::int32_t* cnt_ptr = nullptr;
+            std::int64_t total_w_i = n;
+            std::int32_t max_w = 1;
+            if (bootstrap) {
+                counts.resize(std::size_t(n));
+                generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data(), mult_ptr);
+                cnt_ptr = counts.data();
+                total_w_i = 0;
+                for (int i = 0; i < n; ++i) {
+                    total_w_i += counts[std::size_t(i)];
+                    if (counts[std::size_t(i)] > max_w) max_w = counts[std::size_t(i)];
                 }
-                const unsigned w_bits = std::max(1u, bit_width_u32(std::uint32_t(max_w)));
-                const unsigned c_bits = (classes > 1) ? bit_width_u32(std::uint32_t(classes - 1)) : 0u;
-                const bool pack_ok = (w_bits + c_bits <= 32u) && (total_w_i <= INT32_MAX);
+            }
+            const unsigned w_bits = std::max(1u, bit_width_u32(std::uint32_t(max_w)));
+            const unsigned c_bits = (classes > 1) ? bit_width_u32(std::uint32_t(classes - 1)) : 0u;
+            const bool pack_ok = (w_bits + c_bits <= 32u) && (total_w_i <= INT32_MAX);
 
-                if (pack_ok) {
-                    tp.min_weight_leaf = min_weight_fraction_leaf * double(total_w_i);
-                    auto ws = pool.get_int();
-                    build_tree_int(dataset, y_ptr, cnt_ptr, tp, split_seed, *ws, trees[ti]);
-                    pool.put_int(std::move(ws));
-                    // Scale by a uniform non-unit sample weight.
-                    if (scale_counts) {
-                        auto& bt = trees[ti];
-                        bt.counts_f64.resize(bt.counts_i32.size());
-                        for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
-                            bt.counts_f64[j] = double(bt.counts_i32[j]) * sw_const;
-                        bt.counts_i32.clear();
-                        bt.weighted_f64 = true;
-                    }
-                    return;
+            if (pack_ok) {
+                tp.min_weight_leaf = min_weight_fraction_leaf * double(total_w_i);
+                auto ws = pool.get_int();
+                build_tree_int(dataset, y_ptr, cnt_ptr, tp, split_seed, *ws, trees[ti]);
+                pool.put_int(std::move(ws));
+                // Scale by a uniform non-unit sample weight.
+                if (scale_counts) {
+                    auto& bt = trees[ti];
+                    bt.counts_f64.resize(bt.counts_i32.size());
+                    for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
+                        bt.counts_f64[j] = double(bt.counts_i32[j]) * sw_const;
+                    bt.counts_i32.clear();
+                    bt.weighted_f64 = true;
                 }
-                // Rare overflow fallback: promote integer counts to float64 builder.
-                std::vector<double> w_f64(static_cast<std::size_t>(n));
-                double tw = 0.;
-                if (bootstrap) {
-                    for (int i = 0; i < n; ++i) {
-                        w_f64[std::size_t(i)] = double(counts[std::size_t(i)]);
-                        if (scale_counts) w_f64[std::size_t(i)] *= sw_const;
-                        tw += w_f64[std::size_t(i)];
-                    }
-                } else {
-                    for (int i = 0; i < n; ++i) {
-                        w_f64[std::size_t(i)] = has_sw ? sw_const : 1.;
-                        tw += w_f64[std::size_t(i)];
-                    }
-                }
-                tp.min_weight_leaf = min_weight_fraction_leaf * tw;
-                auto ws = pool.get_f64();
-                build_tree_f64(dataset, y_ptr, w_f64.data(), tp, split_seed, *ws, trees[ti]);
-                pool.put_f64(std::move(ws));
                 return;
             }
-
-            // Float64 weight path: bootstrap=False weighted, balanced_subsample, or
-            // sklearn < 1.9 bootstrap with non-integer sample weights.
-            std::vector<double> w_f64(std::size_t(n), 0.);
+            // Rare overflow fallback: promote integer counts to float64 builder.
+            std::vector<double> w_f64(static_cast<std::size_t>(n));
             double tw = 0.;
             if (bootstrap) {
-                std::vector<std::int32_t> counts(static_cast<std::size_t>(n));
-                generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data());
-                // balanced_subsample: class_w[c] = n_samples_bootstrap / (n_present * sub_cnt[c])
-                std::vector<double> cw;
-                if (balanced_subsample != 0) {
-                    std::vector<std::int64_t> sub_cnt(std::size_t(classes), 0);
-                    for (int i = 0; i < n; ++i) sub_cnt[std::size_t(y_ptr[i])] += counts[std::size_t(i)];
-                    int n_present = 0;
-                    for (int c = 0; c < classes; ++c)
-                        if (sub_cnt[std::size_t(c)] > 0) ++n_present;
-                    cw.assign(std::size_t(classes), 0.);
-                    for (int c = 0; c < classes; ++c) {
-                        if (sub_cnt[std::size_t(c)] > 0)
-                            cw[std::size_t(c)] = double(n_samples_bootstrap) /
-                                                 (double(n_present) * double(sub_cnt[std::size_t(c)]));
-                    }
-                }
                 for (int i = 0; i < n; ++i) {
-                    // sklearn < 1.9: (sample_weight * counts) * balanced weights, in that order.
-                    double w = double(counts[std::size_t(i)]);
-                    if (bw.scaled) w = sw_ptr[i] * w;
-                    if (!cw.empty()) w *= cw[std::size_t(y_ptr[i])];
-                    w_f64[std::size_t(i)] = w;
-                    tw += w;
+                    w_f64[std::size_t(i)] = double(counts[std::size_t(i)]);
+                    if (scale_counts) w_f64[std::size_t(i)] *= sw_const;
+                    tw += w_f64[std::size_t(i)];
                 }
             } else {
                 for (int i = 0; i < n; ++i) {
-                    w_f64[std::size_t(i)] = sw_ptr[i];
-                    tw += sw_ptr[i];
+                    w_f64[std::size_t(i)] = has_sw ? sw_const : 1.;
+                    tw += w_f64[std::size_t(i)];
                 }
             }
             tp.min_weight_leaf = min_weight_fraction_leaf * tw;
@@ -760,14 +717,14 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     int n_rows, n_features, criterion, n_estimators, max_depth, min_split, min_leaf, max_features;
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
-    int missing_split_last = 0;
+    int legacy_splitter = 0, scaled_f32 = 0;
     int faithful = 0, draw_by_weight = 1;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pip", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pipp", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
-                          &n_threads, &missing_split_last, &faithful, &draw_by_weight)) {
+                          &n_threads, &legacy_splitter, &faithful, &draw_by_weight, &scaled_f32)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -846,7 +803,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             if (ds.sp_ptr[0] != 0 || nnz != std::int64_t(sp_data.dim(0))) throw InputError("invalid CSC matrix");
             for (int f = 0; f < n_features; ++f) {
                 const std::int64_t a = ds.sp_ptr[f], b = ds.sp_ptr[f + 1];
-                if (b < a) throw InputError("invalid CSC matrix");
+                if (b < a || b > nnz) throw InputError("invalid CSC matrix");
                 for (std::int64_t k = a; k < b; ++k) {
                     const std::int32_t r = ds.sp_idx[k];
                     if (r < 0 || r >= n_rows || (k > a && r <= ds.sp_idx[k - 1]))
@@ -892,6 +849,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         wp.cdf = cdf.empty() ? nullptr : cdf.data();
         wp.sw = sw_ptr;
         wp.scaled = bootstrap != 0 && has_sw && !draw_by_weight;
+        wp.scaled_f32 = wp.scaled && scaled_f32 != 0;
 
         GeneralFit gf;
         gf.max_depth = max_depth;
@@ -900,7 +858,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         gf.max_features = max_features;
         gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
         gf.min_decrease = min_decrease;
-        gf.missing_split_last = missing_split_last != 0;
+        gf.legacy_splitter = legacy_splitter != 0;
         gf.faithful = faithful;
         run_general_trees(ds, crit, wp, gf, seeds.data<const std::int32_t>(), n_estimators, workers, trees);
     } catch (...) {
@@ -1028,6 +986,10 @@ struct ForestCpuPlan {
     std::vector<ForestNode64> nodes64;
     std::vector<std::uint32_t> tree_offsets;
     std::vector<double> leaf_probs;  // used when n_classes > 2; size = total_leaves * n_classes
+    // Binary leaves keep p0 inline. If 1 - p0 is not the correctly rounded
+    // p1, child is a one-based index into this tree's exceptional values.
+    // Pure leaves never allocate or read a secondary probability.
+    std::vector<std::vector<double>> binary_p1;
     std::uint32_t n_trees = 0;
     std::uint32_t n_features = 0;
     std::uint32_t n_classes = 0;
@@ -1279,6 +1241,7 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
             off += node_counts[std::size_t(t)];
             loff += (node_counts[std::size_t(t)] + 1u) / 2u;
         }
+        if (n_classes == 2) plan->binary_p1.resize(std::size_t(n_trees));
         if (n_classes > 2) plan->leaf_probs.resize(total_leaves * std::size_t(n_classes));
 
         // Path statistics per tree, gathered by a breadth-first build for the
@@ -1311,6 +1274,7 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                 ForestNode32* dst32 = plan->nodes32.data() + base_off;
                 ForestNode64* dst64 = plan->nodes64.data() + base_off;
                 std::size_t leaf_local = 0;
+                if (n_classes == 2) plan->binary_p1[t].clear();
                 // Depth and minority turns of each breadth-first slot (collect only).
                 std::vector<std::uint32_t> depth_at, minority_at;
                 double dsum = 0., d2sum = 0., msum = 0.;
@@ -1354,22 +1318,24 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                         ForestNode64 n64{};
                         n32.column = n64.column = query_leaf_bit | id;
                         if (n_classes == 2) {
-                            double p0;
+                            const std::size_t j = std::size_t(id) * 2u;
+                            double p0, p1;
                             if (is_counts) {
-                                if (f64_c) {
-                                    const double c0 = cnt64[std::size_t(id) * 2u];
-                                    const double c1 = cnt64[std::size_t(id) * 2u + 1u];
-                                    p0 = c0 / (c0 + c1);
-                                } else {
-                                    const double c0 = double(cnt32[std::size_t(id) * 2u]);
-                                    const double c1 = double(cnt32[std::size_t(id) * 2u + 1u]);
-                                    p0 = c0 / (c0 + c1);
-                                }
+                                const double c0 = f64_c ? cnt64[j] : double(cnt32[j]);
+                                const double c1 = f64_c ? cnt64[j + 1] : double(cnt32[j + 1]);
+                                const double total = c0 + c1;
+                                p0 = c0 / total;
+                                p1 = c1 / total;
                             } else {
-                                p0 = vals[std::size_t(id) * 2u];
+                                p0 = vals[j];
+                                p1 = vals[j + 1];
                             }
                             n32.p0 = n64.p0 = p0;
-                            n32.child = n64.child = 0u;
+                            if (p1 != 1. - p0) {
+                                auto& extra = plan->binary_p1[t];
+                                extra.push_back(p1);
+                                n32.child = n64.child = std::uint32_t(extra.size());
+                            }
                         } else if (n_classes == 1) {
                             n32.p0 = n64.p0 = is_counts ? 1. : vals[std::size_t(id)];
                             n32.child = n64.child = 0u;
@@ -1381,13 +1347,11 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                 if (f64_c) {
                                     const double* sp = cnt64 + std::size_t(id) * std::size_t(n_classes);
                                     for (int c = 0; c < n_classes; ++c) tot += sp[c];
-                                    const double inv = 1. / tot;
-                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = sp[c] * inv;
+                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = sp[c] / tot;
                                 } else {
                                     const std::int32_t* sp = cnt32 + std::size_t(id) * std::size_t(n_classes);
                                     for (int c = 0; c < n_classes; ++c) tot += double(sp[c]);
-                                    const double inv = 1. / tot;
-                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = double(sp[c]) * inv;
+                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = double(sp[c]) / tot;
                                 }
                             } else {
                                 const double* src_p = vals + std::size_t(id) * std::size_t(n_classes);
@@ -1568,6 +1532,38 @@ inline std::uint32_t step_node(const QNode& n, const T* __restrict row) noexcept
     return (n.child & 0x7fffffffu) + go_right;
 }
 
+template <class QNode>
+inline void add_binary_leaf(double* sums, const QNode& leaf,
+                            const ForestCpuPlan& plan, std::uint32_t t) noexcept {
+    sums[0] += leaf.p0;
+    sums[1] += leaf.child ? plan.binary_p1[t][leaf.child - 1u] : 1. - leaf.p0;
+}
+
+// scikit-learn divides before argmax. Comparing the sums or multiplying by
+// a reciprocal can change which class wins a tie after float64 rounding.
+inline void finish_rows(const double* acc, Py_ssize_t r0, Py_ssize_t m, int mode,
+                        std::size_t n_classes, std::uint32_t n_trees, const char* payload,
+                        std::size_t width, char* out_raw) noexcept {
+    const double count = double(n_trees);
+    if (mode == 0) {
+        double* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0) * n_classes;
+        if (n_classes == 1) std::fill_n(dst, m, 1.);
+        else for (std::size_t j = 0; j < std::size_t(m) * n_classes; ++j) dst[j] = acc[j] / count;
+        return;
+    }
+    for (Py_ssize_t i = 0; i < m; ++i) {
+        const double* a = acc + std::size_t(i) * n_classes;
+        std::size_t best = 0;
+        double best_p = a[0] / count;
+        for (std::size_t c = 1; c < n_classes; ++c) {
+            const double p = a[c] / count;
+            if (p > best_p) { best_p = p; best = c; }
+        }
+        if (payload) std::memcpy(out_raw + std::size_t(r0 + i) * width, payload + best * width, width);
+        else reinterpret_cast<Py_ssize_t*>(out_raw)[r0 + i] = Py_ssize_t(best);
+    }
+}
+
 // Mode: 0 = predict_proba (float64 [rows, K]), 1 = predict (payload or intp [rows]), 2 = apply (intp [rows, T])
 template <class T, class QNode, bool check_finite>
 bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
@@ -1581,7 +1577,6 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
     else all_nodes = plan.nodes64.data();
     const std::uint32_t* __restrict offsets = plan.tree_offsets.data();
     const double* __restrict lprobs = plan.leaf_probs.data();
-    const double inv_t = 1. / double(n_trees);
 
     // L2-resident tree-slab path for large forests (> 2 MB of tree nodes) and large queries:
     // keeps active trees locked in shared L2 cache across all rows in each worker's chunk!
@@ -1609,8 +1604,7 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
             }
 
             if (n_classes == 2) {
-                std::vector<double> acc0(static_cast<std::size_t>(m), 0.);
-                std::vector<double> acc1(static_cast<std::size_t>(m), 0.);
+                std::vector<double> acc(std::size_t(m) * 2, 0.);
                 for (std::uint32_t ts = 0; ts < n_trees; ts += slab_trees) {
                     const std::uint32_t te = std::min(ts + slab_trees, n_trees);
                     for (std::uint32_t t = ts; t < te; ++t) {
@@ -1639,9 +1633,7 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
                                 QNode n = qn[ids[l]];
                                 while (!(n.column & query_leaf_bit))
                                     n = qn[step_node<T, QNode, check_finite>(n, rptrs[l])];
-                                const double p0 = n.p0;
-                                acc0[std::size_t(idx + l)] += p0;
-                                acc1[std::size_t(idx + l)] += (1. - p0);
+                                add_binary_leaf(acc.data() + 2 * (idx + l), n, plan, t);
                             }
                         }
                         for (; idx < m; ++idx) {
@@ -1649,29 +1641,11 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
                             QNode n = qn[0];
                             while (!(n.column & query_leaf_bit))
                                 n = qn[step_node<T, QNode, check_finite>(n, row)];
-                            const double p0 = n.p0;
-                            acc0[std::size_t(idx)] += p0;
-                            acc1[std::size_t(idx)] += (1. - p0);
+                            add_binary_leaf(acc.data() + 2 * idx, n, plan, t);
                         }
                     }
                 }
-                if (mode == 0) {
-                    auto* dst = reinterpret_cast<double*>(out_raw) + r0 * 2;
-                    for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                        dst[idx * 2] = acc0[std::size_t(idx)] * inv_t;
-                        dst[idx * 2 + 1] = acc1[std::size_t(idx)] * inv_t;
-                    }
-                } else if (!payload) {
-                    auto* dst = reinterpret_cast<Py_ssize_t*>(out_raw) + r0;
-                    for (Py_ssize_t idx = 0; idx < m; ++idx)
-                        dst[idx] = (acc1[std::size_t(idx)] > acc0[std::size_t(idx)]) ? 1 : 0;
-                } else {
-                    char* dst = out_raw + std::size_t(r0) * width;
-                    for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                        const std::size_t cls = (acc1[std::size_t(idx)] > acc0[std::size_t(idx)]) ? 1u : 0u;
-                        std::memcpy(dst + std::size_t(idx) * width, payload + cls * width, width);
-                    }
-                }
+                finish_rows(acc.data(), r0, m, mode, 2, n_trees, payload, width, out_raw);
                 return;
             }
 
@@ -1722,33 +1696,7 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
                     }
                 }
             }
-            if (mode == 0) {
-                auto* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0) * k;
-                const std::size_t total = std::size_t(m) * k;
-                for (std::size_t j = 0; j < total; ++j) dst[j] = acc[j] * inv_t;
-            } else if (!payload) {
-                auto* dst = reinterpret_cast<Py_ssize_t*>(out_raw) + r0;
-                for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                    const double* a = acc.data() + std::size_t(idx) * k;
-                    std::size_t best_c = 0;
-                    double best_v = a[0];
-                    for (std::size_t c = 1; c < k; ++c) {
-                        if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-                    }
-                    dst[idx] = Py_ssize_t(best_c);
-                }
-            } else {
-                char* dst = out_raw + std::size_t(r0) * width;
-                for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                    const double* a = acc.data() + std::size_t(idx) * k;
-                    std::size_t best_c = 0;
-                    double best_v = a[0];
-                    for (std::size_t c = 1; c < k; ++c) {
-                        if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-                    }
-                    std::memcpy(dst + std::size_t(idx) * width, payload + best_c * width, width);
-                }
-            }
+            finish_rows(acc.data(), r0, m, mode, k, n_trees, payload, width, out_raw);
         });
         return valid.load(std::memory_order_relaxed);
     }
@@ -1807,10 +1755,8 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
             return;
         }
 
-        // Binary fast path: inline p0 in every leaf, zero leaf_probs lookup!
         if (n_classes == 2) {
-            double acc0[block]{};
-            double acc1[block]{};
+            double acc[block * 2]{};
             for (std::uint32_t t = 0; t < n_trees; ++t) {
                 const QNode* __restrict qn = all_nodes + offsets[t];
                 Py_ssize_t idx = 0;
@@ -1832,36 +1778,17 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
                     for (int l = 0; l < lanes; ++l) {
                         QNode n = qn[ids[l]];
                         while (!(n.column & query_leaf_bit)) n = qn[step_node<T, QNode, check_finite>(n, rptrs[l])];
-                        const double p0 = n.p0;
-                        acc0[idx + l] += p0;
-                        acc1[idx + l] += (1. - p0);
+                        add_binary_leaf(acc + 2 * (idx + l), n, plan, t);
                     }
                 }
                 for (; idx < m; ++idx) {
                     const T* row = data + (r0 + idx) * features;
                     QNode n = qn[0];
                     while (!(n.column & query_leaf_bit)) n = qn[step_node<T, QNode, check_finite>(n, row)];
-                    const double p0 = n.p0;
-                    acc0[idx] += p0;
-                    acc1[idx] += (1. - p0);
+                    add_binary_leaf(acc + 2 * idx, n, plan, t);
                 }
             }
-            if (mode == 0) {
-                auto* dst = reinterpret_cast<double*>(out_raw) + r0 * 2;
-                for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                    dst[idx * 2] = acc0[idx] * inv_t;
-                    dst[idx * 2 + 1] = acc1[idx] * inv_t;
-                }
-            } else if (!payload) {
-                auto* dst = reinterpret_cast<Py_ssize_t*>(out_raw) + r0;
-                for (Py_ssize_t idx = 0; idx < m; ++idx) dst[idx] = (acc1[idx] > acc0[idx]) ? 1 : 0;
-            } else {
-                char* dst = out_raw + std::size_t(r0) * width;
-                for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                    const std::size_t cls = (acc1[idx] > acc0[idx]) ? 1u : 0u;
-                    std::memcpy(dst + std::size_t(idx) * width, payload + cls * width, width);
-                }
-            }
+            finish_rows(acc, r0, m, mode, 2, n_trees, payload, width, out_raw);
             return;
         }
 
@@ -1918,33 +1845,7 @@ bool traverse_forest_impl(const ForestCpuPlan& plan, const T* __restrict data,
             }
         }
 
-        if (mode == 0) {
-            auto* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0) * k;
-            const std::size_t total = std::size_t(m) * k;
-            for (std::size_t j = 0; j < total; ++j) dst[j] = acc[j] * inv_t;
-        } else if (!payload) {
-            auto* dst = reinterpret_cast<Py_ssize_t*>(out_raw) + r0;
-            for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                const double* a = acc.data() + std::size_t(idx) * k;
-                std::size_t best_c = 0;
-                double best_v = a[0];
-                for (std::size_t c = 1; c < k; ++c) {
-                    if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-                }
-                dst[idx] = Py_ssize_t(best_c);
-            }
-        } else {
-            char* dst = out_raw + std::size_t(r0) * width;
-            for (Py_ssize_t idx = 0; idx < m; ++idx) {
-                const double* a = acc.data() + std::size_t(idx) * k;
-                std::size_t best_c = 0;
-                double best_v = a[0];
-                for (std::size_t c = 1; c < k; ++c) {
-                    if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-                }
-                std::memcpy(dst + std::size_t(idx) * width, payload + best_c * width, width);
-            }
-        }
+        finish_rows(acc.data(), r0, m, mode, k, n_trees, payload, width, out_raw);
     });
     return valid.load(std::memory_order_relaxed);
 }
@@ -1982,31 +1883,6 @@ inline const QNode& preorder_leaf(const QNode* __restrict qn, const T* __restric
     return *at;
 }
 
-// Turn per-row class sums into the requested output (modes 0 and 1).
-inline void finish_rows(const double* acc, std::size_t acc_k, Py_ssize_t r0, Py_ssize_t m, int mode,
-                        std::size_t n_classes, double inv_t, const char* payload, std::size_t width,
-                        char* out_raw) noexcept {
-    for (Py_ssize_t i = 0; i < m; ++i) {
-        const double* a = acc + std::size_t(i) * acc_k;
-        if (mode == 0) {
-            double* dst = reinterpret_cast<double*>(out_raw) + std::size_t(r0 + i) * n_classes;
-            if (n_classes == 1) dst[0] = 1.;
-            else for (std::size_t c = 0; c < n_classes; ++c) dst[c] = a[c] * inv_t;
-            continue;
-        }
-        std::size_t best_c = 0;
-        if (n_classes == 2) {
-            best_c = a[1] > a[0] ? 1u : 0u;
-        } else if (n_classes > 2) {
-            double best_v = a[0];
-            for (std::size_t c = 1; c < n_classes; ++c)
-                if (a[c] > best_v) { best_v = a[c]; best_c = c; }
-        }
-        if (payload) std::memcpy(out_raw + std::size_t(r0 + i) * width, payload + best_c * width, width);
-        else reinterpret_cast<Py_ssize_t*>(out_raw)[r0 + i] = Py_ssize_t(best_c);
-    }
-}
-
 // Dense queries on a preorder plan. Rows are processed in chunks that stay
 // cache resident; each chunk walks the trees in slabs of about 1 MB of nodes.
 template <class T, class QNode, bool check_finite>
@@ -2020,7 +1896,6 @@ bool traverse_preorder_impl(const ForestCpuPlan& plan, const T* __restrict data,
     else all_nodes = plan.nodes64.data();
     const std::uint32_t* __restrict offsets = plan.tree_offsets.data();
     const double* __restrict lprobs = plan.leaf_probs.data();
-    const double inv_t = 1. / double(n_trees);
     const std::size_t forest_bytes = plan.nodes32.size() * sizeof(QNode);
     const std::size_t avg_tree = std::max<std::size_t>(16u, forest_bytes / n_trees);
     const std::uint32_t slab = std::max<std::uint32_t>(
@@ -2043,7 +1918,7 @@ bool traverse_preorder_impl(const ForestCpuPlan& plan, const T* __restrict data,
                 return;
             }
         }
-        const std::size_t acc_k = (mode == 2) ? 0u : (n_classes >= 3 ? n_classes : 2u);
+        const std::size_t acc_k = mode == 2 ? 0u : n_classes;
         std::vector<double> acc(std::size_t(m) * acc_k, 0.);
         auto* leaves = reinterpret_cast<Py_ssize_t*>(out_raw);
         for (std::uint32_t ts = 0; ts < n_trees; ts += slab) {
@@ -2056,8 +1931,7 @@ bool traverse_preorder_impl(const ForestCpuPlan& plan, const T* __restrict data,
                     if (mode == 2) {
                         leaves[std::size_t(r) * n_trees + t] = Py_ssize_t(n.column & 0x7fffffffu);
                     } else if (n_classes == 2) {
-                        a[0] += n.p0;
-                        a[1] += (1. - n.p0);
+                        add_binary_leaf(a, n, plan, t);
                     } else if (n_classes > 2) {
                         const double* p = lprobs + std::size_t(n.child) * n_classes;
                         for (std::size_t c = 0; c < n_classes; ++c) a[c] += p[c];
@@ -2065,7 +1939,7 @@ bool traverse_preorder_impl(const ForestCpuPlan& plan, const T* __restrict data,
                 }
             }
         }
-        if (mode != 2) finish_rows(acc.data(), acc_k, r0, m, mode, n_classes, inv_t, payload, width, out_raw);
+        if (mode != 2) finish_rows(acc.data(), r0, m, mode, n_classes, n_trees, payload, width, out_raw);
     });
     return valid.load(std::memory_order_relaxed);
 }
@@ -2245,7 +2119,7 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
         return nullptr;
     }
     for (Py_ssize_t r = 0; r < rows; ++r) {
-        if (rp[r + 1] < rp[r]) {
+        if (rp[r + 1] < rp[r] || rp[r + 1] > rp[rows]) {
             PyErr_SetString(PyExc_ValueError, "invalid CSR matrix");
             return nullptr;
         }
@@ -2291,7 +2165,6 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
     const ForestNode32* __restrict all_nodes = plan->nodes32.data();
     const std::uint32_t* __restrict offsets = plan->tree_offsets.data();
     const double* __restrict lprobs = plan->leaf_probs.data();
-    const double inv_t = 1. / double(n_trees);
     // Trees per slab: about 1 MB of nodes, so a slab stays cache resident while
     // every row of the chunk walks it.
     const std::size_t forest_bytes = plan->nodes32.size() * sizeof(ForestNode32);
@@ -2321,7 +2194,7 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
             const Py_ssize_t r0 = Py_ssize_t(ci) * chunk;
             const Py_ssize_t r1 = std::min(rows, r0 + chunk);
             const Py_ssize_t m = r1 - r0;
-            const std::size_t acc_k = (mode == 2) ? 0u : (n_classes >= 3 ? n_classes : 2u);
+            const std::size_t acc_k = mode == 2 ? 0u : n_classes;
             std::vector<double> acc(std::size_t(m) * acc_k, 0.);
             auto* leaves = reinterpret_cast<Py_ssize_t*>(out_raw) + (mode == 2 ? std::size_t(r0) * n_trees : 0u);
             for (std::uint32_t ts = 0; ts < n_trees; ts += slab) {
@@ -2337,8 +2210,7 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
                         if (mode == 2) {
                             leaves[std::size_t(r - r0) * n_trees + t] = Py_ssize_t(n.column & 0x7fffffffu);
                         } else if (n_classes == 2) {
-                            a[0] += n.p0;
-                            a[1] += (1. - n.p0);
+                            add_binary_leaf(a, n, *plan, t);
                         } else if (n_classes == 1) {
                             a[0] += 1.;
                         } else {
@@ -2354,7 +2226,7 @@ PyObject* predict_forest_csr(PyObject*, PyObject* args) {
                 scratch.push_back(std::move(buf));
             }
             if (mode == 2) return;
-            finish_rows(acc.data(), acc_k, r0, m, mode, n_classes, inv_t, payload, width, out_raw);
+            finish_rows(acc.data(), r0, m, mode, n_classes, n_trees, payload, width, out_raw);
         });
     } catch (...) {
         error = std::current_exception();
@@ -2388,14 +2260,15 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
     if (has_sw && !get_buffer(sw_obj, sw, false, "sample_weight", DType::f64, 1)) return nullptr;
 
     const Py_ssize_t rows = x.dim(0);
-    if (rows <= 0 || std::uint32_t(x.dim(1)) != plan->n_features ||
-        std::uint32_t(seeds.dim(0)) != plan->n_trees ||
+    if (rows <= 0 || rows > UINT32_MAX || n_samples_bootstrap <= 0 ||
+        x.dim(1) != plan->n_features || seeds.dim(0) != plan->n_trees ||
         (has_sw && sw.dim(0) != rows)) {
         PyErr_SetString(PyExc_ValueError, "invalid OOB inputs");
         return nullptr;
     }
 
     const std::size_t k = std::size_t(plan->n_classes);
+    if (rows > PY_SSIZE_T_MAX / Py_ssize_t(k * sizeof(double))) return PyErr_NoMemory();
     PyObject* pred_obj = PyByteArray_FromStringAndSize(nullptr, rows * Py_ssize_t(k * sizeof(double)));
     PyObject* cnt_obj = PyByteArray_FromStringAndSize(nullptr, rows * Py_ssize_t(sizeof(std::int64_t)));
     if (!pred_obj || !cnt_obj) {
@@ -2437,43 +2310,42 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
         const std::uint32_t* offsets = plan->tree_offsets.data();
         const double* lprobs = plan->leaf_probs.data();
 
-        // Partition trees into chunks across workers so each chunk accumulates locally,
-        // then reduce once at the end (zero atomic float contention).
-        const int n_trees = int(plan->n_trees);
-        const int n_chunks = std::min(workers, n_trees);
-        std::vector<std::vector<double>> local_pred(static_cast<std::size_t>(n_chunks));
-        std::vector<std::vector<std::int64_t>> local_cnt(static_cast<std::size_t>(n_chunks));
-
-        parallel_for(std::size_t(n_chunks), n_chunks, double(rows) * double(n_trees) * 15.,
-            [&](std::size_t ci) {
-                const int t0 = int(std::int64_t(ci) * n_trees / n_chunks);
-                const int t1 = int(std::int64_t(ci + 1) * n_trees / n_chunks);
-                auto& lp = local_pred[ci];
-                auto& lc = local_cnt[ci];
-                lp.assign(std::size_t(rows) * k, 0.);
-                lc.assign(std::size_t(rows), 0);
-                std::vector<std::uint8_t> sampled(static_cast<std::size_t>(rows));
-
-                for (int t = t0; t < t1; ++t) {
-                    std::memset(sampled.data(), 0, std::size_t(rows));
-                    MT19937 rng(static_cast<std::uint32_t>(seed_ptr[t]));
-                    if (!cdf_ptr) {
-                        for (int i = 0; i < n_samples_bootstrap; ++i)
-                            sampled[rng.randint(std::uint32_t(rows))] = 1u;
-                    } else {
-                        for (int i = 0; i < n_samples_bootstrap; ++i) {
-                            const double u = rng.random_sample();
-                            const double* it = std::upper_bound(cdf_ptr, cdf_ptr + rows, u);
-                            Py_ssize_t idx = it - cdf_ptr;
-                            if (idx >= rows) idx = rows - 1;
-                            sampled[std::size_t(idx)] = 1u;
-                        }
+        // Generate each batch's masks in parallel, then partition the rows.
+        // Every row sums trees in estimator order, independent of n_jobs.
+        // Scratch space is one byte per row per worker, independent of k.
+        const std::size_t n_trees = plan->n_trees;
+        const std::size_t batch = std::min(std::size_t(workers), n_trees);
+        std::vector<std::uint8_t> masks(batch * std::size_t(rows));
+        constexpr Py_ssize_t block = 256;
+        for (std::size_t first = 0; first < n_trees; first += batch) {
+            const std::size_t count = std::min(batch, n_trees - first);
+            parallel_for(count, workers, double(count) * double(n_samples_bootstrap) * 8.,
+                         [&](std::size_t j) {
+                auto* sampled = masks.data() + j * std::size_t(rows);
+                std::memset(sampled, 0, std::size_t(rows));
+                MT19937 rng(static_cast<std::uint32_t>(seed_ptr[first + j]));
+                if (!cdf_ptr) {
+                    for (int i = 0; i < n_samples_bootstrap; ++i)
+                        sampled[rng.randint(std::uint32_t(rows))] = 1u;
+                } else {
+                    for (int i = 0; i < n_samples_bootstrap; ++i) {
+                        const double u = rng.random_sample();
+                        const double* it = std::upper_bound(cdf_ptr, cdf_ptr + rows, u);
+                        sampled[std::min<Py_ssize_t>(it - cdf_ptr, rows - 1)] = 1u;
                     }
-
+                }
+            });
+            parallel_for(std::size_t((rows + block - 1) / block), workers,
+                         double(rows) * double(count) * 15., [&](std::size_t ci) {
+                const Py_ssize_t r0 = Py_ssize_t(ci) * block;
+                const Py_ssize_t r1 = std::min(rows, r0 + block);
+                for (std::size_t j = 0; j < count; ++j) {
+                    const auto t = std::uint32_t(first + j);
+                    const auto* sampled = masks.data() + j * std::size_t(rows);
                     const ForestNode32* __restrict qn = all_nodes + offsets[t];
-                    for (Py_ssize_t r = 0; r < rows; ++r) {
-                        if (sampled[std::size_t(r)]) continue;
-                        ++lc[std::size_t(r)];
+                    for (Py_ssize_t r = r0; r < r1; ++r) {
+                        if (sampled[r]) continue;
+                        ++cnt_out[r];
                         const float* row = data + r * features;
                         ForestNode32 n = qn[0];
                         if (plan->preorder) {
@@ -2486,10 +2358,9 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
                             while (!(n.column & query_leaf_bit))
                                 n = qn[step_node<float, ForestNode32, true>(n, row)];
                         }
-                        double* dst = lp.data() + std::size_t(r) * k;
+                        double* dst = pred_out + std::size_t(r) * k;
                         if (k == 2) {
-                            dst[0] += n.p0;
-                            dst[1] += (1. - n.p0);
+                            add_binary_leaf(dst, n, *plan, t);
                         } else if (k == 1) {
                             dst[0] += n.p0;
                         } else {
@@ -2499,13 +2370,6 @@ PyObject* oob_predict(PyObject*, PyObject* args) {
                     }
                 }
             });
-
-        for (int ci = 0; ci < n_chunks; ++ci) {
-            const double* lp = local_pred[std::size_t(ci)].data();
-            const std::int64_t* lc = local_cnt[std::size_t(ci)].data();
-            for (Py_ssize_t r = 0; r < rows; ++r) cnt_out[r] += lc[r];
-            const std::size_t tot = std::size_t(rows) * k;
-            for (std::size_t j = 0; j < tot; ++j) pred_out[j] += lp[j];
         }
     } catch (...) {
         error = std::current_exception();

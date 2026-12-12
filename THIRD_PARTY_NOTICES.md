@@ -30,6 +30,17 @@ The source-only timing controls in
 `benchmarks/reference/decision-tree-pre-startup-2026-12-01.zip` include
 the earlier native splitters, their retained headers, and the corresponding notices.
 
+### scikit-learn random forest splitting and sorting
+
+`src/mlxlearn/_kernels/_forest_general.h` adapts the split search, sample
+partitioning, classification criterion and simultaneous sort in scikit-learn
+1.7.2, 1.8.0 and 1.9.1. The corresponding sources are
+`sklearn/tree/_splitter.pyx`, `sklearn/tree/_partitioner.pyx`,
+`sklearn/tree/_criterion.pyx` and `sklearn/utils/_sorting.pyx`.
+The C++ adaptation preserves sample order for fractional weights and adds
+integer histogram and radix sort paths. See section 2 for the scikit-learn
+developers' BSD 3-Clause license.
+
 ### MLX Steel fragment layout and vector loads
 
 `src/mlxlearn/_kernels/e_means_bf16.py` derives SIMD matrix fragment coordinate

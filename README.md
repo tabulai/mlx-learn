@@ -359,12 +359,12 @@ forest.fit(X_train, y_train)          # dense with NaN, SciPy sparse, or multi-o
 proba = forest.predict_proba(X_test)  # one array per output when y has several
 ```
 
-Every tree matches scikit-learn's node for node, including the direction of
-missing values. Dense, finite, single-output Gini forests train on the
-specialized CPU and Metal engines. Entropy and log-loss forests, missing values,
-sparse inputs and multi-output targets train on a multithreaded native port of
-scikit-learn's best splitter. See the
-[support matrix](docs/support_matrix.md#random-forests) for details.
+Bootstrap sampling and split selection follow the installed scikit-learn
+version. Dense, finite, single-output Gini forests can use specialized CPU
+and Metal engines. Entropy, log loss, missing values, sparse inputs,
+multi-output targets and fractional tree weights use a multithreaded native
+CPU splitter. See the [support matrix](docs/support_matrix.md#random-forests)
+for weight handling, warm starts and version differences.
 
 **Entropy, missing values, sparse inputs and multi-output targets** (idle Apple
 M4 Max, 16 CPU cores; scikit-learn 1.9.0; 100 trees; median of five warm runs;

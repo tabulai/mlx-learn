@@ -136,6 +136,39 @@ def test_metal_uniform_weights_and_pruning_match_cpu():
     assert cpu.n_classes_ == 2
 
 
+def test_warm_start_on_gpu_keeps_cpu_missing_splits():
+    X = np.array([[0], [0], [np.nan], [np.nan]], dtype=np.float32)
+    y = np.array([0, 0, 1, 1])
+    model = fit_on("cpu", X, y, n_estimators=1, bootstrap=False, warm_start=True)
+    assert np.isinf(model.estimators_[0].tree_.threshold[0])
+    finite = np.nan_to_num(X, nan=1.0)
+    with config_context(device="gpu"):
+        model.set_params(n_estimators=2).fit(finite, y)
+    for query in (finite, X):
+        leaves = np.column_stack([tree.apply(query) for tree in model.estimators_])
+        expected = np.mean([tree.predict_proba(query) for tree in model.estimators_], axis=0)
+        np.testing.assert_array_equal(model.apply(query), leaves)
+        np.testing.assert_array_equal(model.predict_proba(query), expected)
+        np.testing.assert_array_equal(model.predict(query), expected.argmax(axis=1))
+        assert get_last_backend_event().backend == "cpu"
+
+
+def test_auto_metal_retains_small_second_class_probability(monkeypatch):
+    from mlxlearn.ensemble import _forest
+
+    X = np.zeros((2, 1), dtype=np.float32)
+    with config_context(device="auto"):
+        model = RandomForestClassifier(n_estimators=1, random_state=0, bootstrap=False)
+        model.fit(X, [0, 1], sample_weight=[1.0, 1e-22])
+    expected = model.estimators_[0].predict_proba(X)
+    assert expected[0, 0] == 1 and expected[0, 1] > 0
+    monkeypatch.setattr(_forest, "_metal_query_eligible", lambda *args: True)
+    monkeypatch.setattr(_forest._metal_module(True), "ready", lambda: True)
+    result = model.predict_proba(X)
+    assert get_last_backend_event().backend == "mlx"
+    np.testing.assert_allclose(result, expected, atol=0, rtol=1e-13)
+
+
 def test_explicit_gpu_errors_and_auto_fallback():
     X = np.arange(160, dtype=np.float32).reshape(40, 4)
     y_20 = np.arange(40) % 20
