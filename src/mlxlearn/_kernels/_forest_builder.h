@@ -3845,13 +3845,18 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
 }
 
 // ---------------------------------------------------------------------------
-// Bootstrap generation matching sklearn 1.9's _generate_sample_indices exactly
+// Bootstrap generation matching sklearn's _generate_sample_indices exactly
 // ---------------------------------------------------------------------------
 
+// `cdf` draws rows in proportion to sample_weight (sklearn >= 1.9); nullptr draws
+// uniformly (no sample_weight, or sklearn < 1.9). `mult` multiplies each row's
+// count by an integer sample weight afterwards (sklearn < 1.9); the caller
+// guarantees n_samples_bootstrap * max(mult) < 2**24.
 inline void generate_bootstrap_counts(std::uint32_t tree_seed, int n_samples,
                                       int n_samples_bootstrap,
-                                      const double* __restrict cdf,  // nullptr if unweighted
-                                      std::int32_t* __restrict counts) noexcept {
+                                      const double* __restrict cdf,
+                                      std::int32_t* __restrict counts,
+                                      const std::int32_t* __restrict mult = nullptr) noexcept {
     std::memset(counts, 0, std::size_t(n_samples) * sizeof(std::int32_t));
     MT19937 rng(tree_seed);
     if (!cdf) {
@@ -3867,7 +3872,64 @@ inline void generate_bootstrap_counts(std::uint32_t tree_seed, int n_samples,
             ++counts[idx];
         }
     }
+    if (mult) {
+        for (int i = 0; i < n_samples; ++i) counts[i] *= mult[i];
+    }
 }
+
+// How a bootstrap fit with sample_weight turns into per-tree weights.
+//
+// sklearn >= 1.9 draws rows in proportion to sample_weight and fits each tree
+// on the draw counts. sklearn < 1.9 draws uniformly and fits each tree on
+// sample_weight * counts (times the balanced_subsample weights). The older
+// rule stays on the exact integer engines when every weight is the same
+// (scale the integer tree by that constant afterwards, as for bootstrap=False)
+// or a non-negative integer (multiply the counts); anything else needs float64
+// tree weights.
+struct BootstrapWeights {
+    bool weighted_draw = false;   // sklearn >= 1.9: build a CDF from sample_weight
+    bool scaled = false;          // sklearn < 1.9: tree weight = sample_weight * counts
+    bool uniform = false;         // every sample weight equals `constant`
+    double constant = 1.;
+    std::vector<std::int32_t> mult;  // integer sample weights (scaled, not uniform)
+    std::int64_t total_bound = 0;    // upper bound of one tree's total integer weight
+
+    const std::int32_t* mult_ptr() const noexcept { return mult.empty() ? nullptr : mult.data(); }
+    // Integer engines can serve the fit: integer counts, scaled at most by `constant`.
+    bool integer() const noexcept { return !scaled || uniform || !mult.empty(); }
+    // The integer tree's counts are multiplied by `constant` at the end.
+    bool scale_counts() const noexcept { return scaled && uniform && constant != 1.; }
+
+    // `sw` was already checked finite and non-negative; `draw_by_weight` is
+    // true for sklearn >= 1.9.
+    void plan(bool bootstrap, const double* sw, int n, int n_boot, bool draw_by_weight) {
+        total_bound = bootstrap ? std::int64_t(n_boot) : std::int64_t(n);
+        if (!bootstrap || !sw) return;
+        if (draw_by_weight) {
+            weighted_draw = true;
+            return;
+        }
+        scaled = true;
+        constant = sw[0];
+        uniform = true;
+        bool integral = true;
+        double max_w = 0.;
+        for (int i = 0; i < n; ++i) {
+            const double w = sw[i];
+            if (w != constant) uniform = false;
+            if (w != std::floor(w)) integral = false;
+            if (w > max_w) max_w = w;
+        }
+        if (uniform && constant > 0.) return;
+        uniform = false;
+        // Below 2**24 total weight every integer engine packs (weight, class)
+        // into 32 bits; mlxlearn.ensemble._forest mirrors this bound.
+        if (!integral || max_w * double(n_boot) >= double(1 << 24)) return;
+        mult.resize(std::size_t(n));
+        for (int i = 0; i < n; ++i) mult[std::size_t(i)] = std::int32_t(sw[i]);
+        total_bound = std::int64_t(n_boot) * std::int64_t(max_w);
+    }
+};
 
 inline unsigned derive_splitter_seed(std::uint32_t tree_seed) noexcept {
     MT19937 rng(tree_seed);
