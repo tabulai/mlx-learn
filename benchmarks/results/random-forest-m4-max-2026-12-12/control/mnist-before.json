@@ -1,0 +1,187 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.10"
+  },
+  "results": [
+    {
+      "case": "mnist_depth_8",
+      "max_depth": 8,
+      "n_estimators": 100,
+      "fit_median_ms": {
+        "sk-all": 929.152708,
+        "mlx-auto": 41.538625,
+        "mlx-cpu": 70.909666,
+        "mlx-gpu": 74.221375
+      },
+      "predict_median_ms": {
+        "sk-all": 16.8575,
+        "mlx-auto": 1.373583,
+        "mlx-cpu": 1.33425,
+        "mlx-gpu": 1.051333
+      },
+      "predict_proba_median_ms": {
+        "sk-all": 17.28225,
+        "mlx-auto": 1.365084,
+        "mlx-cpu": 1.353084,
+        "mlx-gpu": 1.178667
+      },
+      "quality": {
+        "sk-all": {
+          "test_accuracy": 0.9285,
+          "total_nodes": 49484
+        },
+        "mlx-auto": {
+          "test_accuracy": 0.9285,
+          "total_nodes": 49484,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "cpu",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 5.551115123125783e-16
+        },
+        "mlx-cpu": {
+          "test_accuracy": 0.9285,
+          "total_nodes": 49484,
+          "fit_backend": "cpu",
+          "fit_solver": "quantile-native",
+          "predict_backend": "cpu",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 5.551115123125783e-16
+        },
+        "mlx-gpu": {
+          "test_accuracy": 0.9285,
+          "total_nodes": 49484,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "mlx",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 2.4313884239290928e-14
+        }
+      }
+    },
+    {
+      "case": "mnist_depth_12",
+      "max_depth": 12,
+      "n_estimators": 100,
+      "fit_median_ms": {
+        "sk-all": 1337.742542,
+        "mlx-auto": 101.936458,
+        "mlx-cpu": 136.472666,
+        "mlx-gpu": 266.65475
+      },
+      "predict_median_ms": {
+        "sk-all": 16.794458,
+        "mlx-auto": 3.245708,
+        "mlx-cpu": 3.537709,
+        "mlx-gpu": 1.454792
+      },
+      "predict_proba_median_ms": {
+        "sk-all": 17.389,
+        "mlx-auto": 3.212625,
+        "mlx-cpu": 3.417333,
+        "mlx-gpu": 1.496458
+      },
+      "quality": {
+        "sk-all": {
+          "test_accuracy": 0.9587,
+          "total_nodes": 398150
+        },
+        "mlx-auto": {
+          "test_accuracy": 0.9587,
+          "total_nodes": 398150,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "cpu",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 4.440892098500626e-16
+        },
+        "mlx-cpu": {
+          "test_accuracy": 0.9587,
+          "total_nodes": 398150,
+          "fit_backend": "cpu",
+          "fit_solver": "quantile-native",
+          "predict_backend": "cpu",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 4.440892098500626e-16
+        },
+        "mlx-gpu": {
+          "test_accuracy": 0.9587,
+          "total_nodes": 398150,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "mlx",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 2.3869795029440866e-14
+        }
+      }
+    },
+    {
+      "case": "mnist_depth_none",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_median_ms": {
+        "sk-all": 1805.465459,
+        "mlx-auto": 157.65225,
+        "mlx-cpu": 189.278583,
+        "mlx-gpu": 488.087334
+      },
+      "predict_median_ms": {
+        "sk-all": 17.559458,
+        "mlx-auto": 2.106959,
+        "mlx-cpu": 6.286584,
+        "mlx-gpu": 2.074
+      },
+      "predict_proba_median_ms": {
+        "sk-all": 28.889833,
+        "mlx-auto": 2.258625,
+        "mlx-cpu": 6.344125,
+        "mlx-gpu": 2.581208
+      },
+      "quality": {
+        "sk-all": {
+          "test_accuracy": 0.9691,
+          "total_nodes": 997878
+        },
+        "mlx-auto": {
+          "test_accuracy": 0.9691,
+          "total_nodes": 997878,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "mlx",
+          "prediction_agreement": 0.9997,
+          "max_proba_diff": 1.1102230246251565e-16
+        },
+        "mlx-cpu": {
+          "test_accuracy": 0.9691,
+          "total_nodes": 997878,
+          "fit_backend": "cpu",
+          "fit_solver": "quantile-native",
+          "predict_backend": "cpu",
+          "prediction_agreement": 1.0,
+          "max_proba_diff": 1.1102230246251565e-16
+        },
+        "mlx-gpu": {
+          "test_accuracy": 0.9691,
+          "total_nodes": 997878,
+          "fit_backend": "mlx",
+          "fit_solver": "metal-forest-hist",
+          "predict_backend": "mlx",
+          "prediction_agreement": 0.9997,
+          "max_proba_diff": 1.1102230246251565e-16
+        }
+      }
+    }
+  ]
+}
