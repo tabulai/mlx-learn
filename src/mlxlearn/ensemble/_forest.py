@@ -1,4 +1,4 @@
-"""CART random forest classification for Apple Silicon CPU and Metal."""
+"""Random forest and extremely randomized tree classification for Apple Silicon CPU and Metal."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from warnings import warn
 import numpy as np
 import sklearn
 from scipy.sparse import hstack as sparse_hstack
+from sklearn.ensemble import ExtraTreesClassifier as SklearnExtraTreesClassifier
 from sklearn.ensemble import RandomForestClassifier as SklearnRandomForestClassifier
 from sklearn.exceptions import DataConversionWarning
 from sklearn.metrics import accuracy_score
+from sklearn.tree import ExtraTreeClassifier as SklearnExtraTreeClassifier
 from sklearn.utils.class_weight import compute_class_weight, compute_sample_weight
 from sklearn.utils.multiclass import check_classification_targets, type_of_target
 from sklearn.utils.validation import (
@@ -162,10 +164,10 @@ def _integer_scaled_bootstrap(sample_weight, n_samples_bootstrap: int) -> bool:
 
 def _validate_multi_output_targets(forest, y, sample_weight):
     """Encode multi-output targets and class weights with sklearn's own forest helper."""
-    validate = SklearnRandomForestClassifier._validate_y_class_weight
+    validate = forest._validate_y_class_weight
     if "sample_weight" in signature(validate).parameters:
-        return validate(forest, y, sample_weight)
-    return validate(forest, y)  # scikit-learn < 1.9
+        return validate(y, sample_weight)
+    return validate(y)  # scikit-learn < 1.9
 
 
 def _generate_sample_indices_py(seed: int, n_samples: int, n_boot: int, sample_weight):
@@ -446,6 +448,40 @@ class _ForestEstimator(DecisionTreeClassifier):
         return _multi_output_labels(self.classes_, self.predict_proba(X, check_input))
 
 
+class _ForestExtraTree(_ForestEstimator, SklearnExtraTreeClassifier):
+    """ExtraTreeClassifier member with the same packed storage and traversal."""
+
+    _mlxlearn_supports_multi_output = True
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.input_tags.sparse = tags.input_tags.allow_nan = True
+        return tags
+
+    def fit(self, X, y, sample_weight=None, check_input=True):
+        """Refit a detached member, including clones used to compute pruning paths."""
+        self._validate_params()
+        params = self.get_params(deep=False)
+        if params.pop("splitter") != "random":
+            raise UnsupportedParameterError(
+                "ExtraTreesClassifier members require splitter='random'.",
+                parameter="splitter", value=self.splitter,
+            )
+        forest = ExtraTreesClassifier(n_estimators=1, **params)
+        forest.estimators_ = []
+        # A standalone tree draws its splitter seed directly from random_state.
+        # A forest draws tree seeds first, then each tree draws its splitter seed.
+        forest._fit(X, y, sample_weight, previous=None, single_tree=True)
+        member = forest.estimators_[0]
+        member.classes_ = forest.classes_
+        member.random_state = self.random_state
+        member.class_weight = self.class_weight
+        if hasattr(forest, "feature_names_in_"):
+            member.feature_names_in_ = forest.feature_names_in_
+        self.__dict__ = member.__dict__
+        return self
+
+
 def _multi_output_labels(classes, proba):
     out = np.empty((proba[0].shape[0], len(classes)), dtype=classes[0].dtype)
     for k, (cls, p) in enumerate(zip(classes, proba, strict=True)):
@@ -462,7 +498,7 @@ def _wrap_tree(
     classes,
     feature_limit: int,
     tree_seed: int,
-    forest: RandomForestClassifier,
+    forest: _ForestClassifier,
     backend: str,
     device: str,
     missing_left: bytes | None = None,
@@ -474,9 +510,10 @@ def _wrap_tree(
     if forest.ccp_alpha > 0:
         tree.prune(forest.ccp_alpha)
 
-    est = _ForestEstimator.__new__(_ForestEstimator)
+    member = _ForestExtraTree if forest._random_splitter else _ForestEstimator
+    est = member.__new__(member)
     est.criterion = forest.criterion
-    est.splitter = "best"
+    est.splitter = forest.estimator_.splitter
     est.max_depth = forest.max_depth
     est.min_samples_split = forest.min_samples_split
     est.min_samples_leaf = forest.min_samples_leaf
@@ -494,7 +531,10 @@ def _wrap_tree(
     est.n_classes_ = np.array(n_classes, dtype=np.intp) if multi else n_classes
     est.n_features_in_ = n_features
     est.n_outputs_ = len(classes) if multi else 1
-    est.max_features_ = feature_limit
+    # sklearn exposes the requested integer even if it exceeds n_features.
+    est.max_features_ = (
+        int(forest.max_features) if isinstance(forest.max_features, Integral) else feature_limit
+    )
     est._tree_device = device
     est._execution_backend_ = backend
     return est
@@ -562,25 +602,10 @@ class _QueryPlanCache:
         return (_QueryPlanCache, ())
 
 
-class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
-    """Exact CART random forest classifier for Apple Silicon.
+class _ForestClassifier(BackendMixin):
+    """Shared forest training, fitted state and native query dispatch."""
 
-    Builds exact scikit-learn-compatible CART trees. Dense, finite,
-    single-output Gini forests use a shared finite-checked column-major dataset
-    with 1-byte exact/quantile binning, exact coupled convexity upper-bound
-    screening with exact bin refinement, and parallel MT19937 bootstrap
-    sampling. Large uniform/bootstrap forests can coalesce histogram batches
-    onto Metal GPU while preserving exact DFS node order and thresholds.
-
-    The entropy (``"log_loss"``) criterion, missing values, sparse inputs and
-    multi-output targets use a multithreaded native port of scikit-learn's
-    best splitter, with per-node histograms for features with few distinct
-    values. Inference packs all trees into a flat BFS plan for fused
-    multithreaded CPU or Metal traversal.
-
-    Import directly from ``mlxlearn.ensemble`` to use this estimator.
-    """
-
+    _random_splitter: bool
     _mlxlearn_supports_multi_output = True
 
     def __sklearn_tags__(self):
@@ -628,6 +653,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         sample_weight,
         n_samples_bootstrap,
         balanced_subsample,
+        single_tree,
     ):
         from .._kernels.tree_reference import fit_reference
 
@@ -637,7 +663,9 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         results = []
         for seed_val in tree_seeds:
             tree_seed = int(seed_val)
-            splitter_seed = int(check_random_state(tree_seed).randint(0, _MAX_INT))
+            splitter_seed = (
+                tree_seed if single_tree else int(check_random_state(tree_seed).randint(0, _MAX_INT))
+            )
             if self.bootstrap:
                 indices = _generate_sample_indices_py(
                     tree_seed, n, n_samples_bootstrap, draw_weight
@@ -664,6 +692,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 w,
                 min_w_leaf,
                 max_features=feature_limit,
+                random_splitter=self._random_splitter,
             )
             packed = np.array(nodes, dtype=NODE_DTYPE).tobytes()
             raw_counts = np.asarray(counts, dtype=np.float64).tobytes()
@@ -685,8 +714,9 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         balanced_subsample,
         n_threads,
         scaled_f32,
+        single_tree,
     ):
-        """Train with the native port of sklearn's splitter (entropy, NaN, sparse, multi-output)."""
+        """Train with the native best or random splitter."""
         n, d = X.shape
         if is_sparse(X):
             dense = None
@@ -720,11 +750,14 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             _FAITHFUL_ORDER,
             _WEIGHTED_BOOTSTRAP,
             scaled_f32,
+            self._random_splitter,
+            _SKLEARN < (1, 8),
+            single_tree,
         )
         return packed, counts, depths, [True] * len(packed), missing
 
     def fit(self, X, y, sample_weight=None):
-        """Build a forest of exact CART trees.
+        """Build a forest of classification trees.
 
         ``X`` may be dense (missing values encoded as NaN are supported) or a
         SciPy sparse matrix, and ``y`` may hold several outputs.
@@ -740,7 +773,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         self.__dict__ = candidate.__dict__
         return self
 
-    def _fit(self, X, y, sample_weight, previous):
+    def _fit(self, X, y, sample_weight, previous, *, single_tree=False):
         self._validate_params()
         device = get_config().device
 
@@ -748,7 +781,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             value = getattr(self, name)
             if value is not None:
                 raise UnsupportedParameterError(
-                    f"RandomForestClassifier supports {name}=None, got {value!r}.",
+                    f"{type(self).__name__} supports {name}=None, got {value!r}.",
                     parameter=name,
                     value=value,
                 )
@@ -765,9 +798,17 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
             raise ValueError("Out of bag estimation only available if bootstrap=True")
 
         sparse_X = is_sparse(X)
-        # The specialized engines handle dense, finite, single-output Gini fits.
-        # Everything else goes to the native port of sklearn's splitter.
-        general = self.criterion != "gini" or sparse_X
+        # The specialized CPU and Metal builders search for the best threshold.
+        # Random thresholds use the general engine, or the dense NumPy reference
+        # on installations without the optional CPU extension.
+        if self._random_splitter and device == "gpu":
+            raise UnsupportedInputError(
+                "ExtraTreesClassifier trains on the CPU. Use device='auto' to enable "
+                "Metal prediction for eligible dense queries."
+            )
+        general = self.criterion != "gini" or sparse_X or (
+            self._random_splitter and _cpu_native is not None
+        )
         missing_seen = False
 
         # Native engine validates every coordinate of X during blocked transpose.
@@ -985,7 +1026,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         self._n_samples = n
         self._n_samples_bootstrap = n_samples_bootstrap if self.bootstrap else None
         self._sample_weight = combined_sw
-        self.estimator_ = DecisionTreeClassifier()
+        self.estimator_ = _ForestExtraTree() if self._random_splitter else DecisionTreeClassifier()
         self.classes_ = classes
         self.n_classes_ = n_classes
         if not multi_output:
@@ -1035,6 +1076,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 balanced_subsample,
                 n_threads,
                 scaled_f32,
+                single_tree,
             )
 
             use_metal = False
@@ -1046,6 +1088,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 use_metal = True
             elif (
                 device == "auto"
+                and not self._random_splitter
                 and integer_weight_path
                 and _metal_fit_eligible(
                     n,
@@ -1076,7 +1119,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                 if general:
                     *raw_result, missing_list = self._fit_general(X, *general_args)
                     backend = "cpu"
-                    solver = "exact-native"
+                    solver = "random-native" if self._random_splitter else "exact-native"
                     if device == "auto":
                         reason = "unsupported-on-metal"
                 if use_metal and metal is not None:
@@ -1105,7 +1148,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                         solver = "metal-forest-hist"
                     elif device == "gpu":
                         raise DeviceError(
-                            "Metal GPU execution is unavailable for RandomForestClassifier."
+                            f"Metal GPU execution is unavailable for {type(self).__name__}."
                         )
                     else:
                         reason = "below-crossover"
@@ -1156,6 +1199,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                             combined_sw.astype(np.float32) if scaled_f32 else combined_sw,
                             n_samples_bootstrap,
                             balanced_subsample,
+                            single_tree,
                         )
                         packed_l, counts_l, depths_l, flags_l = zip(*portable, strict=True)
                         raw_result = (list(packed_l), list(counts_l), list(depths_l), list(flags_l))
@@ -1290,7 +1334,7 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
                     False, None, n_threads,
                 )
             if plan is None:
-                raise DeviceError("Metal GPU execution is unavailable for RandomForestClassifier.")
+                raise DeviceError(f"Metal GPU execution is unavailable for {type(self).__name__}.")
             cache.metal = plan
         return plan
 
@@ -1610,3 +1654,41 @@ class RandomForestClassifier(BackendMixin, SklearnRandomForestClassifier):
         if self._n_samples_bootstrap is None:
             return [np.arange(self._n_samples, dtype=np.int32) for _ in self.estimators_]
         return [self._bootstrap_indices(est).copy() for est in self.estimators_]
+
+
+class RandomForestClassifier(_ForestClassifier, SklearnRandomForestClassifier):
+    """Exact CART random forest classifier for Apple Silicon.
+
+    Builds exact scikit-learn-compatible CART trees. Dense, finite,
+    single-output Gini forests use a shared finite-checked column-major dataset
+    with 1-byte exact/quantile binning, exact coupled convexity upper-bound
+    screening with exact bin refinement, and parallel MT19937 bootstrap
+    sampling. Large uniform/bootstrap forests can coalesce histogram batches
+    onto Metal GPU while preserving exact DFS node order and thresholds.
+
+    The entropy (``"log_loss"``) criterion, missing values, sparse inputs and
+    multi-output targets use a multithreaded native port of scikit-learn's
+    best splitter, with per-node histograms for features with few distinct
+    values. Inference packs all trees into a flat BFS plan for fused
+    multithreaded CPU or Metal traversal.
+
+    Import directly from ``mlxlearn.ensemble`` to use this estimator.
+    """
+
+    _random_splitter = False
+
+
+class ExtraTreesClassifier(_ForestClassifier, SklearnExtraTreesClassifier):
+    """Extremely randomized trees for classification on Apple Silicon.
+
+    Each node draws a random threshold per sampled nonconstant feature
+    and keeps the best valid split. By default every tree uses all samples
+    (``bootstrap=False``). Set ``random_state`` to reproduce the draws.
+
+    The multithreaded CPU builder supports Gini, entropy, log loss, dense
+    data with missing values, finite sparse inputs and multi-output targets.
+    Automatic mode can use Metal for large dense prediction batches. Explicit
+    GPU training, ``max_leaf_nodes`` and ``monotonic_cst`` are unsupported.
+    """
+
+    _random_splitter = True

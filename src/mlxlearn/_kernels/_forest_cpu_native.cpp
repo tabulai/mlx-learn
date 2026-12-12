@@ -19,6 +19,7 @@ struct GeneralFit {
     int max_depth = 0, min_split = 2, min_leaf = 1, max_features = 1;
     double min_weight_fraction_leaf = 0., min_decrease = 0.;
     bool legacy_splitter = false;
+    bool seed_is_splitter = false;
     int faithful = 0;
 };
 
@@ -45,7 +46,7 @@ void run_general_trees(const general::Dataset& ds, const general::Criterion& cri
     // entropy candidate screening (skipped above 4M, where it costs more
     // memory than it saves).
     std::vector<double> xlogx;
-    if (ds.criterion == general::kEntropy) {
+    if (ds.criterion == general::kEntropy && !ds.random_splitter) {
         double max_total = wp.bootstrap ? double(wp.n_boot) : double(wp.n);
         if (!wp.bootstrap && wp.sw) {
             max_total = 0.;
@@ -79,7 +80,8 @@ void run_general_trees(const general::Dataset& ds, const general::Criterion& cri
         params.legacy_splitter = gf.legacy_splitter;
         params.faithful = gf.faithful;
         general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
-        builder.build(ws->weights.data(), derive_splitter_seed(tseed), trees[ti]);
+        const unsigned seed = gf.seed_is_splitter ? tseed : derive_splitter_seed(tseed);
+        builder.build(ws->weights.data(), seed, trees[ti]);
         pool.put(std::move(ws));
     });
 }
@@ -709,7 +711,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
 
 
 // ---------------------------------------------------------------------------
-// General entry point: entropy, missing values, sparse CSC and multi-output.
+// General entry point: random thresholds, entropy, missing values, sparse CSC and multi-output.
 // ---------------------------------------------------------------------------
 
 PyObject* fit_forest_general(PyObject*, PyObject* args) {
@@ -719,12 +721,14 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
     int legacy_splitter = 0, scaled_f32 = 0;
     int faithful = 0, draw_by_weight = 1;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pipp", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    int random_splitter = 0, legacy_random_constant = 0, seed_is_splitter = 0;
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pippppp", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
-                          &n_threads, &legacy_splitter, &faithful, &draw_by_weight, &scaled_f32)) {
+                          &n_threads, &legacy_splitter, &faithful, &draw_by_weight, &scaled_f32,
+                          &random_splitter, &legacy_random_constant, &seed_is_splitter)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -773,6 +777,9 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     ds.outputs = outputs;
     ds.criterion = criterion;
     ds.sparse = sparse;
+    ds.random_splitter = random_splitter != 0;
+    ds.legacy_random_constant = legacy_random_constant != 0;
+    FastU8CpuDataset byte_data;
     std::vector<general::GenTree> trees(static_cast<std::size_t>(n_estimators));
     std::exception_ptr error;
 
@@ -811,7 +818,12 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
                     if (!std::isfinite(ds.sp_data[k])) throw InputError("Input X contains NaN or infinity.");
                 }
             }
-            general::build_sparse(ds, workers);
+            // Random splits extract the node's CSC entries in sample order.
+            if (!ds.random_splitter) general::build_sparse(ds, workers);
+        } else if (ds.random_splitter && !has_sw && !balanced_subsample && faithful == 0 &&
+                   outputs == 1 && n_rows >= 64 && n_rows <= 65535 && n_features <= 2048 &&
+                   byte_data.build(x.data<const float>(), n_rows, n_features, workers)) {
+            ds.bins = byte_data.view(n_rows, n_features, ds.kt);
         } else {
             general::build_dense(ds, x.data<const float>(), workers);
         }
@@ -860,6 +872,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         gf.min_decrease = min_decrease;
         gf.legacy_splitter = legacy_splitter != 0;
         gf.faithful = faithful;
+        gf.seed_is_splitter = seed_is_splitter != 0;
         run_general_trees(ds, crit, wp, gf, seeds.data<const std::int32_t>(), n_estimators, workers, trees);
     } catch (...) {
         error = std::current_exception();
@@ -2402,7 +2415,7 @@ PyMethodDef methods[] = {
     {"predict_forest", predict_forest, METH_VARARGS,
      "Validate coordinates and traverse all trees for predict, predict_proba, or apply."},
     {"fit_forest_general", fit_forest_general, METH_VARARGS,
-     "Build exact CART trees with entropy, missing values, sparse CSC input or multi-output targets."},
+     "Build best- or random-split trees with dense or sparse inputs and one or more outputs."},
     {"predict_forest_csr", predict_forest_csr, METH_VARARGS,
      "Traverse all trees for sparse CSR queries."},
     {"forest_plan_info", forest_plan_info, METH_VARARGS,

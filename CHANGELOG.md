@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- [`mlxlearn.ensemble.ExtraTreesClassifier`](README.md#extremely-randomized-trees)
+  draws random split thresholds and uses the full sample by default. It shares
+  the native forest builder, pruning, bootstrap and out-of-bag scoring,
+  warm starts, and CPU and Metal prediction with `RandomForestClassifier`.
+  Training runs on the CPU. Both classifiers support Gini, entropy and
+  log loss, dense input with missing values, sparse input and multiple outputs.
 - `mlxlearn.ensemble.RandomForestClassifier` trains with `criterion="entropy"`
   and `"log_loss"`, missing values encoded as NaN, SciPy sparse inputs and
   multi-output targets. These fits use a multithreaded native port of

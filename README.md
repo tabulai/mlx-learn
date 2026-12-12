@@ -54,13 +54,14 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
 | `mlxlearn.ensemble.RandomForestClassifier` | unreleased; exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
+| `mlxlearn.ensemble.ExtraTreesClassifier` | unreleased, randomized thresholds with multithreaded CPU training and automatic CPU or Metal prediction |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
-| other tree ensembles (`RandomForestRegressor`, `ExtraTrees*`) | out of scope |
+| `RandomForestRegressor`, `ExtraTreesRegressor` | out of scope |
 
 ## Decision tree classification
 
@@ -390,6 +391,42 @@ child most rows take right after its parent.
 Reproduce with `python -m benchmarks.random_forest_general --repeats 5 --output results.json`.
 [Raw M4 Max JSON](benchmarks/results/random-forest-general-m4-max-2026-12-10.json) ·
 [deep-tree speedups](docs/random-forest-deep-trees-2026-12-10.md).
+
+## Extremely randomized trees
+
+```python
+from mlxlearn.ensemble import ExtraTreesClassifier
+
+forest = ExtraTreesClassifier(n_estimators=100, random_state=42)
+forest.fit(X_train, y_train)
+labels = forest.predict(X_test)
+probabilities = forest.predict_proba(X_test)
+```
+
+Each tree uses the full training set by default. At each node, the splitter
+draws a threshold for each sampled nonconstant feature and keeps the best
+valid split. Set `bootstrap=True` to sample rows with replacement or use
+out-of-bag scoring. Both classifiers share [forest options and prediction
+kernels](docs/support_matrix.md#random-forests). ExtraTrees trains on the
+CPU and can use Metal for large dense prediction batches in automatic mode.
+
+**MNIST, 100 trees on an Apple M4 Max.** Automatic mode matched every
+scikit-learn 1.9.1 label on the 10,000 test images at each depth. Times
+are medians of five fits on 60,000 images and nine warm predictions, in
+milliseconds. The scikit-learn baseline used all 16 cores.
+
+| Depth | Accuracy | Fit mlx-learn / sklearn | Fit speedup | Predict mlx-learn / sklearn | Predict speedup |
+|---|---:|---:|---:|---:|---:|
+| 8 | 92.18% | 194.8 / 779.5 | 4.00× | 1.13 / 15.46 | 13.66× |
+| 12 | 95.51% | 406.4 / 994.2 | 2.45× | 2.22 / 17.79 | 8.02× |
+| Unlimited | 97.23% | 758.8 / 1,403.6 | 1.85× | 2.84 / 30.32 | 10.67× |
+
+Prediction used the CPU at depth 8 and Metal at the two deeper settings.
+[Raw timings and accuracy](benchmarks/results/extra-trees-mnist-m4-max-2026-12-12.json)
+
+```sh
+python -m benchmarks.random_forest_mnist --estimator extra-trees --repeats 5 --predict-repeats 9
+```
 
 ## Recent benchmark highlights
 

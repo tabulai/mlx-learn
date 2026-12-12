@@ -72,6 +72,7 @@ The latest release benchmarks use MLX 0.32.4.
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 | `ensemble.RandomForestClassifier` | unreleased | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesClassifier` | unreleased | randomized splits on CPU, automatic Metal prediction, same criteria and inputs as random forests | `max_leaf_nodes`, `monotonic_cst`, explicit GPU training |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -146,15 +147,25 @@ are unsupported.
 
 ### Random forests
 
-`RandomForestClassifier` is available directly from `mlxlearn.ensemble`.
-It supports Gini, entropy and log loss, dense input with NaN, finite SciPy
+`RandomForestClassifier` and `ExtraTreesClassifier` are available directly
+from `mlxlearn.ensemble`. Both support Gini, entropy and log loss, dense input with NaN, finite SciPy
 sparse input and multi-output targets. Training options include sample and
 class weights, `"balanced_subsample"`, bootstrap sampling with `max_samples`,
 sample and weight limits, `min_impurity_decrease`, `ccp_alpha` and
 `warm_start`. Weights must be nonnegative with a finite positive total.
 `max_leaf_nodes` and `monotonic_cst` are unsupported.
 
-| Fit | Engine |
+`ExtraTreesClassifier` draws one threshold uniformly over the observed
+range of each sampled nonconstant feature. If a candidate has missing
+values, one random draw sends all of them to the same child. The best
+valid candidate wins. Each tree uses all rows by default. Set
+`bootstrap=True` to use `max_samples` or `oob_score`. Random split training
+uses the multithreaded CPU builder. With `device="auto"`, eligible dense
+predictions can use Metal. Explicit `device="gpu"` training raises
+`UnsupportedInputError`. Without the native forest extension, the NumPy
+implementation supports finite, dense, single-output Gini fits.
+
+| RandomForestClassifier fit | Engine |
 |---|---|
 | Dense, finite, single-output Gini with unit weights or bootstrap counts | NEON CPU histograms or a hybrid Metal and CPU builder with `device="gpu"` or above the automatic crossover. |
 | Entropy or log loss, missing values, sparse input or multi-output targets | Multithreaded native CPU splitter. Explicit `device="gpu"` raises `UnsupportedInputError`. |
@@ -192,8 +203,11 @@ row by its draw count. Versions 1.7 and 1.8 draw uniformly and multiply each
 row's weight by its draw count. Fractional tree weights can make the order
 of addition decide a split. Both dense and sparse fits preserve the sample
 order of the installed splitter and accumulate node weights separately from
-class counts. For missing values the implementation uses the fixes from 1.8,
-so results with NaN can differ from scikit-learn 1.7.
+class counts. Both classifiers use the corrected final partition from 1.8,
+so results with NaN can differ from scikit-learn 1.7. The native builder
+checks each column for missing values, including when several columns
+contain a NaN in the same row. Earlier scikit-learn versions can miss some
+of these columns.
 
 The forest maps predictions to the original labels. Member trees expose
 encoded class indices. Warm starts require the same features in the same
@@ -207,7 +221,7 @@ A failed fit preserves the previous fitted model. Setting `n_jobs=0` raises
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
 | `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
-| Other tree ensembles (`RandomForestRegressor`, `ExtraTrees*`) | Out of scope. |
+| `RandomForestRegressor`, `ExtraTreesRegressor` | Out of scope. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
 
 ## Array boundary

@@ -26,7 +26,7 @@ import pytest
 from sklearn.utils.estimator_checks import check_estimator
 
 from mlxlearn.decomposition import PCA
-from mlxlearn.ensemble import RandomForestClassifier
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
@@ -86,6 +86,7 @@ LAYER1 = [
     SVC,
     DecisionTreeClassifier,
     RandomForestClassifier,
+    ExtraTreesClassifier,
 ]
 LAYER2 = [
     patched.NearestNeighbors,

@@ -1,6 +1,8 @@
-"""Benchmark RandomForestClassifier on MNIST (mnist_784) against scikit-learn.
+"""Benchmark RandomForestClassifier or ExtraTreesClassifier on MNIST against scikit-learn.
 
 Run on an idle machine with `python -m benchmarks.random_forest_mnist`.
+Add `--estimator extra-trees` to benchmark randomized splits on CPU with
+automatic or CPU-only inference.
 Uses the standard 60,000 train / 10,000 test float32 split matching
 `benchmarks/decision_tree_mnist.py`.
 """
@@ -15,12 +17,17 @@ from time import perf_counter_ns
 
 import numpy as np
 from sklearn.datasets import fetch_openml
+from sklearn.ensemble import ExtraTreesClassifier as SklearnET
 from sklearn.ensemble import RandomForestClassifier as SklearnRF
 
 from benchmarks._harness import environment
 
 DEFAULT_DEPTHS = ("8", "12", "none")
 DEVICES = ("auto", "cpu", "gpu")
+ESTIMATORS = {
+    "random-forest": (SklearnRF, DEVICES),
+    "extra-trees": (SklearnET, ("auto", "cpu")),
+}
 
 
 def _parse_depth(raw: str) -> int | None:
@@ -70,10 +77,13 @@ def run_depth(
     repeats: int,
     predict_repeats: int,
     include_sk1: bool,
+    *,
+    estimator: str = "random-forest",
 ):
-    from mlxlearn import config_context, get_last_backend_event
-    from mlxlearn.ensemble import RandomForestClassifier
+    from mlxlearn import config_context, ensemble, get_last_backend_event
 
+    reference, devices = ESTIMATORS[estimator]
+    classifier = getattr(ensemble, reference.__name__)
     base_params = {
         "n_estimators": n_estimators,
         "max_depth": max_depth,
@@ -93,11 +103,11 @@ def run_depth(
     for name, params in sk_variants:
         # 1 warmup + measured repeats (for sk-1 use 1 repeat to keep wall time reasonable)
         n_rep = repeats if name == "sk-all" else 1
-        sk_model = SklearnRF(**params).fit(X_train, y_train)
+        sk_model = reference(**params).fit(X_train, y_train)
         times = []
         for _ in range(n_rep):
             t0 = perf_counter_ns()
-            sk_model = SklearnRF(**params).fit(X_train, y_train)
+            sk_model = reference(**params).fit(X_train, y_train)
             times.append((perf_counter_ns() - t0) / 1e6)
         fit_samples[name] = times
         p_ms, prb_ms, pred, proba = _time_inference(
@@ -115,15 +125,15 @@ def run_depth(
     ref_pred = preds["sk-all"]
     ref_proba = probas["sk-all"]
 
-    for dev in DEVICES:
+    for dev in devices:
         name = f"mlx-{dev}"
         with config_context(device=dev):
-            model = RandomForestClassifier(**base_params).fit(X_train, y_train)
+            model = classifier(**base_params).fit(X_train, y_train)
             times = []
             fit_event = None
             for _ in range(repeats):
                 t0 = perf_counter_ns()
-                model = RandomForestClassifier(**base_params).fit(X_train, y_train)
+                model = classifier(**base_params).fit(X_train, y_train)
                 times.append((perf_counter_ns() - t0) / 1e6)
                 fit_event = get_last_backend_event()
             p_ms, prb_ms, pred, proba = _time_inference(
@@ -161,6 +171,10 @@ def run_depth(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--estimator", choices=ESTIMATORS, default="random-forest",
+        help="Choose a forest (default: random-forest). Extra trees use CPU training.",
+    )
     parser.add_argument("--depth", action="append", help="Repeat for depths, e.g. --depth 8 --depth none")
     parser.add_argument("--n-estimators", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
@@ -170,12 +184,17 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
+    reference, devices = ESTIMATORS[args.estimator]
     depths = [_parse_depth(d) for d in (args.depth or DEFAULT_DEPTHS)]
+    if args.estimator != "random-forest":
+        print(reference.__name__, flush=True)
     print("Loading MNIST (60,000 train / 10,000 test x 784)...", flush=True)
     X_train, X_test, y_train, y_test = load_mnist()
 
+    variants = [f"mlx-{dev}" for dev in devices]
+    fit_columns = " ".join(f"{name:>8s}" for name in variants)
     hdr = (
-        f"{'depth':6s} | {'mlx-auto':>8s} {'mlx-cpu':>8s} {'mlx-gpu':>8s} {'sk-all':>8s} {'sk-1':>9s} "
+        f"{'depth':6s} | {fit_columns} {'sk-all':>8s} {'sk-1':>9s} "
         f"| {'fit/all':>7s} {'fit/1':>7s} | {'pred_mx':>7s} {'pred_sk':>7s} {'prd/sk':>6s} "
         f"| {'acc':>6s} {'pdiff':>7s}"
     )
@@ -195,6 +214,7 @@ def main():
             args.repeats,
             args.predict_repeats,
             not args.skip_sk1,
+            estimator=args.estimator,
         )
         results.append(res)
         fm = res["fit_median_ms"]
@@ -203,8 +223,9 @@ def main():
         sk1_f = fm.get("sk-1", float("nan"))
         sk_p = min(pm["sk-all"], pm["sk-1"]) if "sk-1" in pm else pm["sk-all"]
         d_str = "none" if d is None else str(d)
+        fit_values = " ".join(f"{fm[name]:7.1f}m" for name in variants)
         print(
-            f"{d_str:6s} | {fm['mlx-auto']:7.1f}m {fm['mlx-cpu']:7.1f}m {fm['mlx-gpu']:7.1f}m "
+            f"{d_str:6s} | {fit_values} "
             f"{fm['sk-all']:7.1f}m {sk1_f:8.1f}m | {fm['sk-all']/fm['mlx-auto']:6.2f}x "
             f"{sk1_f/fm['mlx-auto']:6.1f}x | {pm['mlx-auto']:6.2f}m {sk_p:6.2f}m {sk_p/pm['mlx-auto']:5.2f}x "
             f"| {q['test_accuracy']*100:5.2f}% {q['max_proba_diff']:.1e}",
@@ -213,6 +234,8 @@ def main():
 
     if args.output:
         report = {"environment": environment(), "results": results}
+        if args.estimator != "random-forest":
+            report["estimator"] = reference.__name__
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return 0

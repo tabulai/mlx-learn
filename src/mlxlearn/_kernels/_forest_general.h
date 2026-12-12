@@ -1,14 +1,14 @@
 // Exact CART forest training for the cases the specialized Gini engines do not
-// cover: the entropy (log_loss) criterion, missing values, sparse CSC features
-// and multi-output targets.
+// cover: random thresholds, the entropy (log_loss) criterion, missing values,
+// sparse CSC features and multi-output targets.
 //
 // Adapted from scikit-learn's splitter, partitioners, criterion and sorting.
 // Authors: The scikit-learn developers
 // SPDX-License-Identifier: BSD-3-Clause
 // See THIRD_PARTY_NOTICES.md for the sources and local adaptations.
 //
-// The builder follows scikit-learn 1.9's DepthFirstTreeBuilder, BestSplitter
-// (dense and sparse partitioners) and ClassificationCriterion:
+// The builder follows scikit-learn's DepthFirstTreeBuilder, BestSplitter,
+// RandomSplitter (dense and sparse partitioners) and ClassificationCriterion:
 //   - the same xorshift feature draws, constant-feature bookkeeping and DFS order;
 //   - the same candidate positions (runs merged within FEATURE_THRESHOLD), the
 //     same two missing-value search passes, and the same evaluation order, so a
@@ -28,7 +28,7 @@
 // per-node histograms for features with at most 256 distinct values, LSD radix
 // sorts for continuous features, and nonzero-only extraction for sparse columns.
 #pragma once
-#include "_forest_builder.h"
+#include "_forest_fast_cpu.h"
 
 #pragma GCC visibility push(hidden)
 namespace mlx_forest {
@@ -52,6 +52,11 @@ struct Dataset {
     int kt = 0;      // total classes over all outputs
     int max_k = 0;
     int criterion = kGini;
+    bool random_splitter = false;
+    bool legacy_random_constant = false;  // sklearn 1.7 random splitter
+    float tolerance() const noexcept {
+        return random_splitter && legacy_random_constant ? 0.f : feature_tolerance;
+    }
     std::vector<int> k_of;
     std::vector<int> k_off;
     std::vector<std::int32_t> lab;  // n * outputs flat class indices (k_off[o] + code)
@@ -59,6 +64,7 @@ struct Dataset {
     bool sparse = false;
     // Dense: column-major copy of X.
     RawVector<float> colx;
+    FastDsView bins;  // exact byte bins for unweighted, single-output random splits
     // Sparse: CSC with sorted indices, borrowed from the caller.
     const float* sp_data = nullptr;
     const std::int32_t* sp_idx = nullptr;
@@ -130,7 +136,7 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
     ds.constant.assign(std::size_t(d), 0u);
     ds.n_codes.assign(std::size_t(d), 0);
     ds.code_off.assign(std::size_t(d), kNotCoded);
-    ds.code_vals.assign(std::size_t(d) * 256u, 0.f);
+    if (!ds.random_splitter) ds.code_vals.assign(std::size_t(d) * 256u, 0.f);
     parallel_for(std::size_t(d), workers, double(n) * double(d) * 4., [&](std::size_t f) {
         const float* c = colx + f * std::size_t(n);
         bool nan = false;
@@ -143,12 +149,13 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
             hi = std::max(hi, v);
         }
         ds.has_nan[f] = nan ? 1u : 0u;
-        ds.constant[f] = (!nan && hi <= lo + feature_tolerance) ? 1u : 0u;
-        if (!ds.constant[f] && hi >= lo) {
+        ds.constant[f] = (!nan && hi <= lo + ds.tolerance()) ? 1u : 0u;
+        if (!ds.random_splitter && !ds.constant[f] && hi >= lo) {
             ds.n_codes[f] = collect_codes(c, n, nan, ds.code_vals.data() + f * 256u);
         }
     });
     for (int f = 0; f < d; ++f) ds.any_nan = ds.any_nan || ds.has_nan[std::size_t(f)] != 0;
+    if (ds.random_splitter) return;
     std::size_t total = 0;
     for (int f = 0; f < d; ++f) {
         if (ds.n_codes[std::size_t(f)] > 0) {
@@ -346,6 +353,7 @@ struct Best {
     bool missing_left = false;
     int n_left = 0;
     int n_missing = 0;
+    bool partitioned = false;  // The final random candidate can already be in place.
 };
 
 struct GenTree {
@@ -370,6 +378,7 @@ struct Workspace {
     RawVector<VItem> list_item;
     std::uint32_t epoch = 0;
     std::vector<float> vals;
+    RawVector<std::uint8_t> byte_vals;
     std::vector<double> l, t, m, z, hist, hist_w, child;
     std::vector<std::int32_t> hist_n, boot, ties;
     std::vector<double> weights;
@@ -671,6 +680,14 @@ public:
         // Fractional weights round, so sums must follow scikit-learn's sample
         // order, including the version-specific handling of missing values.
         faithful_ = p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15);
+        if (ds_.random_splitter) {
+            // The sparse extractor swaps rows in place. The legacy dense NaN
+            // range scan also depends on the order left by previous candidates.
+            faithful_ = faithful_ || ds_.sparse || (ds_.any_nan && p_.legacy_splitter);
+            if (ds_.bins.qcol) ws_.byte_vals.resize(std::size_t(n));
+            else if (!ds_.sparse) ws_.vals.resize(std::size_t(n));
+            screen_ = false;
+        }
         if (faithful_) screen_ = false;
 
         out.nodes.clear();
@@ -746,13 +763,15 @@ public:
                         wl = partition_legacy_missing(src, m, best, wt, cl);
                     } else {
                         const Sample* part = src;
-                        if (faithful_ && ds_.sparse) {
-                            partition_sparse_ordered(src, m, fr.begin, best);
-                        } else if (faithful_) {
-                            partition_inplace(src, m, best);
-                        } else {
+                        if (!faithful_) {
                             partition(fr, best);
                             part = ws_.bank[(fr.depth + 1) & 1].data() + fr.begin;
+                        } else if (!best.partitioned) {
+                            if (ds_.sparse) {
+                                partition_sparse_ordered(src, m, fr.begin, best);
+                            } else if (partition_inplace(src, m, best) != best.n_left) {
+                                throw std::runtime_error("forest split partition mismatch");
+                            }
                         }
                         int pos = 0;
                         update_faithful(part, m, pos, best.n_left, cl, wl, wt);
@@ -900,15 +919,19 @@ private:
         wl += w;
     }
 
-    inline std::int64_t rand_int(std::int64_t low, std::int64_t high) noexcept {
+    inline std::uint32_t draw() noexcept {
         if (seed_ == 0u) seed_ = 1u;
         seed_ ^= seed_ << 13;
         seed_ ^= seed_ >> 17;
         seed_ ^= seed_ << 5;
-        return low + std::int64_t(seed_ & 0x7fffffffu) % (high - low);
+        return seed_ & 0x7fffffffu;
     }
 
-    // sklearn's node_split_best feature loop. Returns n_total_constants.
+    inline std::int64_t rand_int(std::int64_t low, std::int64_t high) noexcept {
+        return low + std::int64_t(draw()) % (high - low);
+    }
+
+    // Both splitters use the same feature permutation and constant bookkeeping.
     int split_node(Sample* src, int m, double wt, int n_known, int begin, Best& best) {
         set_margin(wt);
         if (ds_.sparse) {
@@ -920,6 +943,7 @@ private:
         int f_i = ds_.d;
         int n_visited = 0, n_found = 0, n_drawn = 0;
         int n_total = n_known;
+        int last_feature = -1;
         while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
             ++n_visited;
             int f_j = int(rand_int(n_drawn, f_i - n_found));
@@ -930,7 +954,11 @@ private:
             }
             f_j += n_found;
             const int f = features[f_j];
-            if (!evaluate(f, src, m, wt, begin, best)) {
+            last_feature = f;
+            const bool varies = ds_.random_splitter
+                ? evaluate_random(f, src, m, wt, begin, best)
+                : evaluate(f, src, m, wt, begin, best);
+            if (!varies) {
                 std::swap(features[f_j], features[n_total]);
                 ++n_found;
                 ++n_total;
@@ -939,6 +967,7 @@ private:
             --f_i;
             std::swap(features[f_i], features[f_j]);
         }
+        best.partitioned = ds_.random_splitter && faithful_ && last_feature == best.feature;
         std::memcpy(features, constants, sizeof(std::int32_t) * std::size_t(n_known));
         std::memcpy(constants + n_known, features + n_known, sizeof(std::int32_t) * std::size_t(n_found));
         return n_total;
@@ -952,6 +981,140 @@ private:
             for (int o = 0; o < ds_.outputs; ++o) l[yl[o]] += s.w;
         }
         wl += s.w;
+    }
+
+    double random_threshold(double lo, double hi) noexcept {
+        // Preserve sklearn's rand_uniform operation order and endpoint rule.
+        const double t = (hi - lo) * double(draw()) / 2147483647. + lo;
+        return t == hi ? lo : t;
+    }
+
+    // Reuse the forest's exact byte bins on images and other integer inputs.
+    // The threshold is uniform in the original feature range, not in bin
+    // indices. Subtract the right child's counts to skip zero-valued pixels.
+    bool evaluate_random_bins(int f, const Sample* s, int m, double wt, Best& best) {
+        if (ds_.bins.kind[f] == 0) return false;
+        const auto* col = ds_.bins.col_q(f);
+        const float* levels = ds_.bins.bmin + std::size_t(f) * 256;
+        auto* values = ws_.byte_vals.data();
+        std::uint8_t lo = 255, hi = 0;
+        for (int i = 0; i < m; ++i) {
+            const auto v = col[s[i].row];
+            values[i] = v;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        if (lo == hi) return false;
+        const double threshold = random_threshold(levels[lo], levels[hi]);
+        const int cut = int(std::upper_bound(levels + lo, levels + hi, threshold) - levels);
+        std::copy(ws_.t.begin(), ws_.t.end(), ws_.l.begin());
+        double* l = ws_.l.data();
+        int nl = m;
+        double wl = wt;
+        for (int i = 0; i < m; ++i) {
+            if (values[i] >= cut) {
+                --nl;
+                l[s[i].y] -= s[i].w;
+                wl -= s[i].w;
+            }
+        }
+        if (nl < p_.min_leaf || m - nl < p_.min_leaf) return true;
+        score_random(f, threshold, m, nl, 0, false, wl, wt, best);
+        return true;
+    }
+
+    void score_random(int f, double threshold, int m, int nl, int nm, bool ml,
+                      double wl, double wt, Best& best) {
+        if (wl < p_.min_weight_leaf || wt - wl < p_.min_weight_leaf) return;
+        const double score = crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wt - wl);
+        if (score > best.proxy) best = {score, f, threshold, nm ? ml : nl > m - nl, nl, nm};
+    }
+
+    // ExtraTrees draws one threshold per nonconstant feature, interleaving
+    // those draws with the feature draws. A rejected split still consumes
+    // its draws and, when weights can round, changes the sample order.
+    bool evaluate_random(int f, Sample* s, int m, double wt, int begin, Best& best) {
+        if (ds_.bins.qcol) return evaluate_random_bins(f, s, m, wt, best);
+        float lo = std::numeric_limits<float>::infinity(), hi = -lo;
+        int nm = 0, neg = 0, pos = 0;
+        if (ds_.sparse) {
+            std::tie(neg, pos) = extract_sparse_ordered(f, s, m, begin);
+            if (neg < pos) lo = hi = 0.f;  // implicit zeros
+            for (int i = 0; i < neg; ++i) {
+                lo = std::min(lo, ws_.items[i].v);
+                hi = std::max(hi, ws_.items[i].v);
+            }
+            for (int i = pos; i < m; ++i) {
+                lo = std::min(lo, ws_.items[i].v);
+                hi = std::max(hi, ws_.items[i].v);
+            }
+        } else {
+            if (ds_.constant[f]) return false;
+            const float* col = ds_.col(f);
+            if (p_.legacy_splitter && ds_.has_nan[f]) {
+                // In 1.7/1.8 columns containing NaNs use a separate scan:
+                // move missing rows to the end and update at most one bound
+                // per sample. The order matters even in a child with no NaNs.
+                int i = 0, end = m - 1;
+                while (i <= end) {
+                    if (std::isnan(col[s[end].row])) { --end; continue; }
+                    if (std::isnan(col[s[i].row])) std::swap(s[i], s[end--]);
+                    const float v = col[s[i++].row];
+                    if (v < lo) lo = v;
+                    else if (v > hi) hi = v;
+                }
+                nm = m - i;
+            } else {
+                float* values = ws_.vals.data();
+                for (int i = 0; i < m; ++i) {
+                    const float v = col[s[i].row];
+                    values[i] = v;
+                    nm += std::isnan(v);
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
+            }
+        }
+        if (nm == m || ((nm == 0 || ds_.legacy_random_constant) && hi <= lo + ds_.tolerance()))
+            return false;
+
+        const double threshold = random_threshold(lo, hi);
+        const bool ml = nm != 0 && rand_int(0, 2) != 0;
+        const bool legacy_missing = p_.legacy_splitter && nm != 0;
+        std::fill(ws_.l.begin(), ws_.l.end(), 0.);
+        double* l = ws_.l.data();
+        double wl = 0.;
+        int nl = 0;
+        if (!faithful_) {
+            // With exact integer sums, score the candidate directly from the
+            // gathered values. Only the winner needs to partition samples.
+            const float* values = ws_.vals.data();
+            for (int i = 0; i < m; ++i) {
+                const float v = values[i];
+                if (double(v) <= threshold || (ml && std::isnan(v))) {
+                    ++nl;
+                    add_sample(s[i], l, wl);
+                }
+            }
+        } else if (ds_.sparse) {
+            nl = partition_sparse_range(s, m, begin, neg, pos, threshold);
+        } else {
+            Best candidate;
+            candidate.feature = f;
+            candidate.threshold = threshold;
+            candidate.missing_left = ml;
+            nl = partition_inplace(s, legacy_missing ? m - nm : m, candidate);
+            if (legacy_missing && ml) nl += nm;
+        }
+        if (nl < p_.min_leaf || m - nl < p_.min_leaf) return true;
+        if (legacy_missing) {
+            wl = legacy_left_weight(s, m - nm, m, nl - (ml ? nm : 0), ml, wt, l);
+        } else if (faithful_) {
+            int prev = 0;
+            update_faithful(s, m, prev, nl, l, wl, wt);
+        }
+        score_random(f, threshold, m, nl, nm, ml, wl, wt, best);
+        return true;
     }
 
     inline void consider(int f, double v0, double v1, bool inf_threshold, bool pass_left, int nl, int nm,
@@ -1439,18 +1602,23 @@ private:
         return true;
     }
 
-    void partition_sparse_ordered(Sample* s, int m, int begin, const Best& best) {
-        const auto [neg, pos] = extract_sparse_ordered(best.feature, s, m, begin);
-        int i = best.threshold < 0. ? 0 : pos;
-        int end = best.threshold < 0. ? neg : (best.threshold > 0. ? m : pos);
+    int partition_sparse_range(Sample* s, int m, int begin, int neg, int pos, double threshold) {
+        int i = threshold < 0. ? 0 : pos;
+        int end = threshold < 0. ? neg : (threshold > 0. ? m : pos);
         while (i < end) {
-            if (double(ws_.items[i].v) <= best.threshold) ++i;
+            if (double(ws_.items[i].v) <= threshold) ++i;
             else {
                 std::swap(ws_.items[i], ws_.items[--end]);
                 swap_sparse(s, begin, i, end);
             }
         }
-        if (i != best.n_left) throw std::runtime_error("random forest sparse split partition mismatch");
+        return i;
+    }
+
+    void partition_sparse_ordered(Sample* s, int m, int begin, const Best& best) {
+        const auto [neg, pos] = extract_sparse_ordered(best.feature, s, m, begin);
+        if (partition_sparse_range(s, m, begin, neg, pos, best.threshold) != best.n_left)
+            throw std::runtime_error("forest sparse split partition mismatch");
     }
 
     // Before 1.9 both searches left the missing block at the end. Its
@@ -1485,26 +1653,33 @@ private:
         missing_only_last(f, m, nm, wm, wt, best);
     }
 
+    double legacy_left_weight(const Sample* s, int nn, int m, int split, bool missing_left,
+                              double wt, double* cl) {
+        const double wm = sum_missing(s, nn, m);
+        if (missing_left) std::copy(ws_.m.begin(), ws_.m.end(), cl);
+        double wl = missing_left ? wm : 0.;
+        int pos = 0;
+        update_faithful(s, nn, pos, split, cl, wl, wt, missing_left ? nullptr : &wm);
+        return wl;
+    }
+
     // Recompute impurity with the missing rows still at the end, then move
     // them into the left child if needed. These swaps set the child row order.
     double partition_legacy_missing(Sample* s, int m, const Best& best, double wt, double* cl) {
         const float* col = ds_.col(best.feature);
         const int nn = m - best.n_missing;
         int end = m - 1, right = nn - 1, i = 0;
-        while (i <= right) {
+        const int split = best.n_left - (best.missing_left ? best.n_missing : 0);
+        if (best.partitioned) i = split;
+        while (!best.partitioned && i <= right) {
             while (end >= i && std::isnan(col[s[end].row])) --end;
             if (end < i) throw std::runtime_error("random forest missing sample count mismatch");
             if (std::isnan(col[s[i].row])) std::swap(s[i], s[end--]);
             if (double(col[s[i].row]) <= best.threshold) ++i;
             else std::swap(s[i], s[right--]);
         }
-        const int split = best.n_left - (best.missing_left ? best.n_missing : 0);
         if (i != split) throw std::runtime_error("random forest split partition mismatch");
-        const double wm = sum_missing(s, nn, m);
-        if (best.missing_left) std::copy(ws_.m.begin(), ws_.m.end(), cl);
-        double wl = best.missing_left ? wm : 0.;
-        int pos = 0;
-        update_faithful(s, nn, pos, split, cl, wl, wt, best.missing_left ? nullptr : &wm);
+        const double wl = legacy_left_weight(s, nn, m, split, best.missing_left, wt, cl);
         if (best.missing_left) {
             for (int j = 0; j < best.n_missing; ++j) std::swap(s[split + j], s[m - 1 - j]);
         }
@@ -1597,7 +1772,7 @@ private:
     }
 
     // partition_samples_final: in-place swaps from both ends of the node.
-    void partition_inplace(Sample* s, int m, const Best& best) {
+    int partition_inplace(Sample* s, int m, const Best& best) {
         const float* __restrict col = ds_.col(best.feature);
         const double thr = best.threshold;
         const bool ml = best.missing_left;
@@ -1612,7 +1787,7 @@ private:
                 std::swap(s[ps], s[pe]);
             }
         }
-        if (ps != best.n_left) throw std::runtime_error("random forest split partition mismatch");
+        return ps;
     }
 
     // Stable partition of the node into the other bank by the chosen split.
@@ -1637,6 +1812,12 @@ private:
                 dst[at] = src[i];
                 slot[src[i].row] = fr.begin + at;
             }
+        } else if (ds_.bins.qcol) {
+            const auto* col = ds_.bins.col_q(f);
+            const float* levels = ds_.bins.bmin + std::size_t(f) * 256;
+            int ri = best.n_left;
+            for (int i = 0; i < m; ++i)
+                dst[levels[col[src[i].row]] <= thr ? nl++ : ri++] = src[i];
         } else {
             const float* __restrict col = ds_.col(f);
             const bool ml = best.missing_left;
