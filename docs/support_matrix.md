@@ -71,6 +71,8 @@ The latest release benchmarks use MLX 0.32.4.
 | `linear_model.Lasso`, `linear_model.ElasticNet` | 0.1.9 | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
+| `ensemble.RandomForestClassifier` | unreleased | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesClassifier` | unreleased | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -143,13 +145,101 @@ subsampling, best-first growth with `max_leaf_nodes`, and monotonic constraints
 are unsupported.
 [Apple M5 Ultra measurements](../README.md#decision-tree-classification)
 
+### Random forests
+
+`RandomForestClassifier` and `ExtraTreesClassifier` are available directly
+from `mlxlearn.ensemble`. Both support Gini, entropy and log loss, dense input with NaN, finite SciPy
+sparse input and multi-output targets. Training options include sample and
+class weights, `"balanced_subsample"`, bootstrap sampling with `max_samples`,
+sample and weight limits, `min_impurity_decrease`, `ccp_alpha` and
+`warm_start`. Weights must be nonnegative with a finite positive total.
+`max_leaf_nodes` and `monotonic_cst` are unsupported.
+
+`ExtraTreesClassifier` draws one threshold uniformly over the observed
+range of each sampled nonconstant feature. If a candidate has missing
+values, one random draw sends all of them to the same child. The best
+valid candidate wins. Each tree uses all rows by default. Set
+`bootstrap=True` to use `max_samples` or `oob_score`.
+
+| ExtraTreesClassifier fit | Engine |
+|---|---|
+| Dense, single-output Gini with integer features in [0, 255] and the limits below | Compact CPU builder or hybrid Metal and CPU training in automatic mode. Explicit `device="gpu"` starts trees on Metal and can finish deep trees on CPU. |
+| Other supported inputs, including continuous features, larger row counts, weights, missing values, sparse input, entropy and multi-output targets | Multithreaded native CPU splitter. Explicit `device="gpu"` raises `UnsupportedInputError`. |
+
+The compact ExtraTrees builder accepts 64–65,535 rows, up to 2,048 features
+and 2–12 classes. It supports unit weights or bootstrap counts with up to
+65,535 draws and a maximum multiplicity of 255. Leave sample and class
+weights unset, use a minimum leaf size of one and keep
+`min_weight_fraction_leaf` and `min_impurity_decrease` at zero.
+Metal also limits rows times trees per fit to 32 million. Automatic mode
+considers hybrid training at 8,000 rows and 16 new trees once the Metal
+pipelines are ready. A cold fit can prepare Metal while training on CPU.
+Without the native CPU extension, the NumPy implementation supports finite,
+dense, single-output Gini fits.
+
+| RandomForestClassifier fit | Engine |
+|---|---|
+| Dense, finite, single-output Gini with unit weights or bootstrap counts | NEON CPU histograms or a hybrid Metal and CPU builder with `device="gpu"` or above the automatic crossover. |
+| Entropy or log loss, missing values, sparse input or multi-output targets | Multithreaded native CPU splitter. Explicit `device="gpu"` raises `UnsupportedInputError`. |
+| Gini with fractional tree weights | Native CPU splitter. Explicit GPU training rejects nonuniform fractional weights and bootstrap balancing. |
+
+A uniform power-of-two weight can scale the final counts. Other uniform
+weights, such as 0.1 or 3, can change the outcome of a close split. When the
+weight multiplies each row's contribution, the CPU computes these splits even
+with `device="gpu"`. Eligible dense queries can still run on Metal.
+
+Dense queries may contain missing values for every forest, as in scikit-learn.
+A NaN follows the direction learned in training or, where training saw no
+missing values at that split, the child that held more training samples.
+Sparse inputs must be finite. CSR queries read each row's nonzero entries
+without densifying it, on a preorder copy of the forest that stores each node's
+busier child (the one that held more training samples) right after it. A row
+that keeps taking that child walks memory in order, and the core can run ahead
+of the comparisons. Dense queries use the same preorder plan when the trees are
+deep and their splits mostly send rows the same way, and otherwise a
+breadth-first plan on CPU or Metal. Forests whose training paths average 40 or
+more splits answer dense queries on the CPU, which beat Metal there.
+Multi-output forests return one probability array per output.
+Out-of-bag scores for multi-output targets need binary outputs, as in
+scikit-learn.
+
+Dense CPU queries share one 16-byte record per node across float32 and
+float64 inputs. Comparisons use float32 feature values, including for
+float64 queries. Leaf probabilities and tree offsets use separate storage.
+During training, scikit-learn 1.7 allows splits between adjacent float32
+values. From 1.8 both splitters use a float32 tolerance of `1e-7`.
+
+Metal computes probabilities using pairs of single-precision floats. When
+the leading classes are close enough for rounding to affect the label, the
+CPU recomputes those rows in tree order with double precision. Forests with
+learned missing-value directions use CPU traversal, including after adding
+trees on another device with `warm_start`.
+
+Bootstrap sampling follows the installed scikit-learn. From 1.9, rows are
+drawn in proportion to their sample and class weights, and each tree weighs a
+row by its draw count. Versions 1.7 and 1.8 draw uniformly and multiply each
+row's weight by its draw count. Fractional tree weights can make the order
+of addition decide a split. Both dense and sparse fits preserve the sample
+order of the installed splitter and accumulate node weights separately from
+class counts. Both classifiers use the corrected final partition from 1.8,
+so results with NaN can differ from scikit-learn 1.7. The native builder
+checks each column for missing values, including when several columns
+contain a NaN in the same row. Earlier scikit-learn versions can miss some
+of these columns.
+
+The forest maps predictions to the original labels. Member trees expose
+encoded class indices. Warm starts require the same features in the same
+order, outputs, classes, sample count, bootstrap size and draw weights.
+A failed fit preserves the previous fitted model. Setting `n_jobs=0` raises
+`ValueError`.
+
 ### Not shipped, and why
 
 | | |
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
 | `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
-| Tree ensembles (`RandomForest*`, `ExtraTrees*`) | Out of scope. |
+| `RandomForestRegressor`, `ExtraTreesRegressor` | Out of scope. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
 
 ## Array boundary

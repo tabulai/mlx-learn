@@ -6,6 +6,91 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- [`mlxlearn.ensemble.ExtraTreesClassifier`](README.md#extremely-randomized-trees)
+  draws random split thresholds and uses the full sample by default. It shares
+  the native forest builder, pruning, bootstrap and out-of-bag scoring,
+  warm starts, and CPU and Metal prediction with `RandomForestClassifier`.
+  Eligible byte-valued Gini fits also share compact samples, sparse-column
+  scans, vectorized counting and hybrid Metal training. The CPU groups
+  rows by class for randomized splits, including repeated bootstrap draws.
+  Both classifiers support Gini, entropy and log loss, dense input with
+  missing values, sparse input and multiple outputs.
+- Both forest trainers pack bootstrap counts in one pass and handle small
+  pure splits directly on Metal. Hybrid scheduling accounts for CPU workers,
+  tree count, depth and distinct rows per tree. ExtraTrees also stops GPU
+  range searches once both feature extrema have been observed.
+  [Paired benchmarks](benchmarks/results/forest-training-m4-max-2026-12-12/README.md)
+- Both forests validate and convert dense byte-valued features in one
+  pass on CPU and Metal, preserving the gaps between observed values.
+  [Updated MNIST results](benchmarks/results/forest-byte-training-m4-max-2026-12-12/README.md)
+- ExtraTrees preserves class order through hybrid training without bootstrap
+  and reuses vector masks across candidate splits. On an M4 Max, fitting
+  100 unlimited-depth trees took 16% less time than the previous build.
+  [Full MNIST results](benchmarks/results/extra-trees-mnist-m4-max-2026-12-12/README.md)
+- `mlxlearn.ensemble.RandomForestClassifier` trains with `criterion="entropy"`
+  and `"log_loss"`, missing values encoded as NaN, SciPy sparse inputs and
+  multi-output targets. These fits use a multithreaded native port of
+  scikit-learn's best splitter. Features with at most 256 distinct values use
+  per-node histograms and continuous features use radix sorts. Sparse columns
+  are sorted by value once per fit, and small nodes gather their nonzero
+  entries row by row, so a feature without any in the node costs one lookup.
+  With integer weights, exact bounds skip candidate splits that cannot win.
+  Dense, finite, single-output Gini fits with bootstrap counts keep the
+  existing CPU and Metal engines.
+  [Benchmarks](README.md#random-forest-classification)
+- Forest prediction accepts missing values in dense queries, as scikit-learn
+  does. A missing value follows the direction learned in training or, where
+  training saw none, the child that held more training samples. Sparse CSR
+  queries read each row's nonzero entries without densifying, on a preorder
+  copy of the forest that stores each node's busier child right after it.
+  Dense queries use that layout too when the trees are deep and their splits
+  mostly send rows the same way, and stay on the CPU instead of Metal when the
+  trees are very deep.
+
+### Changed
+
+- Both forests share CPU training workers and bootstrap sampling. CPU
+  prediction builds one node array for float32 and float64 inputs. On full
+  MNIST, preparing it took 50% less time for ExtraTrees and 45% less for
+  RandomForest. [Paired results](benchmarks/results/forest-review-m4-max-2026-12-12/README.md)
+
+### Fixed
+
+- RandomForest keeps full feature indices above 65,535 and follows the
+  installed scikit-learn version when separating nearly equal values.
+  Both forests handle unsplittable siblings consistently on Metal and
+  refit cloned member trees with standalone splitter seeds.
+
+- Fixed a native crash when a forest worker switched from integer to
+  fractional weights between trees. The native loaders also validate sparse
+  row and column offsets before reading entries.
+- `RandomForestClassifier` preserves sample order for fractional weights on
+  dense and sparse data, including the older sort and missing-value rules in
+  scikit-learn 1.8. Node weights are summed independently of class weights.
+  Uniform weights that can affect split rounding use CPU split search.
+- CPU and Metal predictions now resolve close decisions using averaged
+  probabilities in tree order. Parallel out-of-bag scoring is deterministic.
+  Failed Metal commands now report errors to the caller.
+- Failed fits preserve the previous model. Warm starts reject changes that
+  would relabel existing trees or change reconstructed bootstrap draws.
+  Member trees expose encoded labels, and refits clear stale out-of-bag scores.
+- Importing `mlxlearn.ensemble` no longer fails when the native forest
+  extension is missing.
+- `RandomForestClassifier` bootstraps the way the installed scikit-learn does.
+  With 1.7 and 1.8, rows are drawn uniformly, each tree weighs a row by its
+  sample and class weight times its draw count, a fractional `max_samples` is
+  rounded from the row count, and an integer `max_samples` may not exceed it.
+  `estimators_samples_` and out-of-bag scores use the same draws. Previously
+  every version followed 1.9, which draws rows in proportion to their weights.
+  Explicit scalar and float32 weights retain the sampling and rounding
+  behavior of the installed version.
+- Cost-complexity pruning computes node risks in the same order as
+  scikit-learn. A branch whose effective alpha equals `ccp_alpha` up to
+  rounding is now kept or pruned as scikit-learn does it, in forests and in
+  `DecisionTreeClassifier`.
+
 ## [0.1.10] — 2026-12-09
 
 ### Added

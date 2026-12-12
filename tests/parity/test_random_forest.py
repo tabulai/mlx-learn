@@ -6,13 +6,17 @@ import pickle
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
+import sklearn
 from sklearn.datasets import load_breast_cancer, load_digits, make_classification
 from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
 from sklearn.metrics import f1_score
 
 from mlxlearn import config_context, get_last_backend_event
-from mlxlearn.ensemble import RandomForestClassifier, _forest
-from mlxlearn.exceptions import UnsupportedParameterError
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, _forest
+from mlxlearn.exceptions import UnsupportedInputError, UnsupportedParameterError
+
+SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 
 
 def _assert_forest_matches_sklearn(model, ref, X_query, *, check_trees=True, atol=1e-12):
@@ -142,26 +146,17 @@ def test_sample_weight_and_class_weight_exact_parity(bootstrap, class_weight):
     }
     with config_context(device="cpu"):
         model = RandomForestClassifier(**params).fit(X, y, sample_weight=sw)
+    fractional = not (SKLEARN >= (1, 9) and bootstrap and class_weight != "balanced_subsample")
+    solver = get_last_backend_event().extra["solver"]
+    assert (solver == "exact-native") == fractional
     ref = SkRandomForestClassifier(**params).fit(X, y, sample_weight=sw)
-    if bootstrap and class_weight != "balanced_subsample":
-        # Integer bootstrap count weights match scikit-learn node-for-node.
-        _assert_forest_matches_sklearn(model, ref, X[::5], atol=1e-11)
-    else:
-        # Non-integer float64 weights can have 1-ULP pure-node ties in sklearn;
-        # verify exact root weighted counts, balanced root distributions, and
-        # exact node-for-node match on dyadic (exact float64) weights.
-        for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
-            assert e1.tree_.n_node_samples[0] == e2.tree_.n_node_samples[0]
-            np.testing.assert_allclose(
-                e1.tree_.weighted_n_node_samples[0], e2.tree_.weighted_n_node_samples[0], rtol=1e-12
-            )
-            np.testing.assert_allclose(e1.tree_.value[0], e2.tree_.value[0], atol=1e-12)
-        if class_weight in (None, {0: 1.5, 1: 0.5, 2: 2.0}):
-            sw_exact = rng.integers(0, 8, size=len(X)).astype(np.float64) * 0.25
-            with config_context(device="cpu"):
-                m_exact = RandomForestClassifier(**params).fit(X, y, sample_weight=sw_exact)
-            r_exact = SkRandomForestClassifier(**params).fit(X, y, sample_weight=sw_exact)
-            _assert_forest_matches_sklearn(m_exact, r_exact, X[::5], atol=1e-11)
+    # Integer bootstrap counts sum exactly in any order. Fractional weights
+    # (balanced_subsample, and weights without bootstrap) train in scikit-learn's
+    # own sample order, so near-tied splits round the same way.
+    _assert_forest_matches_sklearn(model, ref, X[::5], atol=1e-11)
+    for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
+        assert e1.tree_.threshold.tobytes() == e2.tree_.threshold.tobytes()
+        assert e1.tree_.impurity.tobytes() == e2.tree_.impurity.tobytes()
 
 
 def test_oob_score_bool_callable_and_warning():
@@ -210,6 +205,49 @@ def test_estimators_samples_matches_sklearn():
         np.testing.assert_array_equal(s1, s2)
 
 
+@pytest.mark.parametrize("kind", ["integer", "uniform", "dyadic"])
+def test_weighted_bootstrap_follows_installed_sklearn(kind):
+    """scikit-learn 1.9 draws bootstrap rows by sample_weight and fits each tree
+    on the draw counts; 1.7 and 1.8 draw uniformly and fit on sample_weight *
+    counts, sizing fractional ``max_samples`` by rounding the row count. Integer,
+    uniform and dyadic weights keep every engine exact under both rules."""
+    X, y = make_classification(n_samples=300, n_features=8, n_informative=5, n_classes=3, random_state=4)
+    rng = np.random.default_rng(5)
+    sw = {
+        "integer": rng.integers(0, 5, size=len(X)).astype(np.float64),
+        "uniform": np.full(len(X), 2.0),
+        "dyadic": rng.integers(1, 12, size=len(X)) * 0.125,
+    }[kind]
+    # 0.505 * 300 rounds up to 152 bootstrap rows before 1.9.
+    params = {"n_estimators": 12, "max_depth": 7, "max_samples": 0.505, "oob_score": True, "random_state": 21}
+    X_sparse = sp.csr_matrix(np.where(np.abs(X) < 0.5, 0.0, X))
+    for X_fit in (X, X_sparse):  # specialized engine and native OOB; general engine and Python OOB
+        with config_context(device="cpu"):
+            model = RandomForestClassifier(**params).fit(X_fit, y, sample_weight=sw)
+        ref = SkRandomForestClassifier(**params).fit(X_fit, y, sample_weight=sw)
+        assert model._n_samples_bootstrap == ref._n_samples_bootstrap
+        for s1, s2 in zip(model.estimators_samples_, ref.estimators_samples_, strict=True):
+            np.testing.assert_array_equal(s1, s2)
+        _assert_forest_matches_sklearn(model, ref, X_fit[::4])
+        np.testing.assert_allclose(model.oob_decision_function_, ref.oob_decision_function_, atol=1e-12)
+        np.testing.assert_allclose(model.oob_score_, ref.oob_score_, atol=1e-12)
+
+
+def test_integer_max_samples_above_n_follows_installed_sklearn():
+    X, y = make_classification(n_samples=60, n_features=4, random_state=0)
+    params = {"n_estimators": 4, "max_samples": 80, "random_state": 0}
+    if SKLEARN < (1, 9):
+        # Before 1.9 an integer max_samples may not exceed the number of rows.
+        with pytest.raises(ValueError, match="max_samples"):
+            SkRandomForestClassifier(**params).fit(X, y)
+        with pytest.raises(ValueError, match="max_samples"):
+            RandomForestClassifier(**params).fit(X, y)
+        return
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(**params).fit(X, y)
+    _assert_forest_matches_sklearn(model, SkRandomForestClassifier(**params).fit(X, y), X)
+
+
 @pytest.mark.parametrize("dtype", [np.uint8, ">i8", np.float32, bool, "U12", object])
 def test_label_dtypes_and_readonly_float64_queries(dtype):
     X = np.arange(80, dtype=np.float32).reshape(40, 2)
@@ -231,18 +269,26 @@ def test_label_dtypes_and_readonly_float64_queries(dtype):
     np.testing.assert_allclose(model.predict_proba(q), ref.predict_proba(q), atol=1e-12)
 
 
-def test_float64_to_float32_midpoint_and_overflow_boundary():
-    left = float(2**24 + 2)
-    right = float(2**24 + 4)
+@pytest.mark.parametrize("classifier", [ExtraTreesClassifier, RandomForestClassifier])
+@pytest.mark.parametrize("offset, tie", [(0, 0), (2, 1)])
+def test_float64_to_float32_midpoint_and_overflow_boundary(classifier, offset, tie):
+    left = float(2**24 + offset)
+    right = left + 2
     midpoint = (left + right) / 2
     X = np.array([[left, 0.0], [left, 0.0], [right, 0.0], [right, 0.0]], dtype=np.float32)
     y = np.array([0, 0, 1, 1])
     with config_context(device="cpu"):
-        model = RandomForestClassifier(n_estimators=5, bootstrap=False, max_features=None, random_state=0).fit(
-            X, y
-        )
-    q = np.array([[np.nextafter(midpoint, left), 0.0], [midpoint, 0.0], [np.nextafter(midpoint, right), 0.0]])
-    np.testing.assert_array_equal(model.predict(q), [0, 1, 1])
+        model = classifier(n_estimators=5, bootstrap=False, max_features=None, random_state=0).fit(X, y)
+        # Both ties-to-even directions, across full traversal blocks and a short tail.
+        values = [np.nextafter(midpoint, left), midpoint, np.nextafter(midpoint, right)]
+        q = np.column_stack((np.resize(values, 257), np.zeros(257)))
+        expected = np.resize([0, tie, 1], len(q))
+        plan = model._ensure_cpu_plan()
+        for query in (q, q.astype(np.float32), q):
+            np.testing.assert_array_equal(model.predict(query), expected)
+            np.testing.assert_array_equal(model.predict_proba(query), np.eye(2)[expected])
+            np.testing.assert_array_equal(model.apply(query), model.apply(X[expected * 2]))
+            assert model._ensure_cpu_plan() is plan
 
     q_bad = np.array([[1e300, 0.0]], dtype=np.float64)
     with pytest.raises(ValueError, match="large|infinit"):
@@ -268,6 +314,15 @@ def test_portable_fallback_without_native_extension(monkeypatch):
     )
     np.testing.assert_allclose(model_oob.oob_score_, ref_oob.oob_score_, atol=1e-12)
 
+    # Dyadic weights stay exact under both scikit-learn bootstrap rules.
+    sw = (np.arange(len(X_s)) % 3) * 0.5 + 0.5
+    with config_context(device="cpu"):
+        model_w = RandomForestClassifier(n_estimators=8, max_depth=4, random_state=3).fit(X_s, y_s, sample_weight=sw)
+    ref_w = SkRandomForestClassifier(n_estimators=8, max_depth=4, random_state=3).fit(X_s, y_s, sample_weight=sw)
+    _assert_forest_matches_sklearn(model_w, ref_w, X_s[::4])
+    for s1, s2 in zip(model_w.estimators_samples_, ref_w.estimators_samples_, strict=True):
+        np.testing.assert_array_equal(s1, s2)
+
 
 def test_pickle_roundtrip_and_n_jobs_invariance():
     X, y = load_digits(return_X_y=True)
@@ -288,19 +343,24 @@ def test_unsupported_parameters_and_inputs_raise():
     X = np.arange(40, dtype=np.float32).reshape(20, 2)
     y = np.arange(20) % 2
     with pytest.raises(UnsupportedParameterError):
-        RandomForestClassifier(criterion="entropy").fit(X, y)
-    with pytest.raises(UnsupportedParameterError):
         RandomForestClassifier(max_leaf_nodes=4).fit(X, y)
+    with pytest.raises(UnsupportedParameterError):
+        RandomForestClassifier(monotonic_cst=[1, 0]).fit(X, y)
     with pytest.raises(ValueError, match="bootstrap=False"):
         RandomForestClassifier(bootstrap=False, max_samples=0.5).fit(X, y)
     with pytest.raises(ValueError, match="Out of bag"):
         RandomForestClassifier(bootstrap=False, oob_score=True).fit(X, y)
-    with pytest.raises(ValueError, match="1d array"):
-        RandomForestClassifier(n_estimators=5).fit(X, np.column_stack([y, y]))
-    X_nan = X.copy()
-    X_nan[3, 1] = np.nan
+    X_inf = X.copy()
+    X_inf[3, 1] = np.inf
+    for criterion in ("gini", "entropy"):
+        with pytest.raises(ValueError, match="infinity"):
+            RandomForestClassifier(n_estimators=5, criterion=criterion).fit(X_inf, y)
+    X_sparse_nan = sp.csr_matrix(np.where(X > 30, np.nan, X))
     with pytest.raises(ValueError, match="NaN"):
-        RandomForestClassifier(n_estimators=5).fit(X_nan, y)
+        RandomForestClassifier(n_estimators=5).fit(X_sparse_nan, y)
+    with config_context(device="gpu"):
+        with pytest.raises(UnsupportedInputError, match="gini"):
+            RandomForestClassifier(n_estimators=5, criterion="entropy").fit(X, y)
 
 
 @pytest.mark.parametrize(

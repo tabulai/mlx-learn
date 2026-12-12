@@ -1,0 +1,26 @@
+--- a/_forest_general.h
++++ b/_forest_general.h
+@@ -1012,5 +1012,22 @@
+         int nl = m;
+         double wl = wt;
+-        for (int i = 0; i < m; ++i) {
++        int j = 0;
++#if defined(__ARM_NEON) || defined(__aarch64__)
++        const auto threshold8 = vdupq_n_u8(std::uint8_t(cut));
++        for (; j + 16 <= m; j += 16) {
++            const auto mask = vcgeq_u8(vld1q_u8(values+j), threshold8);
++            std::uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
++                vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
++            while (bits) {
++                const int offset = __builtin_ctzll(bits);
++                const int i = j + (offset >> 2);
++                bits ^= 0xfULL << offset;
++                --nl;
++                l[s[i].y] -= s[i].w;
++                wl -= s[i].w;
++            }
++        }
++#endif
++        for (int i = j; i < m; ++i) {
+             if (values[i] >= cut) {
+                 --nl;

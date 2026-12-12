@@ -1,0 +1,186 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.10"
+  },
+  "n_estimators": 100,
+  "seed": 42,
+  "repeats": 5,
+  "cases": [
+    {
+      "case": "entropy-binary",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "criterion": "entropy",
+      "max_depth": 8,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 58.415292,
+        "sk-all": 321.942208,
+        "sk-1": 2676.106208
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 1.680708,
+        "sk-all": 13.983292
+      },
+      "max_proba_diff": 5.551115123125783e-16
+    },
+    {
+      "case": "entropy-multiclass",
+      "train_shape": [
+        20000,
+        32
+      ],
+      "criterion": "entropy",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 150.061083,
+        "sk-all": 632.358792,
+        "sk-1": 5547.885354
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 4.505667,
+        "sk-all": 14.185292
+      },
+      "max_proba_diff": 0.0
+    },
+    {
+      "case": "entropy-digits",
+      "train_shape": [
+        1350,
+        64
+      ],
+      "criterion": "entropy",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 5.000667,
+        "sk-all": 58.723,
+        "sk-1": 139.14658300000002
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 0.416333,
+        "sk-all": 13.082417
+      },
+      "max_proba_diff": 0.0
+    },
+    {
+      "case": "entropy-quantized",
+      "train_shape": [
+        100000,
+        64
+      ],
+      "criterion": "entropy",
+      "max_depth": 10,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 127.923208,
+        "sk-all": 1021.019291,
+        "sk-1": 10592.475020999998
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 3.058542,
+        "sk-all": 14.401709
+      },
+      "max_proba_diff": 3.3306690738754696e-16
+    },
+    {
+      "case": "missing-gini",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "criterion": "gini",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 128.136208,
+        "sk-all": 385.661792,
+        "sk-1": 3723.0348125
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 6.061417,
+        "sk-all": 13.868666
+      },
+      "max_proba_diff": 0.0
+    },
+    {
+      "case": "missing-entropy",
+      "train_shape": [
+        20000,
+        32
+      ],
+      "criterion": "entropy",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 167.95625,
+        "sk-all": 808.455833,
+        "sk-1": 7663.527438
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 5.951667,
+        "sk-all": 12.735
+      },
+      "max_proba_diff": 0.0
+    },
+    {
+      "case": "sparse",
+      "train_shape": [
+        20000,
+        2000
+      ],
+      "criterion": "gini",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 222.9575,
+        "sk-all": 496.84975,
+        "sk-1": 5128.3870205
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 8.958375,
+        "sk-all": 27.724834
+      },
+      "predict_proba_dense_ms": {
+        "mlx-auto": 7.839709,
+        "sk-all": 42.545709
+      },
+      "max_proba_diff": 0.0
+    },
+    {
+      "case": "multi-output",
+      "train_shape": [
+        20000,
+        32
+      ],
+      "criterion": "gini",
+      "max_depth": null,
+      "n_estimators": 100,
+      "fit_ms": {
+        "mlx-auto": 185.991167,
+        "sk-all": 572.149583,
+        "sk-1": 5538.2785625
+      },
+      "predict_proba_ms": {
+        "mlx-auto": 18.025166,
+        "sk-all": 26.3205
+      },
+      "max_proba_diff": 0.0
+    }
+  ]
+}

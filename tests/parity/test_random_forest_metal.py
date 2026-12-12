@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from mlxlearn import config_context, get_last_backend_event, gpu_available
-from mlxlearn.ensemble import RandomForestClassifier
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from mlxlearn.exceptions import UnsupportedInputError
 
 pytestmark = pytest.mark.gpu
@@ -82,6 +82,25 @@ def test_gpu_fit_matches_cpu_node_for_node(classes, levels, bootstrap):
     np.testing.assert_array_equal(dp_g.toarray(), dp_c.toarray())
 
 
+@pytest.mark.parametrize("estimator", [RandomForestClassifier, ExtraTreesClassifier])
+def test_metal_unsplittable_siblings_at_threadgroup_boundary(estimator):
+    # Both children have mixed labels but constant features. The first fits
+    # one sample per thread and the next requires a second pass.
+    X = np.repeat(np.array([[11], [199]], dtype=np.float32), [256, 257], axis=0)
+    y = np.arange(len(X)) % 3
+    params = {"n_estimators": 8, "random_state": 19, "bootstrap": False}
+    with config_context(device="cpu"):
+        expected = estimator(**params).fit(X, y)
+    with config_context(device="gpu"):
+        actual = estimator(**params).fit(X, y)
+    assert actual.execution_backend_ == "mlx"
+    for tree, ref in zip(actual.estimators_, expected.estimators_, strict=True):
+        np.testing.assert_array_equal(tree.tree_.n_node_samples, [513, 256, 257])
+        np.testing.assert_array_equal(tree.tree_.threshold, ref.tree_.threshold)
+    np.testing.assert_array_equal(actual.apply(X), expected.apply(X))
+    np.testing.assert_allclose(actual.predict_proba(X), expected.predict_proba(X), atol=1e-12)
+
+
 def test_metal_validation_rounding_and_pickle():
     x0, x1 = float(2**24 + 2), float(2**24 + 4)
     X = np.array([[x0, 0.0], [x1, 0.0], [x0, 1.0], [x1, 1.0]], dtype=np.float32)
@@ -96,10 +115,19 @@ def test_metal_validation_rounding_and_pickle():
     np.testing.assert_array_equal(restored.predict(q), pred)
     np.testing.assert_allclose(restored.predict_proba(q), model.predict_proba(q), atol=1e-12)
 
+    # Missing values follow sklearn: the child that held more training samples.
+    from sklearn.ensemble import RandomForestClassifier as SklearnRF
+
+    sk = SklearnRF(n_estimators=6, bootstrap=False, max_features=None, random_state=7).fit(X, y)
     q_nan = q.copy()
     q_nan[-1, 1] = np.nan
-    with pytest.raises(ValueError, match="NaN"):
-        restored.predict(q_nan)
+    q_nan[0, 0] = np.nan
+    np.testing.assert_array_equal(restored.predict(q_nan), sk.predict(q_nan))
+    np.testing.assert_allclose(restored.predict_proba(q_nan), sk.predict_proba(q_nan), atol=1e-12)
+    q_inf = q.copy()
+    q_inf[0, 0] = np.inf
+    with pytest.raises(ValueError, match="infinity"):
+        restored.predict(q_inf)
 
 
 def test_metal_uniform_weights_and_pruning_match_cpu():
@@ -125,6 +153,39 @@ def test_metal_uniform_weights_and_pruning_match_cpu():
         np.testing.assert_allclose(e_g.tree_.weighted_n_node_samples, e_c.tree_.weighted_n_node_samples)
     np.testing.assert_allclose(gpu_w.predict_proba(X[::5]), cpu_w.predict_proba(X[::5]), atol=1e-12)
     assert cpu.n_classes_ == 2
+
+
+def test_warm_start_on_gpu_keeps_cpu_missing_splits():
+    X = np.array([[0], [0], [np.nan], [np.nan]], dtype=np.float32)
+    y = np.array([0, 0, 1, 1])
+    model = fit_on("cpu", X, y, n_estimators=1, bootstrap=False, warm_start=True)
+    assert np.isinf(model.estimators_[0].tree_.threshold[0])
+    finite = np.nan_to_num(X, nan=1.0)
+    with config_context(device="gpu"):
+        model.set_params(n_estimators=2).fit(finite, y)
+    for query in (finite, X):
+        leaves = np.column_stack([tree.apply(query) for tree in model.estimators_])
+        expected = np.mean([tree.predict_proba(query) for tree in model.estimators_], axis=0)
+        np.testing.assert_array_equal(model.apply(query), leaves)
+        np.testing.assert_array_equal(model.predict_proba(query), expected)
+        np.testing.assert_array_equal(model.predict(query), expected.argmax(axis=1))
+        assert get_last_backend_event().backend == "cpu"
+
+
+def test_auto_metal_retains_small_second_class_probability(monkeypatch):
+    from mlxlearn.ensemble import _forest
+
+    X = np.zeros((2, 1), dtype=np.float32)
+    with config_context(device="auto"):
+        model = RandomForestClassifier(n_estimators=1, random_state=0, bootstrap=False)
+        model.fit(X, [0, 1], sample_weight=[1.0, 1e-22])
+    expected = model.estimators_[0].predict_proba(X)
+    assert expected[0, 0] == 1 and expected[0, 1] > 0
+    monkeypatch.setattr(_forest, "_metal_query_eligible", lambda *args: True)
+    monkeypatch.setattr(_forest._metal_module(True), "ready", lambda: True)
+    result = model.predict_proba(X)
+    assert get_last_backend_event().backend == "mlx"
+    np.testing.assert_allclose(result, expected, atol=0, rtol=1e-13)
 
 
 def test_explicit_gpu_errors_and_auto_fallback():
@@ -263,12 +324,23 @@ def test_u8_exhaustive_interior_validation_nan_inf_and_non_u8_fallback():
 
     # Pick an interior cell skipped by the 64-stride precheck.
     bad_r, bad_c = 5123, 17
-    for bad_val in (np.nan, np.inf, -np.inf):
+    for bad_val in (np.inf, -np.inf):
         X_bad = X_base.copy()
         X_bad[bad_r, bad_c] = np.float32(bad_val)
         for dev in ("cpu", "gpu", "auto"):
-            with pytest.raises(ValueError, match="NaN|infinit|finite"):
+            with pytest.raises(ValueError, match="infinit"):
                 fit_on(dev, X_bad, y, n_estimators=16, max_depth=5)
+
+    # A missing value moves CPU and automatic fits to the exact general engine;
+    # explicit Metal training refuses it.
+    X_nan = X_base.copy()
+    X_nan[bad_r, bad_c] = np.nan
+    sk = SklearnRF(n_estimators=16, max_depth=5, random_state=7, n_jobs=1).fit(X_nan, y)
+    for dev in ("cpu", "auto"):
+        m = fit_on(dev, X_nan, y, n_estimators=16, max_depth=5)
+        _assert_matches_sklearn(m, sk, X_nan[::23])
+    with pytest.raises(UnsupportedInputError, match="missing values"):
+        fit_on("gpu", X_nan, y, n_estimators=16, max_depth=5)
 
     for non_u8 in (0.5, -1.0, 256.0):
         X_f = X_base.copy()

@@ -1,0 +1,28 @@
+--- a/_forest_general.h
++++ b/_forest_general.h
+@@ -999,9 +999,20 @@
+         auto* values = ws_.byte_vals.data();
+         std::uint8_t lo = 255, hi = 0;
+-        for (int i = 0; i < m; ++i) {
+-            const auto v = col[s[i].row];
+-            values[i] = v;
+-            lo = std::min(lo, v);
+-            hi = std::max(hi, v);
++        if (m <= 512 && ds_.bins.qrow) {
++            const auto* base = ds_.bins.qrow + f;
++            const auto stride = std::size_t(ds_.d);
++            for (int i = 0; i < m; ++i) {
++                const auto v = base[std::size_t(s[i].row) * stride];
++                values[i] = v;
++                lo = std::min(lo, v);
++                hi = std::max(hi, v);
++            }
++        } else {
++            for (int i = 0; i < m; ++i) {
++                const auto v = col[s[i].row];
++                values[i] = v;
++                lo = std::min(lo, v);
++                hi = std::max(hi, v);
++            }
+         }
+         if (lo == hi) return false;

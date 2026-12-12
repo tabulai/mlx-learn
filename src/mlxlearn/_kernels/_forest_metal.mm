@@ -1,6 +1,5 @@
-// Metal GPU batched Random Forest training and flat BFS forest inference on
-// Apple Silicon unified memory. Produces bit-for-bit identical CART trees to
-// the native CPU engine and scikit-learn.
+// Metal training and breadth-first inference for RandomForestClassifier
+// and ExtraTreesClassifier on Apple Silicon unified memory.
 #include "_forest_builder.h"
 #include "_forest_fast_cpu.h"
 #include "_forest_shaders.h"
@@ -84,7 +83,7 @@ bool check_metal_process() {
     if (!metal_owner_pid.compare_exchange_strong(expected, pid, std::memory_order_relaxed) &&
         expected != pid) {
         PyErr_SetString(PyExc_RuntimeError,
-                        "RandomForestClassifier inherited Metal execution after fork. "
+                        "Forest classifier inherited Metal execution after fork. "
                         "Use multiprocessing's 'spawn' start method for this operation.");
         return false;
     }
@@ -94,6 +93,12 @@ bool check_metal_process() {
 id<MTLDevice> forest_metal_device() {
     static id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     return dev;
+}
+
+void wait_for_forest_command(id<MTLCommandBuffer> cmd, const char* failure) {
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error(cmd.error.localizedDescription.UTF8String ?: failure);
 }
 
 #ifdef MLX_FOREST_EMBEDDED_LIBRARY
@@ -179,7 +184,6 @@ struct TrainBufPool {
     id<MTLBuffer> qcol_buf = nil;
     id<MTLBuffer> qrow_buf = nil;
     id<MTLBuffer> fk_buf = nil;
-    id<MTLBuffer> v2b_buf = nil;
     id<MTLBuffer> bmin_buf = nil;
     id<MTLBuffer> nnz_buf = nil;
     id<MTLBuffer> nonu8_buf = nil;
@@ -207,6 +211,7 @@ struct ForestEngine {
     id<MTLComputePipelineState> ds_scan_u8 = nil;
     id<MTLComputePipelineState> ds_quantize_u8 = nil;
     id<MTLComputePipelineState> persistent_tree = nil;
+    id<MTLComputePipelineState> persistent_extra_tree = nil;
     std::mutex train_buf_mu;
     TrainBufPool shared_pool;
 
@@ -241,6 +246,7 @@ struct ForestEngine {
         ds_scan_u8 = load_pipeline(device, train_lib, @"ds_scan_u8");
         ds_quantize_u8 = load_pipeline(device, train_lib, @"ds_quantize_u8");
         persistent_tree = load_pipeline(device, train_lib, @"persistent_rf_handoff");
+        persistent_extra_tree = load_pipeline(device, train_lib, @"persistent_et_handoff");
     }
 };
 
@@ -303,6 +309,7 @@ void ensure_mtl_buffer(id<MTLDevice> dev, id<MTLBuffer> __strong& buf, std::size
     if (needed == 0) needed = 64;
     if (buf && std::size_t(buf.length) >= needed) return;
     const std::size_t alloc = std::max<std::size_t>(needed, 4096u);
+    if (alloc > dev.maxBufferLength) throw std::bad_alloc();
     buf = [dev newBufferWithLength:alloc options:MTLResourceStorageModeShared];
     if (!buf) throw std::bad_alloc();
 }
@@ -383,11 +390,7 @@ void advance_small_nodes_cpu(ActiveTreeState& st, const ForestDataset& ds,
         if (!use_hist_stage) {
             while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
                 ++n_visited;
-                if (st.seed == 0u) st.seed = 1u;
-                st.seed ^= st.seed << 13;
-                st.seed ^= st.seed >> 17;
-                st.seed ^= st.seed << 5;
-                int j = n_drawn + int((st.seed & 0x7fffffffu) % std::uint32_t(f_i - f_j + known - n_drawn));
+                int j = n_drawn + int(forest_draw(st.seed) % std::uint32_t(f_i - f_j + known - n_drawn));
                 if (j < known) {
                     std::swap(st.order[std::size_t(n_drawn++)], st.order[std::size_t(j)]);
                     continue;
@@ -430,11 +433,7 @@ void advance_small_nodes_cpu(ActiveTreeState& st, const ForestDataset& ds,
             ws.cand_mode.clear();
             while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
                 ++n_visited;
-                if (st.seed == 0u) st.seed = 1u;
-                st.seed ^= st.seed << 13;
-                st.seed ^= st.seed >> 17;
-                st.seed ^= st.seed << 5;
-                int j = n_drawn + int((st.seed & 0x7fffffffu) % std::uint32_t(f_i - f_j + known - n_drawn));
+                int j = n_drawn + int(forest_draw(st.seed) % std::uint32_t(f_i - f_j + known - n_drawn));
                 if (j < known) {
                     std::swap(st.order[std::size_t(n_drawn++)], st.order[std::size_t(j)]);
                     continue;
@@ -487,7 +486,7 @@ void advance_small_nodes_cpu(ActiveTreeState& st, const ForestDataset& ds,
                         if (v < lo) lo = v;
                         if (v > hi) hi = v;
                     }
-                    if (hi <= lo + feature_tolerance) {
+                    if (hi <= lo + ds.tolerance) {
                         std::swap(st.order[std::size_t(f_j++)], st.order[std::size_t(j)]);
                         continue;
                     }
@@ -579,13 +578,16 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
     int gpu_mode = 0;  // 0 = pure GPU (device="gpu"), 1 = hybrid multi-wave GPU+CPU (device="auto")
+    int draw_by_weight = 1;  // 0: sklearn < 1.9 bootstrap weighting
+    int random_splitter = 0, legacy_zero_tolerance = 0;
 
-    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|i",
+    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|ippp",
                           &x_obj, &y_obj, &classes, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease,
                           &bootstrap, &n_samples_bootstrap,
-                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads, &gpu_mode)) {
+                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads, &gpu_mode,
+                          &draw_by_weight, &random_splitter, &legacy_zero_tolerance)) {
         return nullptr;
     }
 
@@ -604,16 +606,17 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     const int d = int(x.dim(1));
     if (n <= 0 || x.dim(0) > INT_MAX || d <= 0 || x.dim(1) > INT_MAX ||
         y.dim(0) != x.dim(0) || classes < 1 || classes > 16 || classes > n ||
-        n_estimators < 1 || int(seeds.dim(0)) != n_estimators ||
+        n_estimators < 1 || seeds.dim(0) != n_estimators || (gpu_mode != 0 && gpu_mode != 1) ||
         max_depth < 0 || min_split < 2 || min_leaf < 1 ||
         max_features < 1 || max_features > d ||
         !(min_weight_fraction_leaf >= 0. && min_weight_fraction_leaf <= 0.5) ||
         !(min_decrease >= 0.) ||
         (has_sw && sw.dim(0) != x.dim(0)) ||
         (bootstrap && n_samples_bootstrap < 1)) {
-        PyErr_SetString(PyExc_ValueError, "invalid Metal random forest parameters");
+        PyErr_SetString(PyExc_ValueError, "invalid Metal forest parameters");
         return nullptr;
     }
+    if (random_splitter && (has_sw || balanced_subsample)) Py_RETURN_NONE;
 
     const int workers = (n_threads > 0)
         ? mlx_radius::clamp_threads(n_threads)
@@ -650,32 +653,12 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                 if (y_ptr[i] < 0 || y_ptr[i] >= classes) throw InputError("invalid class index");
             }
 
-            std::vector<double> cdf;
-            double sw_sum = 0.;
-            bool sw_uniform = true;
-            double sw_const = 1.;
-            if (has_sw) {
-                const double* sw_ptr = sw.data<const double>();
-                sw_const = sw_ptr[0];
-                for (int i = 0; i < n; ++i) {
-                    const double w = sw_ptr[i];
-                    if (!std::isfinite(w) || w < 0.) throw InputError("sample_weight must be finite and non-negative");
-                    sw_sum += w;
-                    if (w != sw_const) sw_uniform = false;
-                }
-                if (!(sw_sum > 0. && std::isfinite(sw_sum)))
-                    throw InputError("sample_weight must have finite positive sum");
-                if (bootstrap) {
-                    cdf.resize(std::size_t(n));
-                    double acc = 0.;
-                    for (int i = 0; i < n; ++i) {
-                        acc += sw_ptr[i] / sw_sum;
-                        cdf[std::size_t(i)] = acc;
-                    }
-                    const double last = cdf[std::size_t(n - 1)];
-                    if (last > 0.) for (double& v : cdf) v /= last;
-                }
-            }
+            const BootstrapWeights bw(bootstrap, has_sw ? sw.data<const double>() : nullptr,
+                                      n, n_samples_bootstrap, draw_by_weight);
+            if (bootstrap && !bw.integer())
+                throw InputError("Metal forest training requires integer bootstrap weights or uniform positive weights.");
+            const auto* mult_ptr = bw.mult_ptr();
+            const auto* cdf_ptr = bw.cdf_ptr();
 
             ForestEngine* eng = eng_fut.get();
             if (!eng) {
@@ -683,32 +666,41 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             } else {
                 // Fast persistent GPU / exact multi-wave GPU->CPU DFS handoff path
                 // for uint8-valued float32 datasets (e.g., MNIST/image/quantized).
-                const std::uint32_t hist_words = 256u * ((std::uint32_t(classes) + 1u) >> 1u);
+                id<MTLComputePipelineState> tree_pipeline =
+                    random_splitter ? eng->persistent_extra_tree : eng->persistent_tree;
+                const std::uint32_t hist_words = random_splitter ? 8u * 16u
+                    : 256u * ((std::uint32_t(classes) + 1u) >> 1u);
                 const std::uint32_t d_u32 = (std::uint32_t(d) + 1u) >> 1u;
                 const std::uint32_t dyn_tg_bytes =
                     ((hist_words + d_u32 + ((std::uint32_t(d) + 3u) >> 2u)) * 4u + 15u) & ~15u;
                 const std::size_t total_tg_bytes =
-                    std::size_t(dyn_tg_bytes) + std::size_t(eng->persistent_tree.staticThreadgroupMemoryLength);
+                    std::size_t(dyn_tg_bytes) + std::size_t(tree_pipeline.staticThreadgroupMemoryLength);
                 const std::uint64_t total_samples_est = std::uint64_t(n_estimators) * std::uint64_t(n);
                 const bool fast_params_ok =
                     (n >= 64 && n <= 65535 && d <= 2048 &&
-                     classes >= 2 && classes <= (gpu_mode == 1 ? 12 : 16) &&
+                     classes >= 2 && classes <= ((gpu_mode == 1 || random_splitter) ? 12 : 16) &&
                      min_leaf == 1 && min_weight_fraction_leaf == 0. && min_decrease == 0. &&
-                     (!bootstrap || n_samples_bootstrap <= 65535) &&
-                     (bootstrap || (sw_uniform && sw_const > 0.)) &&
+                     (!bootstrap || bw.total_bound <= 65535) &&
+                     bw.integer() &&
                      !(bootstrap && balanced_subsample != 0) &&
-                     total_tg_bytes <= 32768u &&
+                     tree_pipeline.threadExecutionWidth == 32u &&
+                     tree_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
+                     eng->ds_scan_u8.threadExecutionWidth == 32u &&
+                     eng->ds_scan_u8.maxTotalThreadsPerThreadgroup >= 256u &&
+                     eng->ds_quantize_u8.maxTotalThreadsPerThreadgroup >= 1024u &&
+                     total_tg_bytes <= eng->device.maxThreadgroupMemoryLength &&
                      total_samples_est <= 32000000ULL &&
                      total_samples_est * sizeof(CompactSample) <= std::size_t(eng->device.maxBufferLength) &&
                      precheck_u8_sample(x_ptr, std::size_t(n) * std::size_t(d)));
 
                 bool used_fast_persistent = false;
                 if (fast_params_ok) {
-                    struct DsCfgHost { std::uint32_t n, d; };
+                    struct DsCfgHost { std::uint32_t n, d, random_splitter, group_rows; };
                     struct ForestGpuCfgHost {
-                        std::uint32_t n, d, k, md, ms, ml, mf, wb, wm, nt, qrm, hw, wbgt, toff, sm_w, p1;
+                        std::uint32_t n_rows, n_features, classes, max_depth, min_split, min_leaf;
+                        std::uint32_t max_features, n_trees, hist_words, work_budget, tree_offset, small_wt;
                     };
-                    static_assert(sizeof(ForestGpuCfgHost) == 64);
+                    static_assert(sizeof(ForestGpuCfgHost) == 48);
 
                     // Reuse persistent Metal + CPU scratch buffers when uncontended (zero page faults).
                     shared_buf_lk = std::unique_lock<std::mutex>(eng->train_buf_mu, std::try_to_lock);
@@ -718,14 +710,16 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     auto& out_trees = bp.trees;
 
                     const std::size_t nd = std::size_t(n) * std::size_t(d);
-                    const std::uint32_t ncap = (max_depth <= 10)
+                    const std::uint32_t node_budget = (max_depth <= 10)
                         ? std::min<std::uint32_t>(16384u, std::max<std::uint32_t>(512u, (1u << (max_depth + 1)) + 64u))
                         : (gpu_mode == 1 ? 8192u : 16384u);
+                    // At most 2*n-1 nodes plus two guard slots. This also keeps
+                    // n_estimators * ncap within the GPU's 32-bit node offsets.
+                    const auto ncap = std::min(node_budget, 2u * std::uint32_t(n) + 1u);
 
                     ensure_mtl_buffer(eng->device, bp.qcol_buf, nd);
                     ensure_mtl_buffer(eng->device, bp.qrow_buf, nd);
                     ensure_mtl_buffer(eng->device, bp.fk_buf, std::size_t(d));
-                    ensure_mtl_buffer(eng->device, bp.v2b_buf, std::size_t(d) * 256u);
                     ensure_mtl_buffer(eng->device, bp.bmin_buf, std::size_t(d) * 256u * sizeof(float));
                     ensure_mtl_buffer(eng->device, bp.nnz_buf, std::size_t(d) * sizeof(std::uint32_t));
                     ensure_mtl_buffer(eng->device, bp.nonu8_buf, 16u);
@@ -737,41 +731,54 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     ensure_mtl_buffer(eng->device, bp.node_buf, std::size_t(n_estimators) * std::size_t(ncap) * sizeof(GpuNodeHost));
                     ensure_mtl_buffer(eng->device, bp.cnt_buf, std::size_t(n_estimators) * std::size_t(ncap) * std::size_t(classes) * sizeof(std::uint32_t));
 
-                    // Fused Stage 1: GPU ds_scan_u8 + ds_quantize_u8 overlapped with CPU bootstrap+pack!
+                    // Validate and transpose pixels, then scan contiguous byte columns during CPU bootstrap.
                     NSUInteger x_offset = 0;
                     id<MTLBuffer> x_buf = borrow_buffer(eng->device, x_ptr, nd * sizeof(float), x_offset);
                     *static_cast<std::uint32_t*>(bp.nonu8_buf.contents) = 0u;
-                    DsCfgHost dcfg{std::uint32_t(n), std::uint32_t(d)};
+                    // Place rows of each class together in both byte layouts. The CPU
+                    // walks samples in class runs, so large nodes can reuse cache lines.
+                    const bool group_rows = random_splitter && !bootstrap && gpu_mode == 1;
+                    FrameGpuHost grouped_root{};
+                    auto* b0_p = static_cast<CompactSample*>(bp.b0_buf.contents);
+                    if (group_rows) {
+                        // Bank 1 is free until after the dataset command completes.
+                        auto* order = static_cast<std::uint16_t*>(bp.b1_buf.contents);
+                        grouped_root.par = -1;
+                        grouped_root.tw = grouped_root.sz = std::uint32_t(n);
+                        group_compact_root(n, classes, y_ptr, grouped_root.cw, order, b0_p);
+                    }
+                    DsCfgHost dcfg{std::uint32_t(n), std::uint32_t(d),
+                                   std::uint32_t(random_splitter), std::uint32_t(group_rows)};
                     id<MTLCommandBuffer> cb_ds = [eng->queue commandBuffer];
                     id<MTLComputeCommandEncoder> e1 = [cb_ds computeCommandEncoder];
-                    [e1 setComputePipelineState:eng->ds_scan_u8];
+                    if (!e1) throw std::runtime_error("could not encode Metal forest quantization");
+                    [e1 setComputePipelineState:eng->ds_quantize_u8];
                     [e1 setBuffer:x_buf offset:x_offset atIndex:0];
-                    [e1 setBuffer:bp.fk_buf offset:0 atIndex:1];
-                    [e1 setBuffer:bp.v2b_buf offset:0 atIndex:2];
-                    [e1 setBuffer:bp.bmin_buf offset:0 atIndex:3];
-                    [e1 setBuffer:bp.nnz_buf offset:0 atIndex:4];
-                    [e1 setBuffer:bp.nonu8_buf offset:0 atIndex:5];
-                    [e1 setBytes:&dcfg length:sizeof(dcfg) atIndex:6];
-                    [e1 dispatchThreadgroups:MTLSizeMake(std::size_t(d), 1, 1)
-                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [e1 setBuffer:bp.nonu8_buf offset:0 atIndex:1];
+                    [e1 setBuffer:bp.qcol_buf offset:0 atIndex:2];
+                    [e1 setBuffer:bp.qrow_buf offset:0 atIndex:3];
+                    [e1 setBytes:&dcfg length:sizeof(dcfg) atIndex:4];
+                    [e1 setBuffer:bp.b1_buf offset:0 atIndex:5];
+                    [e1 dispatchThreadgroups:MTLSizeMake((std::size_t(d) + 31u) / 32u,
+                                                         (std::size_t(n) + 31u) / 32u, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
                     [e1 endEncoding];
 
                     id<MTLComputeCommandEncoder> e2 = [cb_ds computeCommandEncoder];
-                    [e2 setComputePipelineState:eng->ds_quantize_u8];
-                    [e2 setBuffer:x_buf offset:x_offset atIndex:0];
-                    [e2 setBuffer:bp.v2b_buf offset:0 atIndex:1];
-                    [e2 setBuffer:bp.qcol_buf offset:0 atIndex:2];
-                    [e2 setBuffer:bp.qrow_buf offset:0 atIndex:3];
+                    if (!e2) throw std::runtime_error("could not encode Metal forest dataset scan");
+                    [e2 setComputePipelineState:eng->ds_scan_u8];
+                    [e2 setBuffer:bp.qcol_buf offset:0 atIndex:0];
+                    [e2 setBuffer:bp.fk_buf offset:0 atIndex:1];
+                    [e2 setBuffer:bp.bmin_buf offset:0 atIndex:2];
+                    [e2 setBuffer:bp.nnz_buf offset:0 atIndex:3];
                     [e2 setBytes:&dcfg length:sizeof(dcfg) atIndex:4];
-                    [e2 dispatchThreadgroups:MTLSizeMake((std::size_t(d) + 31u) / 32u,
-                                                         (std::size_t(n) + 31u) / 32u, 1)
-                       threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+                    [e2 dispatchThreadgroups:MTLSizeMake(std::size_t(d), 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [e2 endEncoding];
                     [cb_ds commit];
 
                     const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
-                    const double* cdf_ptr = cdf.empty() ? nullptr : cdf.data();
-                    auto* b0_p = static_cast<CompactSample*>(bp.b0_buf.contents);
+
                     auto* b1_p = static_cast<CompactSample*>(bp.b1_buf.contents);
                     auto* mp = static_cast<GpuTreeMetaHost*>(bp.meta_buf.contents);
                     auto* sp_gpu = static_cast<FrameGpuHost*>(bp.stk_buf.contents);
@@ -782,33 +789,22 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                         thread_local std::vector<std::int32_t> boot_cnt;
                         const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
                         const std::uint32_t base_pos = std::uint32_t(ti) * std::uint32_t(n);
-                        std::uint32_t pos = base_pos;
-                        std::int32_t mw = 1;
-                        FrameGpuHost fr{};
-                        fr.par = -1;
+                        const std::int32_t* counts = nullptr;
                         if (bootstrap) {
                             if (int(boot_cnt.size()) < n) boot_cnt.resize(std::size_t(n));
-                            std::int32_t* cp = boot_cnt.data();
-                            generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, cp);
-                            for (int r = 0; r < n; ++r) {
-                                const std::int32_t w = cp[r];
-                                if (w > 0) {
-                                    if (w > mw) mw = w;
-                                    const std::uint32_t c = std::uint32_t(y_ptr[r]);
-                                    b0_p[pos++] = pack_compact_sample(std::uint32_t(r), c, std::uint32_t(w));
-                                    fr.cw[c] += std::uint32_t(w);
-                                    fr.tw += std::uint32_t(w);
-                                }
-                            }
-                        } else {
-                            for (int r = 0; r < n; ++r) {
-                                const std::uint32_t c = std::uint32_t(y_ptr[r]);
-                                b0_p[pos++] = pack_compact_sample(std::uint32_t(r), c, 1u);
-                                fr.cw[c] += 1u;
-                            }
-                            fr.tw = std::uint32_t(n);
+                            generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, boot_cnt.data(), mult_ptr);
+                            counts = boot_cnt.data();
                         }
-                        fr.sz = pos - base_pos;
+                        FrameGpuHost fr{};
+                        int mw = 1;
+                        if (group_rows) {
+                            fr = grouped_root;
+                            if (ti != 0) std::copy_n(b0_p, n, b0_p + base_pos);
+                        } else {
+                            fr.par = -1;
+                            mw = init_compact_root(n, classes, y_ptr, counts, b0_p + base_pos,
+                                                   fr.cw, fr.tw, fr.sz);
+                        }
                         mp[ti] = {
                             base_pos, fr.sz, derive_splitter_seed(tseed), fr.tw,
                             ncap, std::uint32_t(ti) * ncap, 0u, 0u, 0u, 0u, 0u, 0u
@@ -818,7 +814,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                         while (mw > cur && !global_max_w.compare_exchange_weak(cur, mw, std::memory_order_relaxed)) {}
                     });
 
-                    [cb_ds waitUntilCompleted];
+                    wait_for_forest_command(cb_ds, "Metal forest dataset quantization failed");
                     const std::uint32_t nonu8 = *static_cast<const std::uint32_t*>(bp.nonu8_buf.contents);
                     const std::int32_t max_w = global_max_w.load(std::memory_order_relaxed);
 
@@ -829,21 +825,37 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                         FastModTable fm;
                         fm.init(d + 16);
 
+                        const auto make_view = [&](const std::uint8_t* columns, const std::uint8_t* kinds,
+                                                   const std::uint8_t* very_sparse) {
+                            FastDsView view;
+                            view.rows = n;
+                            view.features = d;
+                            view.classes = classes;
+                            view.grouped_rows = group_rows;
+                            view.qcol = columns;
+                            view.qrow = static_cast<const std::uint8_t*>(bp.qrow_buf.contents);
+                            view.bmin = static_cast<const float*>(bp.bmin_buf.contents);
+                            view.kind = kinds;
+                            view.very_sparse = very_sparse;
+                            return view;
+                        };
+
                         if (gpu_mode == 0) {
-                            // Pure GPU persistent path (device="gpu"): dispatch in chunks of <= 64 TGs
-                            // so every Apple Silicon GPU stays within <= 2 TGs/core resident occupancy.
+                            // Explicit GPU requests grow up to 64 trees per dispatch.
+                            // The CPU resumes any trees that hit a stack or node limit.
                             const int gpu_chunk = 64;
                             for (int g_off = 0; g_off < n_estimators; g_off += gpu_chunk) {
                                 const int g_cnt = std::min(gpu_chunk, n_estimators - g_off);
                                 ForestGpuCfgHost cfgw{
                                     std::uint32_t(n), std::uint32_t(d), std::uint32_t(classes),
                                     std::uint32_t(max_depth), std::uint32_t(min_split), std::uint32_t(min_leaf),
-                                    std::uint32_t(max_features), wb, wm, std::uint32_t(g_cnt),
-                                    256u, hist_words, 0u, std::uint32_t(g_off), 25u, 0u
+                                    std::uint32_t(max_features), std::uint32_t(g_cnt),
+                                    hist_words, 0u, std::uint32_t(g_off), 25u
                                 };
                                 id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
                                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                                [enc setComputePipelineState:eng->persistent_tree];
+                                if (!enc) throw std::runtime_error("could not encode Metal forest training");
+                                [enc setComputePipelineState:tree_pipeline];
                                 [enc setBuffer:bp.qcol_buf offset:0 atIndex:0];
                                 [enc setBuffer:bp.qrow_buf offset:0 atIndex:1];
                                 [enc setBuffer:bp.fk_buf offset:0 atIndex:2];
@@ -861,7 +873,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                                 [enc endEncoding];
                                 [cb commit];
-                                [cb waitUntilCompleted];
+                                wait_for_forest_command(cb, "Metal forest training failed");
                             }
 
                             std::vector<std::uint8_t> vs_vec(std::size_t(d), 0u);
@@ -869,14 +881,9 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             for (int f = 0; f < d; ++f) {
                                 vs_vec[std::size_t(f)] = (nnz_p[f] * 5u <= std::uint32_t(n)) ? 1u : 0u;
                             }
-                            FastDsView ds_v;
-                            ds_v.rows = n; ds_v.features = d; ds_v.classes = classes;
-                            ds_v.qcol = static_cast<const std::uint8_t*>(bp.qcol_buf.contents);
-                            ds_v.qrow = static_cast<const std::uint8_t*>(bp.qrow_buf.contents);
-                            ds_v.bmin = static_cast<const float*>(bp.bmin_buf.contents);
-                            ds_v.kind = static_cast<const std::uint8_t*>(bp.fk_buf.contents);
-                            ds_v.very_sparse = vs_vec.data();
-                            ds_v.has_csc = false;
+                            const auto ds_v = make_view(
+                                static_cast<const std::uint8_t*>(bp.qcol_buf.contents),
+                                static_cast<const std::uint8_t*>(bp.fk_buf.contents), vs_vec.data());
 
                             const auto* gn_all = static_cast<const GpuNodeHost*>(bp.node_buf.contents);
                             const auto* gc_all = static_cast<const std::uint32_t*>(bp.cnt_buf.contents);
@@ -887,39 +894,56 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                 thread_local FastCpuWS cws;
                                 unpack_and_resume_gpu_tree(
                                     int(ti), ds_v, fm, base_params, wb, wm, int(max_w),
-                                    mp[ti], gn_all, gc_all, sp_gpu, ord_all, b0_p, b1_p, cws, out_trees[ti]);
+                                    mp[ti], gn_all, gc_all, sp_gpu, ord_all, b0_p, b1_p, cws, out_trees[ti],
+                                    random_splitter != 0);
                             });
                         } else {
-                            // Hybrid multi-wave exact GPU->CPU DFS handoff (device="auto"):
-                            // Launch Wave 1 immediately while CPU builds sparse CSC + steals full trees!
-                            const int eff_d = std::min(max_depth, 30);
-                            const double n_scale = double(n) / 60000.0;
-                            int w1_sz = 40, w2_sz = 40, max_waves = 2, min_wave = 12;
-                            int b1 = 25000, b_next = 45000, sm_w = 25, gpu_res = 0;
-                            if (eff_d <= 9) {
-                                w1_sz = std::max(1, std::min(n_estimators, (n_estimators * 54 + 50) / 100));
-                                w2_sz = w1_sz;
+                            // Budgets count work on distinct rows. Bootstrap multiplicities
+                            // change the scores, but never require another row visit.
+                            std::uint64_t active = 0;
+                            for (int t = 0; t < n_estimators; ++t) active += mp[t].na;
+                            const double mean_rows = double(active) / n_estimators;
+                            const double n_scale = std::min(double(n), 1.6 * mean_rows) / 60000.0;
+
+                            // Leave one tree per available worker (up to half the
+                            // forest) so small fits overlap CPU and GPU from the start.
+                            const int cpu_share = std::min(workers, n_estimators / 2);
+                            const int available = n_estimators - cpu_share;
+                            const int min_wave = std::min(12, std::max(4, n_estimators / 8));
+                            int w1_sz = std::min(40, available), w2_sz = 40;
+                            int max_waves = available >= w1_sz + min_wave ? 2 : 1;
+                            int b1, b_next, gpu_res = 0;
+                            if (max_depth <= 9) {
+                                w1_sz = std::min(available, (n_estimators * 54 + 50) / 100);
                                 max_waves = 1;
-                                b1 = (eff_d <= 6) ? 0 : std::max(4000, int(25000.0 * n_scale));
+                                b1 = max_depth <= 6 ? 0 : std::max(4000, int(25000.0 * n_scale));
                                 b_next = b1;
-                                sm_w = 25;
-                            } else if (eff_d <= 14) {
-                                w1_sz = std::min(n_estimators, 40);
-                                w2_sz = std::min(n_estimators, 52);
-                                max_waves = (n_estimators >= 32) ? 2 : 1;
-                                min_wave = std::min(12, std::max(4, n_estimators / 8));
+                            } else if (max_depth <= 14) {
+                                w2_sz = 52;
                                 b1 = std::max(4000, int(16000.0 * n_scale));
                                 b_next = std::max(5000, int(32000.0 * n_scale));
-                                sm_w = 25;
+                            } else if (n_estimators >= 96) {
+                                // Deep trees leave substantial CPU work after handoff.
+                                // Reserve two waves and scale their budgets by root size.
+                                max_waves = std::max(2, n_estimators / 50);
+                                if (group_rows && max_waves == 2) {
+                                    // Feed CPU workers a wider first batch sooner.
+                                    // Spend more GPU work on the final, smaller batch.
+                                    w1_sz = 48;
+                                    w2_sz = 36;
+                                    gpu_res = std::min(w1_sz + w2_sz, available);
+                                    b1 = std::max(5000, int(mean_rows * (28000.0 / 60000.0)));
+                                    b_next = std::max(6000, int(mean_rows * (90000.0 / 60000.0)));
+                                } else {
+                                    gpu_res = std::min(w1_sz + w2_sz, (n_estimators * 4) / 5);
+                                    b1 = std::max(5000, int(mean_rows * (40000.0 / 60000.0)));
+                                    b_next = std::max(6000, int(mean_rows * (70000.0 / 60000.0)));
+                                }
                             } else {
-                                w1_sz = std::min(n_estimators, 40);
-                                w2_sz = std::min(n_estimators, 40);
-                                max_waves = (n_estimators >= 32) ? 2 : 1;
-                                min_wave = std::min(12, std::max(4, n_estimators / 8));
-                                b1 = std::max(5000, int(25000.0 * n_scale));
+                                // A narrow wave has fewer full CPU trees to overlap.
+                                const double budget = std::min(25000, 10000 + 500 * w1_sz);
+                                b1 = std::max(5000, int(budget * n_scale));
                                 b_next = std::max(6000, int(45000.0 * n_scale));
-                                sm_w = 25;
-                                gpu_res = (n_estimators >= 96) ? std::min(w1_sz + w2_sz, (n_estimators * 4) / 5) : 0;
                             }
 
                             struct WaveSched {
@@ -937,6 +961,15 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                 int gpu_res = 0;
                                 std::vector<int> ready;
                                 std::size_t rhead = 0;
+                                NSString* failure = nil;
+
+                                // Signal the fitting thread instead of throwing from a Metal callback.
+                                void fail(NSString* message) {
+                                    std::lock_guard<std::mutex> lk(mtx);
+                                    failure = message;
+                                    inflight_waves = 0;
+                                    cv.notify_all();
+                                }
                             };
                             auto sched = std::make_shared<WaveSched>();
                             sched->cpu_tail = n_estimators;
@@ -944,29 +977,36 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             sched->wave_sz = w2_sz;
                             sched->min_wave = min_wave;
                             sched->b_next = b_next;
-                            sched->sm_w = sm_w;
                             sched->gpu_res = gpu_res;
                             sched->ready.reserve(std::size_t(n_estimators));
 
                             id<MTLCommandQueue> mq = eng->queue;
-                            id<MTLComputePipelineState> p_tree = eng->persistent_tree;
+                            id<MTLComputePipelineState> p_tree = tree_pipeline;
                             id<MTLBuffer> b_qcol = bp.qcol_buf, b_qrow = bp.qrow_buf;
                             id<MTLBuffer> b_fk = bp.fk_buf, b_bmin = bp.bmin_buf;
                             id<MTLBuffer> b_b0 = bp.b0_buf, b_b1 = bp.b1_buf;
                             id<MTLBuffer> b_meta = bp.meta_buf, b_stk = bp.stk_buf;
                             id<MTLBuffer> b_node = bp.node_buf, b_cnt = bp.cnt_buf, b_ord = bp.ord_buf;
 
-                            auto launch_wave = std::make_shared<std::function<void(int, int, int)>>();
+                            // Each completion handler keeps the launcher alive until it returns.
+                            // Avoid a self-reference that needs clearing while a callback may still run.
+                            using Launcher = std::function<void(int, int, int)>;
+                            auto launch_wave = std::make_shared<Launcher>();
+                            std::weak_ptr<Launcher> weak_launcher = launch_wave;
                             *launch_wave = [=](int start, int cnt, int budget) {
                                 ForestGpuCfgHost cfgw{
                                     std::uint32_t(n), std::uint32_t(d), std::uint32_t(classes),
                                     std::uint32_t(max_depth), std::uint32_t(min_split), std::uint32_t(min_leaf),
-                                    std::uint32_t(max_features), wb, wm, std::uint32_t(cnt),
-                                    256u, hist_words, std::uint32_t(budget),
-                                    std::uint32_t(start), std::uint32_t(sched->sm_w), 0u
+                                    std::uint32_t(max_features), std::uint32_t(cnt),
+                                    hist_words, std::uint32_t(budget),
+                                    std::uint32_t(start), std::uint32_t(sched->sm_w)
                                 };
                                 id<MTLCommandBuffer> cb = [mq commandBuffer];
                                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                if (!enc) {
+                                    sched->fail(@"could not encode Metal forest training wave");
+                                    return;
+                                }
                                 [enc setComputePipelineState:p_tree];
                                 [enc setBuffer:b_qcol offset:0 atIndex:0];
                                 [enc setBuffer:b_qrow offset:0 atIndex:1];
@@ -984,7 +1024,13 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                 [enc dispatchThreadgroups:MTLSizeMake(std::size_t(cnt), 1, 1)
                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                                 [enc endEncoding];
-                                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                                auto next_wave = weak_launcher.lock();
+                                [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                                    if (completed.status != MTLCommandBufferStatusCompleted) {
+                                        sched->fail(completed.error.localizedDescription
+                                                    ?: @"Metal forest training wave failed");
+                                        return;
+                                    }
                                     int next_start = -1, next_cnt = 0, next_b = 0;
                                     {
                                         std::lock_guard<std::mutex> lk(sched->mtx);
@@ -1001,14 +1047,13 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                         }
                                         sched->cv.notify_all();
                                     }
-                                    if (next_start >= 0) (*launch_wave)(next_start, next_cnt, next_b);
+                                    if (next_start >= 0) (*next_wave)(next_start, next_cnt, next_b);
                                 }];
                                 [cb commit];
                             };
 
                             // Launch Wave 1 immediately so GPU runs concurrently with CPU CSC build!
                             {
-                                std::lock_guard<std::mutex> lk(sched->mtx);
                                 const int w1 = std::min(w1_sz, sched->cpu_tail - sched->gpu_head);
                                 sched->gpu_head = w1;
                                 sched->waves_launched = 1;
@@ -1026,7 +1071,8 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             std::size_t tot_csc = 0u;
                             for (int f = 0; f < d; ++f) {
                                 bp.vs_vec[std::size_t(f)] = (nnz_p[f] * 5u <= std::uint32_t(n)) ? 1u : 0u;
-                                const bool want_csc = (fk_p[f] == 2u) && (nnz_p[f] > 0u) &&
+                                const bool want_csc = (fk_p[f] == 2u || (random_splitter && fk_p[f] == 1u)) &&
+                                                      (nnz_p[f] > 0u) &&
                                                       (nnz_p[f] * 20u <= std::uint32_t(n) * 7u);
                                 bp.csc_nnz[std::size_t(f)] = want_csc ? int(nnz_p[f]) : 0;
                                 bp.csc_off[std::size_t(f)] = tot_csc;
@@ -1039,21 +1085,11 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                     if (bp.csc_nnz[f] == 0) return;
                                     std::uint32_t* out_c = bp.csc_data.data() + bp.csc_off[f];
                                     const std::uint8_t* col = qcol_p + f * std::size_t(n);
-                                    int pos = 0;
-                                    for (int r = 0; r < n; ++r) {
-                                        if (col[r]) out_c[pos++] = (std::uint32_t(r) << 8u) | std::uint32_t(col[r]);
-                                    }
-                                    bp.csc_nnz[f] = pos;
+                                    write_sparse_column(col, n, out_c);
                                 });
                             }
 
-                            FastDsView ds_v;
-                            ds_v.rows = n; ds_v.features = d; ds_v.classes = classes;
-                            ds_v.qcol = qcol_p;
-                            ds_v.qrow = static_cast<const std::uint8_t*>(bp.qrow_buf.contents);
-                            ds_v.bmin = static_cast<const float*>(bp.bmin_buf.contents);
-                            ds_v.kind = fk_p;
-                            ds_v.very_sparse = bp.vs_vec.data();
+                            auto ds_v = make_view(qcol_p, fk_p, bp.vs_vec.data());
                             ds_v.csc_nnz = bp.csc_nnz.data();
                             ds_v.csc_off = bp.csc_off.data();
                             ds_v.csc_data = tot_csc > 0u ? bp.csc_data.data() : nullptr;
@@ -1071,6 +1107,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                     {
                                         std::unique_lock<std::mutex> lk(sched->mtx);
                                         while (true) {
+                                            if (sched->failure) break;
                                             if (sched->rhead < sched->ready.size()) {
                                                 t = sched->ready[sched->rhead++];
                                                 mode = 1;
@@ -1096,83 +1133,49 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                     if (mode == 1) {
                                         unpack_and_resume_gpu_tree(
                                             t, ds_v, fm, base_params, wb, wm, int(max_w),
-                                            mp[t], gn_all, gc_all, sp_gpu, ord_all, b0_p, b1_p, cws, out_trees[std::size_t(t)]);
+                                            mp[t], gn_all, gc_all, sp_gpu, ord_all, b0_p, b1_p, cws,
+                                            out_trees[std::size_t(t)], random_splitter != 0);
                                     } else {
-                                        std::uint16_t ord_stack[1024];
-                                        std::uint16_t* ord_loc = ord_stack;
-                                        if (d > 1024) {
-                                            if (int(cws.ord_heap.size()) < d) cws.ord_heap.resize(std::size_t(d));
-                                            ord_loc = cws.ord_heap.data();
-                                        }
-                                        for (int f = 0; f < d; ++f) ord_loc[f] = std::uint16_t(f);
-
-                                        const FrameGpuHost& fr = sp_gpu[std::size_t(t) * 64u];
-                                        FastFrame rf{0, int(fr.sz), 0, 0, -1, false, std::int64_t(fr.tw), 0, {}};
-                                        std::int64_t sq = 0;
-                                        for (int c = 0; c < classes; ++c) {
-                                            rf.cw[c] = std::int64_t(fr.cw[c]);
-                                            sq += rf.cw[c] * rf.cw[c];
-                                        }
-                                        rf.squares = sq;
-                                        cws.stk_vec.clear();
-                                        cws.stk_vec.reserve(64u);
-                                        cws.stk_vec.push_back(rf);
-
-                                        auto& out = out_trees[std::size_t(t)];
-                                        out.nodes.clear();
-                                        out.counts_i32.clear();
-                                        out.counts_f64.clear();
-                                        out.weighted_f64 = false;
-                                        out.depth = 0;
-                                        const std::size_t est_nodes = (max_depth > 0 && max_depth <= 10)
-                                            ? std::size_t(1u << (max_depth + 1))
-                                            : std::size_t(std::min(n * 2, 14000));
-                                        if (out.nodes.capacity() < est_nodes) out.nodes.reserve(est_nodes);
-                                        if (out.counts_i32.capacity() < est_nodes * std::size_t(classes))
-                                            out.counts_i32.reserve(est_nodes * std::size_t(classes));
-                                        run_dfs_cpu_v8(ds_v, fm, base_params, wb, wm, int(max_w),
-                                                       b0_p + mp[t].sb, b1_p + mp[t].sb, int(mp[t].na),
-                                                       ord_loc, cws.stk_vec, mp[t].seed, cws, out);
+                                        const auto& fr = sp_gpu[std::size_t(t) * 64u];
+                                        FastFrame root{0, int(fr.sz), 0, 0, -1, false, fr.tw, 0, {}};
+                                        std::copy_n(fr.cw, classes, root.cw);
+                                        build_compact_tree(ds_v, fm, base_params, max_w, root,
+                                                           b0_p + mp[t].sb, b1_p + mp[t].sb, mp[t].seed,
+                                                           cws, out_trees[std::size_t(t)], random_splitter);
                                     }
                                 }
                             });
-                            // Clear recursive std::function cycle so WaveSched + buffers release cleanly.
-                            *launch_wave = nullptr;
+                            if (sched->failure) throw std::runtime_error(sched->failure.UTF8String);
                         }
 
-                        if (!bootstrap && has_sw && sw_const != 1.) {
-                            for (int ti = 0; ti < n_estimators; ++ti) {
-                                auto& bt = out_trees[std::size_t(ti)];
-                                bt.counts_f64.resize(bt.counts_i32.size());
-                                for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
-                                    bt.counts_f64[j] = double(bt.counts_i32[j]) * sw_const;
-                                bt.counts_i32.clear();
-                                bt.weighted_f64 = true;
-                            }
+                        if (bw.scale_counts()) {
+                            for (int ti = 0; ti < n_estimators; ++ti)
+                                out_trees[std::size_t(ti)].scale_counts(bw.constant);
                         }
                         used_fast_persistent = true;
                         used_shared_trees = true;
                     }
                 }
 
-                if (!used_fast_persistent && gpu_mode == 1) {
-                    // For device="auto", hand non-u8 / ineligible inputs back to CPU native engine
-                    // (which validates NaN/Inf and uses exact quantile CPU histograms).
+                if (!used_fast_persistent && (gpu_mode == 1 || random_splitter)) {
+                    // The histogram fallback below only supports the best splitter.
+                    // Python handles unsupported forced GPU inputs and auto dispatch.
                     auto_fallback_cpu = true;
                 } else if (!used_fast_persistent) {
                     if (shared_buf_lk.owns_lock()) shared_buf_lk.unlock();
                     local_trees.resize(static_cast<std::size_t>(n_estimators));
                     auto& trees = local_trees;
                     ForestDataset dataset;
+                    if (legacy_zero_tolerance) dataset.tolerance = 0.f;
                     dataset.build(x_ptr, n, d, classes, workers, true);
 
-                    if (!dataset.use_binning || (!bootstrap && has_sw && !(sw_uniform && sw_const > 0.)) ||
+                    if (!dataset.use_binning || !bw.integer() ||
                         (bootstrap && balanced_subsample != 0) ||
-                        (bootstrap && n_samples_bootstrap > INT32_MAX)) {
+                        (bootstrap && bw.total_bound > INT32_MAX)) {
                         // Unsupported on GPU histogram path -> fall back cleanly on host for small/f64-weighted.
                         // (Explicit GPU caller validates weights before calling; small n < 64 still succeeds.)
                         const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
-                        const double* cdf_ptr = cdf.empty() ? nullptr : cdf.data();
+
                         parallel_for(std::size_t(n_estimators), std::min(workers, n_estimators),
                                      double(n_estimators) * double(n) * 20., [&](std::size_t ti) {
                             const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
@@ -1183,21 +1186,16 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             std::int64_t tw = n;
                             if (bootstrap) {
                                 counts.resize(std::size_t(n));
-                                generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data());
+                                generate_bootstrap_counts(tseed, n, n_samples_bootstrap, cdf_ptr, counts.data(),
+                                                          mult_ptr);
                                 cptr = counts.data();
-                                tw = n_samples_bootstrap;
+                                tw = 0;
+                                for (int i = 0; i < n; ++i) tw += counts[std::size_t(i)];
                             }
                             tp.min_weight_leaf = min_weight_fraction_leaf * double(tw);
                             IntTreeWorkspace ws;
                             build_tree_int(dataset, y_ptr, cptr, tp, sseed, ws, trees[ti]);
-                            if (!bootstrap && has_sw && sw_const != 1.) {
-                                auto& bt = trees[ti];
-                                bt.counts_f64.resize(bt.counts_i32.size());
-                                for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
-                                    bt.counts_f64[j] = double(bt.counts_i32[j]) * sw_const;
-                                bt.counts_i32.clear();
-                                bt.weighted_f64 = true;
-                            }
+                            if (bw.scale_counts()) trees[ti].scale_counts(bw.constant);
                         });
                     } else {
                 // Zero-copy borrow qbin on Metal shared memory!
@@ -1206,7 +1204,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                     eng->device, dataset.qbin.data(), dataset.qbin.size(), q_offset);
 
                 const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
-                const double* cdf_ptr = cdf.empty() ? nullptr : cdf.data();
+
                 const bool need_cnt = (min_leaf > 1);
                 const std::size_t hist_cells = 256u * std::size_t(classes);
                 const unsigned replicas = (classes <= 4) ? 4u : ((classes <= 8) ? 2u : 1u);
@@ -1267,7 +1265,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             auto& cnt = batch_counts[bi];
                             cnt.resize(std::size_t(n));
                             generate_bootstrap_counts(std::uint32_t(seed_ptr[b0 + int(bi)]),
-                                                      n, n_samples_bootstrap, cdf_ptr, cnt.data());
+                                                      n, n_samples_bootstrap, cdf_ptr, cnt.data(), mult_ptr);
                             int na = 0;
                             std::int32_t mw = 1;
                             for (int r = 0; r < n; ++r) {
@@ -1435,11 +1433,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             int f_i = d, f_j = known, n_drawn = 0, n_visited = 0, n_spec = 0;
                             while (f_i > f_j && (n_visited < max_features || n_spec == 0)) {
                                 ++n_visited;
-                                if (sp_seed == 0u) sp_seed = 1u;
-                                sp_seed ^= sp_seed << 13;
-                                sp_seed ^= sp_seed >> 17;
-                                sp_seed ^= sp_seed << 5;
-                                int j = n_drawn + int((sp_seed & 0x7fffffffu) %
+                                int j = n_drawn + int(forest_draw(sp_seed) %
                                                       std::uint32_t(f_i - f_j + known - n_drawn));
                                 if (j < known) {
                                     std::swap(tmp_order[std::size_t(n_drawn++)], tmp_order[std::size_t(j)]);
@@ -1486,7 +1480,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
 
                         const std::uint32_t total_hists = next_single_out;
 
-                        // Phase C: Submit ONE Metal command buffer for ALL histograms in this round!
+                        // Phase C: Submit all histograms for this round in one command buffer.
                         if (total_hists > 0) {
                             ensure_mtl_buffer(eng->device, hist_buf,
                                               std::size_t(total_hists) * hist_cells * sizeof(std::uint32_t));
@@ -1502,6 +1496,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
 
                             if (n_tiled_hists > 0) {
                                 id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                                if (!blit) throw std::runtime_error("could not clear Metal forest histograms");
                                 [blit fillBuffer:hist_buf
                                            range:NSMakeRange(0, std::size_t(n_tiled_hists) * hist_cells * sizeof(std::uint32_t))
                                            value:0];
@@ -1516,53 +1511,32 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
                             if (!enc) throw std::runtime_error("could not encode Metal forest histograms");
 
-                            if (!tiled_tasks.empty()) {
-                                ensure_mtl_buffer(eng->device, tiled_tasks_buf,
-                                                  tiled_tasks.size() * sizeof(HistTask));
-                                std::memcpy(tiled_tasks_buf.contents, tiled_tasks.data(),
-                                            tiled_tasks.size() * sizeof(HistTask));
+                            const auto dispatch_histograms = [&](const std::vector<HistTask>& tasks,
+                                                                 id<MTLBuffer> __strong& task_buf,
+                                                                 id<MTLComputePipelineState> pipeline) {
+                                if (tasks.empty()) return;
+                                const auto bytes = tasks.size() * sizeof(HistTask);
+                                ensure_mtl_buffer(eng->device, task_buf, bytes);
+                                std::memcpy(task_buf.contents, tasks.data(), bytes);
                                 HistConfig cfg{std::uint32_t(n), std::uint32_t(classes), w_bits, w_mask,
-                                               need_cnt ? 1u : 0u, replicas,
-                                               std::uint32_t(tiled_tasks.size()), 0u};
-                                [enc setComputePipelineState:eng->hist_tiled];
+                                               need_cnt ? 1u : 0u, replicas, std::uint32_t(tasks.size()), 0u};
+                                [enc setComputePipelineState:pipeline];
                                 [enc setBuffer:qbin_buf offset:q_offset atIndex:0];
                                 [enc setBuffer:samples_buf offset:0 atIndex:1];
-                                [enc setBuffer:tiled_tasks_buf offset:0 atIndex:2];
+                                [enc setBuffer:task_buf offset:0 atIndex:2];
                                 [enc setBuffer:hist_buf offset:0 atIndex:3];
                                 [enc setBuffer:cnt_buf offset:0 atIndex:4];
                                 [enc setBytes:&cfg length:sizeof(cfg) atIndex:5];
                                 [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
-                                [enc dispatchThreadgroups:MTLSizeMake(tiled_tasks.size(), 1, 1)
+                                [enc dispatchThreadgroups:MTLSizeMake(tasks.size(), 1, 1)
                                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                            }
-
-                            if (!single_tasks.empty()) {
-                                ensure_mtl_buffer(eng->device, single_tasks_buf,
-                                                  single_tasks.size() * sizeof(HistTask));
-                                std::memcpy(single_tasks_buf.contents, single_tasks.data(),
-                                            single_tasks.size() * sizeof(HistTask));
-                                HistConfig cfg{std::uint32_t(n), std::uint32_t(classes), w_bits, w_mask,
-                                               need_cnt ? 1u : 0u, replicas,
-                                               std::uint32_t(single_tasks.size()), 0u};
-                                [enc setComputePipelineState:eng->hist_single];
-                                [enc setBuffer:qbin_buf offset:q_offset atIndex:0];
-                                [enc setBuffer:samples_buf offset:0 atIndex:1];
-                                [enc setBuffer:single_tasks_buf offset:0 atIndex:2];
-                                [enc setBuffer:hist_buf offset:0 atIndex:3];
-                                [enc setBuffer:cnt_buf offset:0 atIndex:4];
-                                [enc setBytes:&cfg length:sizeof(cfg) atIndex:5];
-                                [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
-                                [enc dispatchThreadgroups:MTLSizeMake(single_tasks.size(), 1, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                            }
+                            };
+                            dispatch_histograms(tiled_tasks, tiled_tasks_buf, eng->hist_tiled);
+                            dispatch_histograms(single_tasks, single_tasks_buf, eng->hist_single);
 
                             [enc endEncoding];
                             [cmd commit];
-                            [cmd waitUntilCompleted];
-                            if (cmd.status == MTLCommandBufferStatusError) {
-                                throw std::runtime_error(cmd.error.localizedDescription.UTF8String
-                                                         ?: "Metal forest histogram dispatch failed");
-                            }
+                            wait_for_forest_command(cmd, "Metal forest histogram dispatch failed");
                         }
 
                         // Phase D: Parallel across ready trees on CPU — replay exact RNG over GPU
@@ -1615,11 +1589,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
 
                             while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
                                 ++n_visited;
-                                if (st.seed == 0u) st.seed = 1u;
-                                st.seed ^= st.seed << 13;
-                                st.seed ^= st.seed >> 17;
-                                st.seed ^= st.seed << 5;
-                                int j = n_drawn + int((st.seed & 0x7fffffffu) %
+                                int j = n_drawn + int(forest_draw(st.seed) %
                                                       std::uint32_t(f_i - f_j + known - n_drawn));
                                 if (j < known) {
                                     std::swap(st.order[std::size_t(n_drawn++)], st.order[std::size_t(j)]);
@@ -1688,7 +1658,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                                         if (v < lo) lo = v;
                                         if (v > hi) hi = v;
                                     }
-                                    if (hi <= lo + feature_tolerance) {
+                                    if (hi <= lo + dataset.tolerance) {
                                         std::swap(st.order[std::size_t(f_j++)], st.order[std::size_t(j)]);
                                         continue;
                                     }
@@ -1757,16 +1727,8 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
                         });
                     }
 
-                    // Scale uniform non-unit weights if bootstrap=False && sw_const != 1.0
-                    if (!bootstrap && has_sw && sw_const != 1.) {
-                        for (int ti = b0; ti < b1; ++ti) {
-                            auto& bt = trees[std::size_t(ti)];
-                            bt.counts_f64.resize(bt.counts_i32.size());
-                            for (std::size_t j = 0; j < bt.counts_i32.size(); ++j)
-                                bt.counts_f64[j] = double(bt.counts_i32[j]) * sw_const;
-                            bt.counts_i32.clear();
-                            bt.weighted_f64 = true;
-                        }
+                    if (bw.scale_counts()) {
+                        for (int ti = b0; ti < b1; ++ti) trees[std::size_t(ti)].scale_counts(bw.constant);
                     }
                 }
                 }
@@ -1862,7 +1824,12 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
             return nullptr;
         }
         payload_ptr = PyBytes_AS_STRING(payload_obj);
-        payload_width = std::uint32_t(std::size_t(PyBytes_GET_SIZE(payload_obj)) / std::size_t(n_classes));
+        const auto width = std::size_t(PyBytes_GET_SIZE(payload_obj)) / std::size_t(n_classes);
+        if (width > UINT32_MAX) {
+            PyErr_SetString(PyExc_ValueError, "class payload width exceeds Metal indexing range");
+            return nullptr;
+        }
+        payload_width = std::uint32_t(width);
     }
 
     std::vector<const char*> packed_ptrs(static_cast<std::size_t>(n_trees));
@@ -1879,7 +1846,9 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
             return nullptr;
         }
         for (Py_ssize_t t = 0; t < n_trees; ++t) {
-            is_f64_tree[std::size_t(t)] = PyObject_IsTrue(PyList_GET_ITEM(f64_flags_obj, t)) ? 1u : 0u;
+            const int flag = PyObject_IsTrue(PyList_GET_ITEM(f64_flags_obj, t));
+            if (flag < 0) return nullptr;
+            is_f64_tree[std::size_t(t)] = std::uint8_t(flag);
         }
     }
 
@@ -1951,30 +1920,27 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                                               options:MTLResourceStorageModeShared];
                 if (!plan->nodes[0] || !plan->nodes[1] || !plan->tree_offsets) throw std::bad_alloc();
 
-                if (n_classes > 2) {
-                    const std::size_t lp_bytes = std::max<std::size_t>(
-                        64u, total_leaves * std::size_t(n_classes) * sizeof(Float2));
-                    plan->leaf_probs = [eng->device newBufferWithLength:lp_bytes
-                                                                options:MTLResourceStorageModeShared];
-                    if (!plan->leaf_probs) throw std::bad_alloc();
-                } else {
-                    plan->leaf_probs = [eng->device newBufferWithLength:64u
-                                                                options:MTLResourceStorageModeShared];
-                }
+                // Binary count trees keep p0 inline. A pre-normalized tree can
+                // have p0 == 1 and p1 > 0, so store its p1 independently.
+                const std::size_t lp_width = n_classes > 2 ? n_classes : (n_classes == 2 && !is_counts);
+                const std::size_t lp_bytes = std::max<std::size_t>(64u, total_leaves * lp_width * sizeof(Float2));
+                plan->leaf_probs = [eng->device newBufferWithLength:lp_bytes
+                                                            options:MTLResourceStorageModeShared];
+                if (!plan->leaf_probs) throw std::bad_alloc();
                 if (payload_ptr) {
                     plan->payload_buf = [eng->device newBufferWithBytes:payload_ptr
                                                                  length:std::size_t(n_classes) * payload_width
                                                                 options:MTLResourceStorageModeShared];
-                    if (!plan->payload_buf) throw std::bad_alloc();
                 } else {
                     plan->payload_buf = [eng->device newBufferWithLength:64u
                                                                  options:MTLResourceStorageModeShared];
                 }
+                if (!plan->payload_buf) throw std::bad_alloc();
 
                 auto* n32 = static_cast<MetalForestNode*>(plan->nodes[0].contents);
                 auto* n64 = static_cast<MetalForestNode*>(plan->nodes[1].contents);
                 auto* toff = static_cast<std::uint32_t*>(plan->tree_offsets.contents);
-                auto* lp_dst = (n_classes > 2) ? static_cast<Float2*>(plan->leaf_probs.contents) : nullptr;
+                auto* lp_dst = static_cast<Float2*>(plan->leaf_probs.contents);
 
                 std::vector<std::size_t> leaf_offsets(static_cast<std::size_t>(n_trees));
                 std::size_t off = 0, loff = 0;
@@ -2031,6 +1997,9 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                     }
                                 } else {
                                     p0 = vals[std::size_t(id) * 2u];
+                                    const std::size_t lidx = base_leaf + leaf_local;
+                                    lp_dst[lidx] = split_df(vals[std::size_t(id) * 2u + 1u]);
+                                    mn.child = std::uint32_t(lidx + 1u);
                                 }
                                 const Float2 df = split_df(p0);
                                 std::memcpy(&mn.lo, &df.x, 4);
@@ -2048,13 +2017,11 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                     if (f64_c) {
                                         const double* sp = cnt64 + std::size_t(id) * std::size_t(n_classes);
                                         for (int c = 0; c < n_classes; ++c) tot += sp[c];
-                                        const double inv = 1. / tot;
-                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(sp[c] * inv);
+                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(sp[c] / tot);
                                     } else {
                                         const std::int32_t* sp = cnt32 + std::size_t(id) * std::size_t(n_classes);
                                         for (int c = 0; c < n_classes; ++c) tot += double(sp[c]);
-                                        const double inv = 1. / tot;
-                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(double(sp[c]) * inv);
+                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(double(sp[c]) / tot);
                                     }
                                 } else {
                                     const double* src_p = vals + std::size_t(id) * std::size_t(n_classes);
@@ -2212,7 +2179,7 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
     Buffer x;
     if (!get_buffer(x_obj, x, false, "X", doubles ? DType::f64 : DType::f32, 2)) return nullptr;
     const Py_ssize_t rows = x.dim(0);
-    if (rows <= 0 || rows > UINT32_MAX || std::uint32_t(x.dim(1)) != plan->n_features ||
+    if (rows <= 0 || rows > UINT32_MAX || x.dim(1) != Py_ssize_t(plan->n_features) ||
         mode < 0 || mode > 2) {
         PyErr_SetString(PyExc_ValueError, "invalid Metal forest query shape or mode");
         return nullptr;
@@ -2264,20 +2231,20 @@ PyObject* predict_forest(PyObject*, PyObject* args) {
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilCompleted];
-            if (cmd.status == MTLCommandBufferStatusError)
-                throw std::runtime_error(cmd.error.localizedDescription.UTF8String ?: "Metal forest query failed");
+            wait_for_forest_command(cmd, "Metal forest query failed");
 
             valid = (*static_cast<std::uint32_t*>(out.contents) == 0u);
             if (valid && mode == 0) {
-                // Convert Dekker float2 sums in-place to exact averaged float64 probabilities.
-                const double inv_t = 1. / double(plan->n_trees);
+                // Divide like the CPU predictor. A rounded reciprocal can break ties.
                 const std::size_t count = std::size_t(rows) * std::size_t(plan->n_classes);
-                auto* f2 = reinterpret_cast<const Float2*>(static_cast<char*>(out.contents) + 16);
-                auto* d64 = reinterpret_cast<double*>(static_cast<char*>(out.contents) + 16);
+                // Convert the shared buffer in place without aliasing Float2 and double.
+                static_assert(sizeof(Float2) == sizeof(double));
+                char* data = static_cast<char*>(out.contents) + 16;
                 for (std::size_t i = 0; i < count; ++i) {
-                    const Float2 v = f2[i];
-                    d64[i] = (double(v.x) + double(v.y)) * inv_t;
+                    Float2 v;
+                    std::memcpy(&v, data + i * sizeof(v), sizeof(v));
+                    const double p = (double(v.x) + double(v.y)) / double(plan->n_trees);
+                    std::memcpy(data + i * sizeof(p), &p, sizeof(p));
                 }
             }
         } catch (...) {
@@ -2303,7 +2270,7 @@ PyMethodDef methods[] = {
     {"ready", ready, METH_NOARGS, "Whether Metal forest pipelines are initialized."},
     {"prepare", prepare, METH_NOARGS, "Start asynchronous Metal forest pipeline initialization."},
     {"fit_forest", fit_forest, METH_VARARGS,
-     "Build an exact dense Gini Random Forest with Metal histogram coalescing."},
+     "Train a dense Gini forest with best or randomized thresholds."},
     {"prepare_query", prepare_query, METH_VARARGS,
      "Upload compact flat BFS forest query buffers to Metal shared memory."},
     {"predict_forest", predict_forest, METH_VARARGS,

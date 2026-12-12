@@ -1,0 +1,92 @@
+--- a/_forest_cpu_native.cpp
++++ b/_forest_cpu_native.cpp
+@@ -82,5 +82,7 @@
+         general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
+         const unsigned seed = gf.seed_is_splitter ? tseed : derive_splitter_seed(tseed);
++        const auto bt = general::ticks();
+         builder.build(ws->weights.data(), seed, trees[ti]);
++        trees[ti].tree_ns = general::ticks()-bt;
+         pool.put(std::move(ws));
+     });
+@@ -780,4 +782,6 @@
+     ds.random_splitter = random_splitter != 0;
+     ds.legacy_random_constant = legacy_random_constant != 0;
++    const auto start = general::ticks();
++    long long prep = 0, done = 0;
+     FastU8CpuDataset byte_data;
+     std::vector<general::GenTree> trees(static_cast<std::size_t>(n_estimators));
+@@ -874,5 +878,7 @@
+         gf.faithful = faithful;
+         gf.seed_is_splitter = seed_is_splitter != 0;
++        prep = general::ticks();
+         run_general_trees(ds, crit, wp, gf, seeds.data<const std::int32_t>(), n_estimators, workers, trees);
++        done = general::ticks();
+     } catch (...) {
+         error = std::current_exception();
+@@ -910,4 +916,13 @@
+         PyList_SET_ITEM(lists[3], i, ml);
+     }
++    const auto copied = general::ticks();
++    long long total[7][7] = {}, worker = 0;
++    for (const auto& t : trees) {
++        worker += t.tree_ns;
++        for (int i=0; i<7; ++i) for (int j=0; j<7; ++j) total[i][j] += t.metrics[i][j];
++    }
++    std::fprintf(stderr,"profile %lld %lld %lld %lld", prep-start, done-prep, copied-done, worker);
++    for (const auto& row : total) for (const auto v : row) std::fprintf(stderr," %lld",v);
++    std::fprintf(stderr,"\n");
+     return result;
+ }
+--- a/_forest_general.h
++++ b/_forest_general.h
+@@ -32,4 +32,5 @@
+
+ #pragma GCC visibility push(hidden)
++#include <chrono>
+ namespace mlx_forest {
+ namespace general {
+@@ -357,5 +358,12 @@
+ };
+
++inline long long ticks() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
+ struct GenTree {
++    long long metrics[7][7] = {};
++    long long tree_ns = 0;
+     std::vector<Node> nodes;
+     // Class counts per node. When summation can round, the last column
+@@ -752,5 +760,11 @@
+             double il = 0., ir = 0.;
+             if (!leaf) {
++                const int b = m<=8?0:m<=32?1:m<=128?2:m<=512?3:m<=2048?4:m<=8192?5:6;
++                count_ = out.metrics[b];
++                count_[0]++;
++                count_[1] += m;
++                auto ts = ticks();
+                 known = split_node(src, m, wt, fr.known, fr.begin, best);
++                count_[2] += ticks()-ts;
+                 if (best.feature < 0) {
+                     leaf = true;
+@@ -829,4 +843,5 @@
+
+ private:
++    long long* count_ = nullptr;
+     const Dataset& ds_;
+     const Criterion& crit_;
+@@ -995,4 +1010,6 @@
+     bool evaluate_random_bins(int f, const Sample* s, int m, double wt, Best& best) {
+         if (ds_.bins.kind[f] == 0) return false;
++        count_[3]++;
++        count_[4] += m;
+         const auto* col = ds_.bins.col_q(f);
+         const float* levels = ds_.bins.bmin + std::size_t(f) * 256;
+@@ -1006,4 +1023,6 @@
+         }
+         if (lo == hi) return false;
++        count_[5]++;
++        count_[6] += m;
+         const double threshold = random_threshold(levels[lo], levels[hi]);
+         const int cut = int(std::upper_bound(levels + lo, levels + hi, threshold) - levels);

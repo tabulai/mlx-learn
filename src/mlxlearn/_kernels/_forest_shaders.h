@@ -1,5 +1,5 @@
-// Metal shaders for exact dense CART Random Forest histogram batches and flat
-// BFS forest inference on Apple Silicon unified memory.
+// Random Forest histogram batches and flat breadth-first inference shared by
+// RandomForestClassifier and ExtraTreesClassifier.
 #pragma once
 
 static const char* forest_metal_msl = R"FOREST(
@@ -218,7 +218,8 @@ inline bool q_check_finite(device const ulong* x, ulong start, ulong count, uint
     return bad;
 }
 
-// Exact Dekker double-float (hi, lo) two-sum addition (~48 bits precision).
+// Compensated hi/lo sums retain about 48 bits. The Python caller rechecks
+// close class decisions with the float64 CPU traversal.
 inline float2 df_add(float2 a, float2 b) {
     float s = a.x + b.x;
     float v = s - a.x;
@@ -230,6 +231,18 @@ inline float2 df_add(float2 a, float2 b) {
 
 inline bool df_gt(float2 a, float2 b) {
     return (a.x > b.x) || (a.x == b.x && a.y > b.y);
+}
+
+template <typename T>
+inline ForestQueryNode q_leaf(device const T* obs, device const ForestQueryNode* tree, uint checked) {
+    ForestQueryNode n = tree[0];
+    while (!(n.column & 0x80000000u)) {
+        const T v = obs[n.column];
+        bool go_r = q_right_of(v, n);
+        if (!checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
+        n = tree[(n.child & 0x7fffffffu) + uint(go_r)];
+    }
+    return n;
 }
 
 template <typename T>
@@ -257,14 +270,7 @@ inline void forest_query_core(device const T* x,
     if (p.mode == 2u) {
         device ulong* dst = reinterpret_cast<device ulong*>(out) + ulong(row) * p.n_trees;
         for (uint t = 0u; t < p.n_trees; ++t) {
-            device const ForestQueryNode* qn = nodes + tree_offsets[t];
-            ForestQueryNode n = qn[0];
-            while (!(n.column & 0x80000000u)) {
-                const T v = obs[n.column];
-                bool go_r = q_right_of(v, n);
-                if (!p.checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
-                n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
-            }
+            const ForestQueryNode n = q_leaf(obs, nodes + tree_offsets[t], p.checked);
             dst[t] = ulong(n.column & 0x7fffffffu);
         }
         return;
@@ -274,16 +280,10 @@ inline void forest_query_core(device const T* x,
         float2 acc0 = float2(0.f, 0.f);
         float2 acc1 = float2(0.f, 0.f);
         for (uint t = 0u; t < p.n_trees; ++t) {
-            device const ForestQueryNode* qn = nodes + tree_offsets[t];
-            ForestQueryNode n = qn[0];
-            while (!(n.column & 0x80000000u)) {
-                const T v = obs[n.column];
-                bool go_r = q_right_of(v, n);
-                if (!p.checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
-                n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
-            }
+            const ForestQueryNode n = q_leaf(obs, nodes + tree_offsets[t], p.checked);
             const float2 p0 = float2(as_type<float>(n.lo), as_type<float>(n.hi));
-            const float2 p1 = df_add(float2(1.f, 0.f), float2(-p0.x, -p0.y));
+            const float2 p1 = n.child ? leaf_probs[n.child - 1u]
+                                      : df_add(float2(1.f, 0.f), float2(-p0.x, -p0.y));
             acc0 = df_add(acc0, p0);
             acc1 = df_add(acc1, p1);
         }
@@ -322,14 +322,7 @@ inline void forest_query_core(device const T* x,
         float2 acc[16];
         for (uint c = 0u; c < k; ++c) acc[c] = float2(0.f, 0.f);
         for (uint t = 0u; t < p.n_trees; ++t) {
-            device const ForestQueryNode* qn = nodes + tree_offsets[t];
-            ForestQueryNode n = qn[0];
-            while (!(n.column & 0x80000000u)) {
-                const T v = obs[n.column];
-                bool go_r = q_right_of(v, n);
-                if (!p.checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
-                n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
-            }
+            const ForestQueryNode n = q_leaf(obs, nodes + tree_offsets[t], p.checked);
             device const float2* lp = leaf_probs + ulong(n.child) * k;
             for (uint c = 0u; c < k; ++c) acc[c] = df_add(acc[c], lp[c]);
         }
@@ -356,14 +349,7 @@ inline void forest_query_core(device const T* x,
             device float2* dst = reinterpret_cast<device float2*>(out) + ulong(row) * k;
             for (uint c = 0u; c < k; ++c) dst[c] = float2(0.f, 0.f);
             for (uint t = 0u; t < p.n_trees; ++t) {
-                device const ForestQueryNode* qn = nodes + tree_offsets[t];
-                ForestQueryNode n = qn[0];
-                while (!(n.column & 0x80000000u)) {
-                    const T v = obs[n.column];
-                    bool go_r = q_right_of(v, n);
-                    if (!p.checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
-                    n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
-                }
+                const ForestQueryNode n = q_leaf(obs, nodes + tree_offsets[t], p.checked);
                 device const float2* lp = leaf_probs + ulong(n.child) * k;
                 for (uint c = 0u; c < k; ++c) dst[c] = df_add(dst[c], lp[c]);
             }
@@ -375,14 +361,7 @@ inline void forest_query_core(device const T* x,
                 float2 acc[16];
                 for (uint j = 0u; j < lim; ++j) acc[j] = float2(0.f, 0.f);
                 for (uint t = 0u; t < p.n_trees; ++t) {
-                    device const ForestQueryNode* qn = nodes + tree_offsets[t];
-                    ForestQueryNode n = qn[0];
-                    while (!(n.column & 0x80000000u)) {
-                        const T v = obs[n.column];
-                        bool go_r = q_right_of(v, n);
-                        if (!p.checked && q_nanbits(v)) go_r = (n.child >> 31u) != 0u;
-                        n = qn[(n.child & 0x7fffffffu) + uint(go_r)];
-                    }
+                    const ForestQueryNode n = q_leaf(obs, nodes + tree_offsets[t], p.checked);
                     device const float2* lp = leaf_probs + ulong(n.child) * k + c0;
                     for (uint j = 0u; j < lim; ++j) acc[j] = df_add(acc[j], lp[j]);
                 }

@@ -218,8 +218,10 @@ def test_registry_contains_only_gated_estimators():
     }
 
 
-@pytest.mark.parametrize("name", ["SVR", "NuSVR", "NuSVC", "RandomForestClassifier", "KMeans"])
-def test_deferred_and_out_of_scope_estimators_are_not_registered(name):
+@pytest.mark.parametrize(
+    "name", ["SVR", "NuSVR", "NuSVC", "RandomForestClassifier", "ExtraTreesClassifier", "KMeans"]
+)
+def test_direct_only_and_deferred_estimators_are_not_registered(name):
     """``SVR`` and ``NuSVR`` stay unregistered until they implement the true objective.
 
     The ancestor patched them with a ridge surrogate, so ``sklearn.svm.SVR`` solved

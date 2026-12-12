@@ -1,0 +1,379 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.10"
+  },
+  "n_estimators": 100,
+  "seed": 42,
+  "repeats": 3,
+  "cases": [
+    {
+      "case": "breast-cancer",
+      "train_shape": [
+        426,
+        30
+      ],
+      "query_rows": 143,
+      "classes": 2,
+      "max_depth": null,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 1.322625,
+          "predict": 0.504375,
+          "predict_proba": 0.256958
+        },
+        "mlx-cpu": {
+          "fit": 0.840709,
+          "predict": 0.487667,
+          "predict_proba": 0.293417
+        },
+        "sk-all": {
+          "fit": 42.536292,
+          "predict": 16.287583,
+          "predict_proba": 16.271417
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 0.0,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "digits",
+      "train_shape": [
+        1347,
+        64
+      ],
+      "query_rows": 450,
+      "classes": 10,
+      "max_depth": null,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 2.644834,
+          "predict": 0.579042,
+          "predict_proba": 0.2675
+        },
+        "mlx-cpu": {
+          "fit": 2.442833,
+          "predict": 0.952125,
+          "predict_proba": 0.359125
+        },
+        "mlx-gpu": {
+          "fit": 9.869625,
+          "predict": 1.549208,
+          "predict_proba": 0.905667
+        },
+        "sk-all": {
+          "fit": 48.827084,
+          "predict": 14.175167,
+          "predict_proba": 14.659166
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-byte-native",
+        "mlx-cpu": "random-byte-native",
+        "mlx-gpu": "metal-forest-random",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 0.0,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "binary",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "query_rows": 10000,
+      "classes": 2,
+      "max_depth": 8,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 3.585666,
+          "predict": 0.894708,
+          "predict_proba": 0.770417
+        },
+        "mlx-cpu": {
+          "fit": 3.474417,
+          "predict": 0.922166,
+          "predict_proba": 0.769542
+        },
+        "sk-all": {
+          "fit": 63.432958,
+          "predict": 15.700083,
+          "predict_proba": 13.609
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 5.551115123125783e-16,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "multiclass",
+      "train_shape": [
+        20000,
+        32
+      ],
+      "query_rows": 10000,
+      "classes": 4,
+      "max_depth": null,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 39.028125,
+          "predict": 11.9505,
+          "predict_proba": 1.812666
+        },
+        "mlx-cpu": {
+          "fit": 39.57825,
+          "predict": 12.334167,
+          "predict_proba": 6.010042
+        },
+        "sk-all": {
+          "fit": 143.581,
+          "predict": 29.138292,
+          "predict_proba": 16.071208
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 0.0,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "wide",
+      "train_shape": [
+        10000,
+        128
+      ],
+      "query_rows": 10000,
+      "classes": 2,
+      "max_depth": 10,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 5.93775,
+          "predict": 1.189,
+          "predict_proba": 1.013625
+        },
+        "mlx-cpu": {
+          "fit": 6.441167,
+          "predict": 1.324791,
+          "predict_proba": 1.154875
+        },
+        "sk-all": {
+          "fit": 74.51825,
+          "predict": 16.730584,
+          "predict_proba": 15.548083
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 7.771561172376096e-16,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "large-binary",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "query_rows": 20000,
+      "classes": 2,
+      "max_depth": 12,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 34.624958,
+          "predict": 3.898375,
+          "predict_proba": 3.898042
+        },
+        "mlx-cpu": {
+          "fit": 35.049375,
+          "predict": 4.527834,
+          "predict_proba": 3.595584
+        },
+        "sk-all": {
+          "fit": 275.9135,
+          "predict": 16.793834,
+          "predict_proba": 16.408542
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 4.440892098500626e-16,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "large-full",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "query_rows": 20000,
+      "classes": 2,
+      "max_depth": null,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 142.247125,
+          "predict": 24.476709,
+          "predict_proba": 1.88175
+        },
+        "mlx-cpu": {
+          "fit": 143.373708,
+          "predict": 28.794,
+          "predict_proba": 14.34775
+        },
+        "sk-all": {
+          "fit": 625.381375,
+          "predict": 43.503833,
+          "predict_proba": 31.674417
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 0.0,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "large-wide",
+      "train_shape": [
+        100000,
+        128
+      ],
+      "query_rows": 20000,
+      "classes": 2,
+      "max_depth": 12,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 162.311625,
+          "predict": 4.830542,
+          "predict_proba": 4.397125
+        },
+        "mlx-cpu": {
+          "fit": 163.655083,
+          "predict": 4.624958,
+          "predict_proba": 4.352167
+        },
+        "sk-all": {
+          "fit": 688.612541,
+          "predict": 15.565666,
+          "predict_proba": 15.891042
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 4.440892098500626e-16,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        64
+      ],
+      "query_rows": 20000,
+      "classes": 4,
+      "max_depth": 10,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 52.986542,
+          "predict": 3.674416,
+          "predict_proba": 3.010375
+        },
+        "mlx-cpu": {
+          "fit": 55.551583,
+          "predict": 3.402083,
+          "predict_proba": 2.972625
+        },
+        "sk-all": {
+          "fit": 536.974583,
+          "predict": 16.381666,
+          "predict_proba": 16.76325
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 3.3306690738754696e-16,
+      "prediction_agreement": 1.0
+    },
+    {
+      "case": "huge-multi",
+      "train_shape": [
+        400000,
+        54
+      ],
+      "query_rows": 50000,
+      "classes": 7,
+      "max_depth": 14,
+      "n_estimators": 100,
+      "medians_ms": {
+        "mlx-auto": {
+          "fit": 982.175792,
+          "predict": 9.410792,
+          "predict_proba": 5.258917
+        },
+        "mlx-cpu": {
+          "fit": 1004.806667,
+          "predict": 14.807416,
+          "predict_proba": 16.508209
+        },
+        "sk-all": {
+          "fit": 2877.802333,
+          "predict": 45.407375,
+          "predict_proba": 50.064584
+        }
+      },
+      "solvers": {
+        "mlx-auto": "random-native",
+        "mlx-cpu": "random-native",
+        "sk-all": "sk-all"
+      },
+      "max_proba_diff": 1.2989609388114332e-14,
+      "prediction_agreement": 1.0
+    }
+  ],
+  "estimator": "ExtraTreesClassifier"
+}

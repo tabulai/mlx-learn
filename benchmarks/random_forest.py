@@ -1,8 +1,9 @@
-"""Benchmark RandomForestClassifier fit, predict, and predict_proba against scikit-learn.
+"""Benchmark RandomForestClassifier or ExtraTreesClassifier against scikit-learn.
 
 Run with:
     python -m benchmarks.random_forest
     python -m benchmarks.random_forest --case large-binary --case quantized --repeats 3
+    python -m benchmarks.random_forest --estimator extra-trees --skip-sk1
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ from time import perf_counter_ns
 
 import numpy as np
 from sklearn.datasets import load_breast_cancer, load_digits, make_classification
-from sklearn.ensemble import RandomForestClassifier as SklearnRF
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.model_selection import train_test_split
 
 from benchmarks._harness import environment
+
+ESTIMATORS = {"random-forest": RandomForestClassifier, "extra-trees": ExtraTreesClassifier}
 
 SYNTHETIC = {
     # (train_rows, query_rows, features, classes, max_depth, levels)
@@ -111,7 +114,7 @@ def _bench_variant(name, ctor, dev, params, train, labels, query, repeats):
                     (
                         e
                         for e in reversed(mlxlearn.get_backend_diagnostics())
-                        if e.estimator == "RandomForestClassifier" and e.operation == "fit"
+                        if e.estimator == ctor.__name__ and e.operation == "fit"
                     ),
                     None,
                 )
@@ -126,24 +129,35 @@ def _bench_variant(name, ctor, dev, params, train, labels, query, repeats):
     }
 
 
-def run_case(case: str, n_estimators: int, seed: int, repeats: int, include_gpu: bool, skip_sk1: bool):
-    from mlxlearn.ensemble import RandomForestClassifier as MlxRF
+def run_case(
+    case: str, n_estimators: int, seed: int, repeats: int, include_gpu: bool, skip_sk1: bool,
+    estimator: str = "random-forest",
+):
+    from mlxlearn import ensemble
+    from mlxlearn.exceptions import UnsupportedInputError
 
+    reference = ESTIMATORS[estimator]
+    classifier = getattr(ensemble, reference.__name__)
     train, query, labels, target, depth = fixture(case, seed)
     base_params = {"n_estimators": n_estimators, "max_depth": depth, "random_state": seed}
     variants = [
-        ("mlx-auto", MlxRF, "auto", base_params),
-        ("mlx-cpu", MlxRF, "cpu", base_params),
+        ("mlx-auto", classifier, "auto", base_params),
+        ("mlx-cpu", classifier, "cpu", base_params),
     ]
     if include_gpu:
-        variants.append(("mlx-gpu", MlxRF, "gpu", base_params))
-    variants.append(("sk-all", SklearnRF, None, {**base_params, "n_jobs": -1}))
+        variants.append(("mlx-gpu", classifier, "gpu", base_params))
+    variants.append(("sk-all", reference, None, {**base_params, "n_jobs": -1}))
     if not skip_sk1:
-        variants.append(("sk-1", SklearnRF, None, {**base_params, "n_jobs": None}))
+        variants.append(("sk-1", reference, None, {**base_params, "n_jobs": None}))
 
     results = {}
     for name, ctor, dev, params in variants:
-        results[name] = _bench_variant(name, ctor, dev, params, train, labels, query, repeats)
+        try:
+            results[name] = _bench_variant(name, ctor, dev, params, train, labels, query, repeats)
+        except UnsupportedInputError:
+            # Explicit Metal training accepts only a subset of ExtraTrees inputs.
+            if estimator != "extra-trees" or dev != "gpu":
+                raise
 
     ref_proba = results["sk-all"]["proba"]
     ref_pred = results["sk-all"]["pred"]
@@ -167,6 +181,7 @@ def run_case(case: str, n_estimators: int, seed: int, repeats: int, include_gpu:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--estimator", choices=ESTIMATORS, default="random-forest")
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--n-estimators", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
@@ -184,6 +199,9 @@ def main():
         "repeats": args.repeats,
         "cases": [],
     }
+    if args.estimator != "random-forest":
+        report["estimator"] = ESTIMATORS[args.estimator].__name__
+        print(report["estimator"], flush=True)
     hdr = (
         f"{'case':14s} {'shape':14s} | {'mlx-cpu':>8s} {'mlx-gpu':>8s} {'sk-all':>8s} {'sk-1':>9s} "
         f"| {'fit/all':>7s} {'fit/1':>7s} | {'prb_mx':>7s} {'prb_sk':>7s} {'prb/sk':>7s} | {'pdiff':>7s}"
@@ -192,7 +210,10 @@ def main():
     print("-" * len(hdr), flush=True)
 
     for case in cases:
-        res = run_case(case, args.n_estimators, args.seed, args.repeats, not args.no_gpu, args.skip_sk1)
+        res = run_case(
+            case, args.n_estimators, args.seed, args.repeats, not args.no_gpu, args.skip_sk1,
+            estimator=args.estimator,
+        )
         report["cases"].append(res)
         m = res["medians_ms"]
         cpu_f = m["mlx-cpu"]["fit"]
