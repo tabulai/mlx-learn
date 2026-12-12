@@ -143,26 +143,17 @@ def test_sample_weight_and_class_weight_exact_parity(bootstrap, class_weight):
     }
     with config_context(device="cpu"):
         model = RandomForestClassifier(**params).fit(X, y, sample_weight=sw)
+    fractional = not (bootstrap and class_weight != "balanced_subsample")
+    solver = get_last_backend_event().extra["solver"]
+    assert (solver == "exact-native") == fractional
     ref = SkRandomForestClassifier(**params).fit(X, y, sample_weight=sw)
-    if bootstrap and class_weight != "balanced_subsample":
-        # Integer bootstrap count weights match scikit-learn node-for-node.
-        _assert_forest_matches_sklearn(model, ref, X[::5], atol=1e-11)
-    else:
-        # Non-integer float64 weights can have 1-ULP pure-node ties in sklearn;
-        # verify exact root weighted counts, balanced root distributions, and
-        # exact node-for-node match on dyadic (exact float64) weights.
-        for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
-            assert e1.tree_.n_node_samples[0] == e2.tree_.n_node_samples[0]
-            np.testing.assert_allclose(
-                e1.tree_.weighted_n_node_samples[0], e2.tree_.weighted_n_node_samples[0], rtol=1e-12
-            )
-            np.testing.assert_allclose(e1.tree_.value[0], e2.tree_.value[0], atol=1e-12)
-        if class_weight in (None, {0: 1.5, 1: 0.5, 2: 2.0}):
-            sw_exact = rng.integers(0, 8, size=len(X)).astype(np.float64) * 0.25
-            with config_context(device="cpu"):
-                m_exact = RandomForestClassifier(**params).fit(X, y, sample_weight=sw_exact)
-            r_exact = SkRandomForestClassifier(**params).fit(X, y, sample_weight=sw_exact)
-            _assert_forest_matches_sklearn(m_exact, r_exact, X[::5], atol=1e-11)
+    # Integer bootstrap counts sum exactly in any order. Fractional weights
+    # (balanced_subsample, and weights without bootstrap) train in scikit-learn's
+    # own sample order, so near-tied splits round the same way.
+    _assert_forest_matches_sklearn(model, ref, X[::5], atol=1e-11)
+    for e1, e2 in zip(model.estimators_, ref.estimators_, strict=True):
+        assert e1.tree_.threshold.tobytes() == e2.tree_.threshold.tobytes()
+        assert e1.tree_.impurity.tobytes() == e2.tree_.impurity.tobytes()
 
 
 def test_oob_score_bool_callable_and_warning():

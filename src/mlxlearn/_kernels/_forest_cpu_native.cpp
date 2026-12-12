@@ -11,6 +11,153 @@ const char* const forest_query_capsule = "mlxlearn.forest.cpu_query";
 constexpr std::uint32_t query_leaf_bit = 0x80000000u;
 
 // ---------------------------------------------------------------------------
+// General engine driver, shared by fit_forest_general and the float-weight
+// fits of fit_forest.
+// ---------------------------------------------------------------------------
+
+struct GeneralFit {
+    int max_depth = 0, min_split = 2, min_leaf = 1, max_features = 1;
+    double min_weight_fraction_leaf = 0., min_decrease = 0.;
+    bool missing_split_last = false;
+    int faithful = 0;
+};
+
+void run_general_trees(const general::Dataset& ds, const general::Criterion& crit, const general::WeightPlan& wp,
+                       const GeneralFit& gf, const std::int32_t* seed_ptr, int n_estimators, int workers,
+                       std::vector<general::GenTree>& trees) {
+    struct Pool {
+        std::mutex mu;
+        std::vector<std::unique_ptr<general::Workspace>> free;
+        std::unique_ptr<general::Workspace> get() {
+            std::lock_guard<std::mutex> lk(mu);
+            if (free.empty()) return std::make_unique<general::Workspace>();
+            auto p = std::move(free.back());
+            free.pop_back();
+            return p;
+        }
+        void put(std::unique_ptr<general::Workspace> p) {
+            std::lock_guard<std::mutex> lk(mu);
+            free.push_back(std::move(p));
+        }
+    } pool;
+
+    // k * ln k for every integer class weight a tree can hold, for exact
+    // entropy candidate screening (skipped above 4M, where it costs more
+    // memory than it saves).
+    std::vector<double> xlogx;
+    if (ds.criterion == general::kEntropy) {
+        double max_total = wp.bootstrap ? double(wp.n_boot) : double(wp.n);
+        if (!wp.bootstrap && wp.sw) {
+            max_total = 0.;
+            for (int i = 0; i < wp.n; ++i) max_total += wp.sw[i];
+        }
+        if (max_total < double(1 << 22)) {
+            xlogx.resize(std::size_t(max_total) + 2u);
+            xlogx[0] = 0.;
+            for (std::size_t k = 1; k < xlogx.size(); ++k) xlogx[k] = double(k) * std::log(double(k));
+        }
+    }
+
+    trees.resize(std::size_t(n_estimators));
+    const double est_ns = double(n_estimators) * double(ds.n) * double(gf.max_features) * 40.;
+    parallel_for(std::size_t(n_estimators), std::min(workers, n_estimators), est_ns, [&](std::size_t ti) {
+        const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
+        auto ws = pool.get();
+        general::tree_weights(ds, wp, tseed, *ws);
+        double total = 0.;
+        for (double w : ws->weights) total += w;
+        general::Params params;
+        params.max_depth = gf.max_depth;
+        params.min_split = gf.min_split;
+        params.min_leaf = gf.min_leaf;
+        params.max_features = gf.max_features;
+        params.min_weight_leaf = gf.min_weight_fraction_leaf * total;
+        params.min_decrease = gf.min_decrease;
+        params.missing_split_last = gf.missing_split_last;
+        params.faithful = gf.faithful;
+        general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
+        builder.build(ws->weights.data(), derive_splitter_seed(tseed), trees[ti]);
+        pool.put(std::move(ws));
+    });
+}
+
+inline general::Criterion general_criterion(const general::Dataset& ds) {
+    general::Criterion crit;
+    crit.outputs = ds.outputs;
+    crit.kt = ds.kt;
+    crit.criterion = ds.criterion;
+    crit.k_of = ds.k_of.data();
+    crit.k_off = ds.k_off.data();
+    crit.inv_ln2_div = std::log(2.0);
+    return crit;
+}
+
+// Gini fits with fractional weights (sample or class weights without bootstrap,
+// and "balanced_subsample") train on the general engine: its faithful-order
+// mode keeps scikit-learn's sample order, so class sums round exactly as
+// scikit-learn's do and near-tied splits resolve the same way.
+void fit_float_weight_forest(const float* x, int n, int d, const Index* y, int classes,
+                             const ForestParams& bp, double min_weight_fraction_leaf, const std::int32_t* seed_ptr,
+                             int n_estimators, const double* cdf, const double* sw, int workers, int faithful,
+                             std::vector<BuiltTree>& out) {
+    // The specialized engines reject nonfinite coordinates; the caller routes
+    // NaN to fit_forest_general on that error.
+    const int row_tiles = (n + 255) / 256;
+    std::atomic<bool> nonfinite{false};
+    parallel_for(std::size_t(row_tiles), workers, double(n) * double(d), [&](std::size_t t) {
+        const std::size_t a = t * 256u * std::size_t(d);
+        const std::size_t b = std::min(std::size_t(n), (t + 1u) * 256u) * std::size_t(d);
+        bool bad = false;
+        for (std::size_t i = a; i < b; ++i) bad |= !std::isfinite(x[i]);
+        if (bad) nonfinite.store(true, std::memory_order_relaxed);
+    });
+    if (nonfinite.load()) throw InputError("training features must be finite");
+
+    general::Dataset ds;
+    ds.n = n;
+    ds.d = d;
+    ds.outputs = 1;
+    ds.criterion = general::kGini;
+    ds.k_of.assign(1u, classes);
+    ds.k_off.assign(1u, 0);
+    ds.kt = classes;
+    ds.max_k = classes;
+    ds.lab.assign(y, y + n);
+    general::build_dense(ds, x, workers);
+    const general::Criterion crit = general_criterion(ds);
+
+    general::WeightPlan wp;
+    wp.n = n;
+    wp.bootstrap = bp.bootstrap;
+    wp.n_boot = bp.n_samples_bootstrap;
+    wp.balanced_subsample = bp.bootstrap && bp.balanced_subsample != 0;
+    wp.cdf = cdf;
+    wp.sw = sw;
+
+    GeneralFit gf;
+    gf.max_depth = bp.max_depth;
+    gf.min_split = bp.min_split;
+    gf.min_leaf = bp.min_leaf;
+    gf.max_features = bp.max_features;
+    gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
+    gf.min_decrease = bp.min_decrease;
+    gf.faithful = faithful;
+
+    std::vector<general::GenTree> trees;
+    run_general_trees(ds, crit, wp, gf, seed_ptr, n_estimators, workers, trees);
+    out.resize(std::size_t(n_estimators));
+    for (int i = 0; i < n_estimators; ++i) {
+        general::GenTree& gt = trees[std::size_t(i)];
+        BuiltTree& bt = out[std::size_t(i)];
+        bt.nodes = std::move(gt.nodes);
+        bt.counts_i32.clear();
+        bt.counts_f64 = std::move(gt.counts);
+        bt.weighted_f64 = true;
+        bt.depth = gt.depth;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Training entry point: fit_forest
 // ---------------------------------------------------------------------------
 
@@ -19,13 +166,14 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     int classes, n_estimators, max_depth, min_split, min_leaf, max_features;
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
+    int faithful = 0;
 
-    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi",
+    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|i",
                           &x_obj, &y_obj, &classes, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease,
                           &bootstrap, &n_samples_bootstrap,
-                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads)) {
+                          &seeds_obj, &sw_obj, &balanced_subsample, &n_threads, &faithful)) {
         return nullptr;
     }
 
@@ -264,7 +412,11 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             }
         }
 
-        if (!fast_u8_done) {
+        if (force_f64) {
+            fit_float_weight_forest(x.data<const float>(), n, d, y_ptr, classes, base_params,
+                                    min_weight_fraction_leaf, seed_ptr, n_estimators, cdf_ptr, sw_ptr,
+                                    workers, faithful, trees);
+        } else if (!fast_u8_done) {
         // Build shared read-only ForestDataset ONCE for the entire forest.
         ForestDataset dataset;
         const bool enable_binning = (n >= 64);
@@ -588,12 +740,13 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     double min_weight_fraction_leaf, min_decrease;
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
     int missing_split_last = 0;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|p", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    int faithful = 0;
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pi", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
-                          &n_threads, &missing_split_last)) {
+                          &n_threads, &missing_split_last, &faithful)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -708,13 +861,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             }
         }
 
-        general::Criterion crit;
-        crit.outputs = outputs;
-        crit.kt = ds.kt;
-        crit.criterion = criterion;
-        crit.k_of = ds.k_of.data();
-        crit.k_off = ds.k_off.data();
-        crit.inv_ln2_div = std::log(2.0);
+        const general::Criterion crit = general_criterion(ds);
 
         general::WeightPlan wp;
         wp.n = n_rows;
@@ -724,59 +871,16 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         wp.cdf = cdf.empty() ? nullptr : cdf.data();
         wp.sw = sw_ptr;
 
-        struct Pool {
-            std::mutex mu;
-            std::vector<std::unique_ptr<general::Workspace>> free;
-            std::unique_ptr<general::Workspace> get() {
-                std::lock_guard<std::mutex> lk(mu);
-                if (free.empty()) return std::make_unique<general::Workspace>();
-                auto p = std::move(free.back());
-                free.pop_back();
-                return p;
-            }
-            void put(std::unique_ptr<general::Workspace> p) {
-                std::lock_guard<std::mutex> lk(mu);
-                free.push_back(std::move(p));
-            }
-        } pool;
-
-        // k * ln k for every integer class weight a tree can hold, for exact
-        // entropy candidate screening (skipped above 4M, where it costs more
-        // memory than it saves).
-        std::vector<double> xlogx;
-        if (criterion == 1) {
-            double max_total = bootstrap ? double(n_samples_bootstrap) : double(n_rows);
-            if (!bootstrap && has_sw) {
-                max_total = 0.;
-                for (int i = 0; i < n_rows; ++i) max_total += sw_ptr[i];
-            }
-            if (max_total < double(1 << 22)) {
-                xlogx.resize(std::size_t(max_total) + 2u);
-                xlogx[0] = 0.;
-                for (std::size_t k = 1; k < xlogx.size(); ++k) xlogx[k] = double(k) * std::log(double(k));
-            }
-        }
-
-        const std::int32_t* seed_ptr = seeds.data<const std::int32_t>();
-        const double est_ns = double(n_estimators) * double(n_rows) * double(max_features) * 40.;
-        parallel_for(std::size_t(n_estimators), std::min(workers, n_estimators), est_ns, [&](std::size_t ti) {
-            const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
-            auto ws = pool.get();
-            general::tree_weights(ds, wp, tseed, *ws);
-            double total = 0.;
-            for (double w : ws->weights) total += w;
-            general::Params params;
-            params.max_depth = max_depth;
-            params.min_split = min_split;
-            params.min_leaf = min_leaf;
-            params.max_features = max_features;
-            params.min_weight_leaf = min_weight_fraction_leaf * total;
-            params.min_decrease = min_decrease;
-            params.missing_split_last = missing_split_last != 0;
-            general::Builder builder(ds, crit, params, *ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
-            builder.build(ws->weights.data(), derive_splitter_seed(tseed), trees[ti]);
-            pool.put(std::move(ws));
-        });
+        GeneralFit gf;
+        gf.max_depth = max_depth;
+        gf.min_split = min_split;
+        gf.min_leaf = min_leaf;
+        gf.max_features = max_features;
+        gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
+        gf.min_decrease = min_decrease;
+        gf.missing_split_last = missing_split_last != 0;
+        gf.faithful = faithful;
+        run_general_trees(ds, crit, wp, gf, seeds.data<const std::int32_t>(), n_estimators, workers, trees);
     } catch (...) {
         error = std::current_exception();
     }
