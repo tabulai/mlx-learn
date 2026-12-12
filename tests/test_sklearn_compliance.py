@@ -23,6 +23,7 @@ Two kinds of exemption, kept strictly apart:
 from __future__ import annotations
 
 import pytest
+from sklearn import __version__ as sklearn_version
 from sklearn.utils.estimator_checks import check_estimator
 
 from mlxlearn.decomposition import PCA
@@ -60,9 +61,11 @@ INHERITED_FAILURES: dict[str, set[str]] = {
     "RandomForestClassifier": {
         "check_sample_weight_equivalence_on_dense_data",
         "check_sample_weight_equivalence_on_sparse_data",
-        "check_classifiers_one_label_sample_weights",
     },
 }
+# scikit-learn 1.9's weighted bootstrap added this expected failure.
+if tuple(int(part) for part in sklearn_version.split(".")[:2]) >= (1, 9):
+    INHERITED_FAILURES["RandomForestClassifier"].add("check_classifiers_one_label_sample_weights")
 
 #: (estimator class name, check name) -> "RULE: justification", for checks
 #: scikit-learn passes and mlxlearn does not.
@@ -166,9 +169,10 @@ def test_inherited_failures_match_what_sklearn_declares():
         (sklearn.linear_model.LogisticRegression, "LogisticRegression"),
         (sklearn.linear_model.Ridge, "Ridge"),
         (sklearn.ensemble.RandomForestClassifier, "RandomForestClassifier"),
+        (sklearn.ensemble.ExtraTreesClassifier, "ExtraTreesClassifier"),
     ):
         declared = set(get_expected(base()))
-        assert INHERITED_FAILURES[name] == declared, (
+        assert INHERITED_FAILURES.get(name, set()) == declared, (
             f"scikit-learn's expected failures for {name} changed to {sorted(declared)}; "
             f"update INHERITED_FAILURES and re-check whether mlxlearn now passes them."
         )
