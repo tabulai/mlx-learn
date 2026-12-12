@@ -38,6 +38,16 @@ using mlx_tree::feature_tolerance;
 using mlx_tree::float_radix_key;
 using mlx_tree::gini;
 
+// Splitter draws use sklearn's xorshift generator. Keep all 32 state bits
+// between draws and mask only the result used for a feature or threshold.
+inline unsigned forest_draw(unsigned& seed) noexcept {
+    if (!seed) seed = 1u;
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return seed & 0x7fffffffu;
+}
+
 // ---------------------------------------------------------------------------
 // Bit-exact NumPy legacy RandomState (MT19937) for bootstrap & tree seeding
 // ---------------------------------------------------------------------------
@@ -118,6 +128,7 @@ enum class FeatKind : std::uint8_t {
 };
 
 struct ForestDataset {
+    float tolerance = feature_tolerance;  // zero for scikit-learn 1.7
     int rows = 0;
     int features = 0;
     int classes = 0;
@@ -213,7 +224,7 @@ struct ForestDataset {
                     if (cx[r] < lo) lo = cx[r];
                     if (cx[r] > hi) hi = cx[r];
                 }
-                if (hi <= lo + feature_tolerance) kind[std::size_t(f)] = FeatKind::Constant;
+                if (hi <= lo + tolerance) kind[std::size_t(f)] = FeatKind::Constant;
             }
             return;
         }
@@ -243,15 +254,15 @@ struct ForestDataset {
                 if (v < lo) lo = v;
                 if (v > hi) hi = v;
                 if (all_u8) {
-                    const int iv = int(v);
-                    if (v >= 0.f && v <= 255.f && float(iv) == v) {
-                        ++freq[iv];
+                    // Range-check before converting large finite floats to integers.
+                    if (v >= 0.f && v <= 255.f && float(int(v)) == v) {
+                        ++freq[int(v)];
                     } else {
                         all_u8 = false;
                     }
                 }
             }
-            if (hi <= lo + feature_tolerance) {
+            if (hi <= lo + tolerance) {
                 kind[f_sz] = FeatKind::Constant;
                 n_bins[f_sz] = 1;
                 bmin[0] = lo;
@@ -336,7 +347,7 @@ struct ForestDataset {
                 int seg_s[S];
                 int n_seg_s = 0;
                 for (int i = 1; i < S; ++i) {
-                    if (sample[i] > sample[i - 1] + feature_tolerance) seg_s[n_seg_s++] = i;
+                    if (sample[i] > sample[i - 1] + tolerance) seg_s[n_seg_s++] = i;
                 }
                 if (n_seg_s >= 256) {
                     float cuts[256];
@@ -350,7 +361,7 @@ struct ForestDataset {
                         if (it == seg_s + n_seg_s) break;
                         const int pos = *it;
                         const float cut = float((double(sample[pos - 1]) + double(sample[pos])) * .5);
-                        if (n_cuts == 0 || cut > cuts[n_cuts - 1] + feature_tolerance) {
+                        if (n_cuts == 0 || cut > cuts[n_cuts - 1] + tolerance) {
                             cuts[n_cuts++] = cut;
                         }
                         prev_pos = pos;
@@ -392,13 +403,13 @@ struct ForestDataset {
                                 bconst[b] = 1u;
                                 continue;
                             }
-                            if (prev_ne >= 0 && !(lmin[b] > lmax[prev_ne] + feature_tolerance)) {
+                            if (prev_ne >= 0 && !(lmin[b] > lmax[prev_ne] + tolerance)) {
                                 gaps_ok = false;
                                 break;
                             }
                             bmin[b] = lmin[b];
                             bmax[b] = lmax[b];
-                            bconst[b] = (lmax[b] <= lmin[b] + feature_tolerance) ? 1u : 0u;
+                            bconst[b] = (lmax[b] <= lmin[b] + tolerance) ? 1u : 0u;
                             if (!bconst[b]) all_const_bins = false;
                             prev_ne = b;
                         }
@@ -494,7 +505,7 @@ struct ForestDataset {
                     const float bv = col[std::size_t(s0)].value;
                     bmin[b] = bmax[b] = bv;
                     bconst[b] = 1u;
-                    if (b > 0 && !(bv > bmin[b - 1] + feature_tolerance)) all_sep = false;
+                    if (b > 0 && !(bv > bmin[b - 1] + tolerance)) all_sep = false;
                     for (int i = s0; i < s1; ++i) cq[col[std::size_t(i)].row] = std::uint8_t(b);
                 }
                 exact_sep[f_sz] = all_sep ? 1u : 0u;
@@ -515,7 +526,7 @@ struct ForestDataset {
             std::vector<int> seg_ends;
             seg_ends.reserve(std::size_t(std::min(n_rows, 4096)));
             for (int i = 1; i < n_rows; ++i) {
-                if (col[std::size_t(i)].value > col[std::size_t(i - 1)].value + feature_tolerance) {
+                if (col[std::size_t(i)].value > col[std::size_t(i - 1)].value + tolerance) {
                     seg_ends.push_back(i);
                 }
             }
@@ -532,7 +543,7 @@ struct ForestDataset {
                     const float mx = col[std::size_t(s1 - 1)].value;
                     bmin[b] = mn;
                     bmax[b] = mx;
-                    bconst[b] = (mx <= mn + feature_tolerance) ? 1u : 0u;
+                    bconst[b] = (mx <= mn + tolerance) ? 1u : 0u;
                     for (int i = s0; i < s1; ++i) cq[col[std::size_t(i)].row] = std::uint8_t(b);
                     s0 = s1;
                 }
@@ -569,7 +580,7 @@ struct ForestDataset {
                 const float mx = col[std::size_t(bin_end - 1)].value;
                 bmin[b] = mn;
                 bmax[b] = mx;
-                bconst[b] = (mx <= mn + feature_tolerance) ? 1u : 0u;
+                bconst[b] = (mx <= mn + tolerance) ? 1u : 0u;
                 for (int i = bin_start; i < bin_end; ++i) {
                     cq[col[std::size_t(i)].row] = std::uint8_t(b);
                 }
@@ -616,6 +627,14 @@ struct BuiltTree {
     std::vector<double> counts_f64;  // used when weighted_f64
     bool weighted_f64 = false;
     int depth = 0;
+
+    void scale_counts(double weight) {
+        counts_f64.resize(counts_i32.size());
+        for (std::size_t i = 0; i < counts_i32.size(); ++i)
+            counts_f64[i] = double(counts_i32[i]) * weight;
+        counts_i32.clear();
+        weighted_f64 = true;
+    }
 };
 
 struct ForestParams {
@@ -876,7 +895,7 @@ inline bool split_is_better(double sc, int order_idx, WeightT lw, const BestT& b
 
 // Score a sorted array of SortSampleInt starting from prefix (init_n, init_w[k], init_wtot).
 // Used both for small direct nodes (init=0) and for exact surviving-bin refinement!
-inline void scan_sorted_int(const SortSampleInt* __restrict items, int count,
+inline void scan_sorted_int(float tolerance, const SortSampleInt* __restrict items, int count,
                             int classes, unsigned w_bits, std::uint32_t w_mask,
                             int total_n, std::int64_t total_w,
                             const std::int64_t* __restrict total_cw,
@@ -920,7 +939,7 @@ inline void scan_sorted_int(const SortSampleInt* __restrict items, int count,
             const double den = double(lw) * double(rw);
             if (__builtin_expect(sq >= bound * den, 0)) {
                 const float v0 = items[i].value, v1 = items[i + 1].value;
-                if (v1 <= v0 + feature_tolerance) continue;
+                if (v1 <= v0 + tolerance) continue;
                 const std::int64_t l1 = lw - l0, r0 = t0 - l0, r1 = t1 - l1;
                 const double lg = gini_i64(l0 * l0 + l1 * l1, lw);
                 const double rg = gini_i64(r0 * r0 + r1 * r1, rw);
@@ -990,7 +1009,7 @@ inline void scan_sorted_int(const SortSampleInt* __restrict items, int count,
         const double den = dlw * drw;
         if (__builtin_expect(num >= bound * den, 0)) {
             const float v0 = items[i].value, v1 = items[i + 1].value;
-            if (v1 <= v0 + feature_tolerance) continue;
+            if (v1 <= v0 + tolerance) continue;
             const double lg = gini_i64(lsq, lw);
             const double rg = gini_i64(rsq, rw);
             const double sc = std::fma(-drw, rg, -dlw * lg);
@@ -1248,7 +1267,7 @@ inline int scan_int_histogram_boundaries(const ForestDataset& ds, int f,
                 if (need_cnt) ln = int(hcnt[b]);
                 continue;
             }
-            const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + feature_tolerance);
+            const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + ds.tolerance);
             if (gap_ok) {
                 const bool cnt_ok = !need_cnt || (ln >= min_leaf && ln <= max_ln);
                 const std::int64_t rw = total_w - lw;
@@ -1278,7 +1297,7 @@ inline int scan_int_histogram_boundaries(const ForestDataset& ds, int f,
             if (first_b < 0 || is_exact || (BinShift == 0u && bconst[first_b])) return -1;
             return 0;
         }
-        if (is_exact && bmin[prev_b] <= bmin[first_b] + feature_tolerance) return -1;
+        if (is_exact && bmin[prev_b] <= bmin[first_b] + ds.tolerance) return -1;
         return 1;
     }
 
@@ -1316,7 +1335,7 @@ inline int scan_int_histogram_boundaries(const ForestDataset& ds, int f,
             continue;
         }
 
-        const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + feature_tolerance);
+        const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + ds.tolerance);
         if (gap_ok) {
             const bool cnt_ok = !need_cnt || (ln >= min_leaf && ln <= max_ln);
             const std::int64_t rw = total_w - lw;
@@ -1353,7 +1372,7 @@ inline int scan_int_histogram_boundaries(const ForestDataset& ds, int f,
         if (first_b < 0 || is_exact || (BinShift == 0u && bconst[first_b])) return -1;
         return 0;
     }
-    if (is_exact && bmin[prev_b] <= bmin[first_b] + feature_tolerance) return -1;
+    if (is_exact && bmin[prev_b] <= bmin[first_b] + ds.tolerance) return -1;
     return 1;
 }
 
@@ -1571,7 +1590,7 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
             if constexpr (BinShift == 0u) { lo = bmin[sb]; hi = bmax[sb]; }
             if (int(ws.sort_tmp.size()) < cnt) ws.sort_tmp.resize(std::size_t(cnt));
             SortSampleInt* sorted = sort_items_range(dst_sb, ws.sort_tmp.data(), cnt, lo, hi);
-            scan_sorted_int(sorted, cnt, classes, w_bits, w_mask,
+            scan_sorted_int(ds.tolerance, sorted, cnt, classes, w_bits, w_mask,
                             m, total_w, total_cw,
                             ws.prefix_n[0], ws.prefix_w[0], ws.prefix_cw.data(),
                             min_leaf, min_weight_leaf, f, order_idx, best);
@@ -1620,7 +1639,7 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
         }
         if (int(ws.sort_tmp.size()) < cnt) ws.sort_tmp.resize(std::size_t(cnt));
         SortSampleInt* sorted = sort_items_range(ptr, ws.sort_tmp.data(), cnt, lo, hi);
-        scan_sorted_int(sorted, cnt, classes, w_bits, w_mask,
+        scan_sorted_int(ds.tolerance, sorted, cnt, classes, w_bits, w_mask,
                         m, total_w, total_cw,
                         ws.prefix_n[std::size_t(sl)], ws.prefix_w[std::size_t(sl)],
                         ws.prefix_cw.data() + std::size_t(sl) * std::size_t(classes),
@@ -1647,10 +1666,10 @@ inline bool eval_direct_int(const ForestDataset& ds, int f, int order_idx,
         if (v > hi) hi = v;
         ws.sort_buf[std::size_t(i)] = {v, s[i].wl};
     }
-    if (hi <= lo + feature_tolerance) return false;
+    if (hi <= lo + ds.tolerance) return false;
     if (int(ws.sort_tmp.size()) < m) ws.sort_tmp.resize(std::size_t(m));
     SortSampleInt* sorted = sort_items_range(ws.sort_buf.data(), ws.sort_tmp.data(), m, lo, hi);
-    scan_sorted_int(sorted, m, classes, w_bits, w_mask,
+    scan_sorted_int(ds.tolerance, sorted, m, classes, w_bits, w_mask,
                     m, total_w, total_cw, 0, 0, nullptr,
                     min_leaf, min_weight_leaf, f, order_idx, best);
     return true;
@@ -1892,7 +1911,7 @@ inline bool scan_zero_exact_ak2(
         for (int w = 3; w >= 0; --w) {
             if (mask[w]) { hi_b = (w << 6) + (63 - __builtin_clzll(mask[w])); break; }
         }
-        if (!(bmin[hi_b] > bmin[lo_b] + feature_tolerance)) {
+        if (!(bmin[hi_b] > bmin[lo_b] + ds.tolerance)) {
             clear_mask_bins<TwoBank, NeedCnt>(mask, 2, hw, hw2, hcnt);
             return false;
         }
@@ -1937,7 +1956,7 @@ inline bool scan_zero_exact_ak2(
                 ln = bc;
                 continue;
             }
-            if (sep || bmin[b] > bmin[prev_b] + feature_tolerance) {
+            if (sep || bmin[b] > bmin[prev_b] + ds.tolerance) {
                 const bool cnt_ok = !NeedCnt || (ln >= min_leaf && ln <= max_ln);
                 const std::int64_t rw = total_w - lw;
                 if (cnt_ok && double(lw) >= min_weight_leaf && double(rw) >= min_weight_leaf) {
@@ -2021,7 +2040,7 @@ inline bool scan_zero_exact_ak4(
         for (int w = 3; w >= 0; --w) {
             if (mask[w]) { hi_b = (w << 6) + (63 - __builtin_clzll(mask[w])); break; }
         }
-        if (!(bmin[hi_b] > bmin[lo_b] + feature_tolerance)) {
+        if (!(bmin[hi_b] > bmin[lo_b] + ds.tolerance)) {
             clear_mask_bins<TwoBank, NeedCnt>(mask, 4, hw, hw2, hcnt);
             return false;
         }
@@ -2073,7 +2092,7 @@ inline bool scan_zero_exact_ak4(
                 ln = bc;
                 continue;
             }
-            if (sep || bmin[b] > bmin[prev_b] + feature_tolerance) {
+            if (sep || bmin[b] > bmin[prev_b] + ds.tolerance) {
                 const bool cnt_ok = !NeedCnt || (ln >= min_leaf && ln <= max_ln);
                 const std::int64_t rw = total_w - lw;
                 if (cnt_ok && double(lw) >= min_weight_leaf && double(rw) >= min_weight_leaf) {
@@ -2159,7 +2178,7 @@ inline bool scan_zero_exact_gen(
         for (int w = 3; w >= 0; --w) {
             if (mask[w]) { hi_b = (w << 6) + (63 - __builtin_clzll(mask[w])); break; }
         }
-        if (!(bmin[hi_b] > bmin[lo_b] + feature_tolerance)) {
+        if (!(bmin[hi_b] > bmin[lo_b] + ds.tolerance)) {
             clear_mask_bins<TwoBank, NeedCnt>(mask, ak, hw, hw2, hcnt);
             return false;
         }
@@ -2216,7 +2235,7 @@ inline bool scan_zero_exact_gen(
                 ln = bc;
                 continue;
             }
-            if (sep || bmin[b] > bmin[prev_b] + feature_tolerance) {
+            if (sep || bmin[b] > bmin[prev_b] + ds.tolerance) {
                 const bool cnt_ok = !NeedCnt || (ln >= min_leaf && ln <= max_ln);
                 const std::int64_t rw = total_w - lw;
                 if (cnt_ok && double(lw) >= min_weight_leaf && double(rw) >= min_weight_leaf) {
@@ -2839,8 +2858,10 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
     // Direct-vs-histogram crossover: 64-bin coarse mode lets medium nodes (96..2047)
     // avoid O(m log m) sorting and 256-bin scans with 4x smaller L1D histograms!
     const int direct_limit = (k <= 4) ? 96 : ((k <= 8) ? 128 : 192);
-    const bool can_csc8 = use_bin && ds.has_csc && ((std::uint32_t(k) << w_bits) <= 255u);
-    const bool can_csc16 = use_bin && ds.has_csc && !can_csc8 && ((std::uint32_t(k) << w_bits) <= 65535u);
+    // The exclusive bound can be 2^32 even though every packed sample fits.
+    const std::uint64_t packed_limit = std::uint64_t(k) << w_bits;
+    const bool can_csc8 = use_bin && ds.has_csc && packed_limit <= 256u;
+    const bool can_csc16 = use_bin && ds.has_csc && !can_csc8 && packed_limit <= 65536u;
     if (can_csc8 && int(ws.node_wl8.size()) < n) ws.node_wl8.resize(std::size_t(n), 0u);
     if (can_csc16 && int(ws.node_wl16.size()) < n) ws.node_wl16.resize(std::size_t(n), 0u);
 
@@ -2864,7 +2885,7 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
         out.nodes.push_back({-1, -1, -2, t.size, -2., impurity});
         for (int c = 0; c < k; ++c) out.counts_i32.push_back(Index(t.cw[c]));
 
-        if (t.depth >= max_depth || t.size < min_split || t.size < 2 * min_leaf ||
+        if (t.depth >= max_depth || t.size < min_split || t.size / 2 < min_leaf ||
             impurity <= eps || double(t.total_w) < 2. * min_weight_leaf) {
             continue;
         }
@@ -2883,9 +2904,8 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
         if (use_bin) act.init(t.cw.data(), k);
         bool nwl_ready = false;
 
-        // Early-exit O(1) non-constancy probe used once a 100% pure split (lg==0, rg==0)
-        // is already locked in: preserves exact sklearn feature permutation & RNG state
-        // with zero sorting, histograms, or scoring on remaining features!
+        // After a perfect split we still need to detect constants to preserve
+        // sklearn's feature permutation and RNG state in subsequent nodes.
         auto is_non_const_fast = [&](int f) noexcept -> bool {
             if (use_bin && ds.exact_sep[std::size_t(f)]) {
                 const std::uint8_t* __restrict qb = ds.col_q(f);
@@ -2900,21 +2920,19 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
             float lo = v0, hi = v0;
             for (int i = 1; i < t.size; ++i) {
                 const float v = cx[src[i].row];
-                if (std::abs(v - v0) > feature_tolerance) return true;
                 if (v < lo) lo = v;
                 if (v > hi) hi = v;
+                // Match the full splitter's float32 rounding. A one-ULP
+                // gap can exceed the tolerance yet round to lo + tolerance.
+                if (hi > lo + ds.tolerance) return true;
             }
-            return hi > lo + feature_tolerance;
+            return false;
         };
 
         if (!use_hist_stage) {
             while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
                 ++n_visited;
-                if (seed == 0u) seed = 1u;
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                int j = n_drawn + int((seed & 0x7fffffffu) % std::uint32_t(f_i - f_j + known - n_drawn));
+                int j = n_drawn + int(forest_draw(seed) % std::uint32_t(f_i - f_j + known - n_drawn));
                 if (j < known) {
                     std::swap(ws.order[std::size_t(n_drawn++)], ws.order[std::size_t(j)]);
                     continue;
@@ -2963,7 +2981,7 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
                         std::int64_t w0 = std::int64_t(src[0].wl & w_mask);
                         std::int64_t w1 = std::int64_t(src[1].wl & w_mask);
                         if (v0 > v1) { std::swap(v0, v1); std::swap(w0, w1); }
-                        if (v1 <= v0 + feature_tolerance) {
+                        if (v1 <= v0 + ds.tolerance) {
                             non_const = false;
                         } else {
                             non_const = true;
@@ -3010,11 +3028,7 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
 
             while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
                 ++n_visited;
-                if (seed == 0u) seed = 1u;
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                int j = n_drawn + int((seed & 0x7fffffffu) % std::uint32_t(f_i - f_j + known - n_drawn));
+                int j = n_drawn + int(forest_draw(seed) % std::uint32_t(f_i - f_j + known - n_drawn));
                 if (j < known) {
                     std::swap(ws.order[std::size_t(n_drawn++)], ws.order[std::size_t(j)]);
                     continue;
@@ -3100,7 +3114,7 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
                         if (v < lo) lo = v;
                         if (v > hi) hi = v;
                     }
-                    if (hi <= lo + feature_tolerance) {
+                    if (hi <= lo + ds.tolerance) {
                         std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
                         continue;
                     }
@@ -3294,7 +3308,7 @@ struct F64TreeWorkspace {
     }
 };
 
-inline void scan_sorted_f64(const SortSampleF64* __restrict items, int count,
+inline void scan_sorted_f64(float tolerance, const SortSampleF64* __restrict items, int count,
                             int classes, int total_n, double total_w,
                             const double* __restrict total_cw,
                             int init_n, double init_w,
@@ -3335,7 +3349,7 @@ inline void scan_sorted_f64(const SortSampleF64* __restrict items, int count,
         if (lw < min_weight_leaf || lw <= 0.) continue;
         if (rw < min_weight_leaf || rw <= 0.) break;
         const float v0 = items[i].value, v1 = items[i + 1].value;
-        if (v1 <= v0 + feature_tolerance) continue;
+        if (v1 <= v0 + tolerance) continue;
         const double lg = gini_f64(lcw, classes, lw);
         const double rg = gini_f64(rcw, classes, rw);
         const double sc = std::fma(-rw, rg, -lw * lg);
@@ -3424,7 +3438,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
         out.nodes.push_back({-1, -1, -2, t.size, -2., impurity});
         out.counts_f64.insert(out.counts_f64.end(), t.cw.begin(), t.cw.end());
 
-        if (t.depth >= max_depth || t.size < min_split || t.size < 2 * min_leaf ||
+        if (t.depth >= max_depth || t.size < min_split || t.size / 2 < min_leaf ||
             impurity <= eps || t.total_w < 2. * min_weight_leaf) {
             continue;
         }
@@ -3454,9 +3468,9 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
                 if (v > hi) hi = v;
                 ws.sort_buf[std::size_t(i)] = {v, src[i].label, src[i].weight};
             }
-            if (hi <= lo + feature_tolerance) return false;
+            if (hi <= lo + ds.tolerance) return false;
             sort_items(ws.sort_buf.data(), t.size);
-            scan_sorted_f64(ws.sort_buf.data(), t.size, k, t.size, t.total_w, t.cw.data(),
+            scan_sorted_f64(ds.tolerance, ws.sort_buf.data(), t.size, k, t.size, t.total_w, t.cw.data(),
                             0, 0., nullptr, min_leaf, min_weight_leaf, f, oidx, best);
             return true;
         };
@@ -3467,11 +3481,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
 
         while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
             ++n_visited;
-            if (seed == 0u) seed = 1u;
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            int j = n_drawn + int((seed & 0x7fffffffu) % std::uint32_t(f_i - f_j + known - n_drawn));
+            int j = n_drawn + int(forest_draw(seed) % std::uint32_t(f_i - f_j + known - n_drawn));
             if (j < known) {
                 std::swap(ws.order[std::size_t(n_drawn++)], ws.order[std::size_t(j)]);
                 continue;
@@ -3581,7 +3591,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
                     if (v < lo) lo = v;
                     if (v > hi) hi = v;
                 }
-                if (hi <= lo + feature_tolerance) {
+                if (hi <= lo + ds.tolerance) {
                     std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
                     continue;
                 }
@@ -3592,7 +3602,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
                 std::swap(ws.order[std::size_t(--f_i)], ws.order[std::size_t(j)]);
                 continue;
             }
-            if (is_exact && bmin[last_b] <= bmin[first_b] + feature_tolerance) {
+            if (is_exact && bmin[last_b] <= bmin[first_b] + ds.tolerance) {
                 std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
                 continue;
             }
@@ -3609,7 +3619,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
             const int max_ln = t.size - min_leaf;
             for (int b = first_b + 1; b <= last_b; ++b) {
                 if (!hcnt[b]) continue;
-                const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + feature_tolerance);
+                const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + ds.tolerance);
                 if (gap_ok && ln >= min_leaf && ln <= max_ln) {
                     const double rw = t.total_w - lw;
                     if (lw >= min_weight_leaf && rw >= min_weight_leaf && lw > 0. && rw > 0.) {
@@ -3753,7 +3763,7 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
                 if (cnt <= 1) continue;
                 SortSampleF64* ptr = ws.multi_buf.data() + off;
                 sort_items(ptr, cnt);
-                scan_sorted_f64(ptr, cnt, k, t.size, t.total_w, t.cw.data(),
+                scan_sorted_f64(ds.tolerance, ptr, cnt, k, t.size, t.total_w, t.cw.data(),
                                 ws.prefix_n[std::size_t(sl)], ws.prefix_w[std::size_t(sl)],
                                 ws.prefix_cw.data() + std::size_t(sl) * std::size_t(k),
                                 min_leaf, min_weight_leaf, f, oidx, best);
@@ -3848,30 +3858,61 @@ inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labe
 // Bootstrap generation matching sklearn's _generate_sample_indices exactly
 // ---------------------------------------------------------------------------
 
-// `cdf` draws rows in proportion to sample_weight (sklearn >= 1.9); nullptr draws
-// uniformly (no sample_weight, or sklearn < 1.9). `mult` multiplies each row's
-// count by an integer sample weight afterwards (sklearn < 1.9); the caller
-// guarantees n_samples_bootstrap * max(mult) < 2**24.
+// Share the same normalization order between fit, estimators_samples_ and
+// OOB scoring. Accumulating w / sum(w) before normalizing the final CDF
+// matches NumPy's RandomState.choice, including rounding at bin edges.
+struct SampleWeights {
+    double constant = 1.;
+    bool uniform = true;
+    std::vector<double> cdf;
+
+    SampleWeights(const double* sw, std::size_t n, bool weighted_draw) {
+        if (!sw) return;
+        constant = sw[0];
+        double total = 0.;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(sw[i]) || sw[i] < 0.)
+                throw InputError("sample_weight must be finite and non-negative");
+            total += sw[i];
+            if (sw[i] != constant) uniform = false;
+        }
+        if (!(total > 0. && std::isfinite(total)))
+            throw InputError("sample_weight must have finite positive sum");
+        if (!weighted_draw) return;
+        cdf.resize(n);
+        double acc = 0.;
+        for (std::size_t i = 0; i < n; ++i) {
+            acc += sw[i] / total;
+            cdf[i] = acc;
+        }
+        for (double& c : cdf) c /= acc;
+    }
+
+    const double* cdf_ptr() const noexcept { return cdf.empty() ? nullptr : cdf.data(); }
+};
+
+template <typename Visit>
+inline void for_each_bootstrap_sample(std::uint32_t seed, std::uint32_t rows, int draws,
+                                      const double* cdf, Visit visit) noexcept {
+    MT19937 rng(seed);
+    if (!cdf) {
+        for (int i = 0; i < draws; ++i) visit(rng.randint(rows));
+    } else {
+        for (int i = 0; i < draws; ++i) {
+            const auto* it = std::upper_bound(cdf, cdf + rows, rng.random_sample());
+            visit(std::min(std::uint32_t(it - cdf), rows - 1u));
+        }
+    }
+}
+
 inline void generate_bootstrap_counts(std::uint32_t tree_seed, int n_samples,
                                       int n_samples_bootstrap,
                                       const double* __restrict cdf,
                                       std::int32_t* __restrict counts,
                                       const std::int32_t* __restrict mult = nullptr) noexcept {
     std::memset(counts, 0, std::size_t(n_samples) * sizeof(std::int32_t));
-    MT19937 rng(tree_seed);
-    if (!cdf) {
-        for (int i = 0; i < n_samples_bootstrap; ++i) {
-            ++counts[rng.randint(std::uint32_t(n_samples))];
-        }
-    } else {
-        for (int i = 0; i < n_samples_bootstrap; ++i) {
-            const double u = rng.random_sample();
-            const double* it = std::upper_bound(cdf, cdf + n_samples, u);
-            int idx = int(it - cdf);
-            if (idx >= n_samples) idx = n_samples - 1;
-            ++counts[idx];
-        }
-    }
+    for_each_bootstrap_sample(tree_seed, n_samples, n_samples_bootstrap, cdf,
+                              [&](std::uint32_t row) { ++counts[row]; });
     if (mult) {
         for (int i = 0; i < n_samples; ++i) counts[i] *= mult[i];
     }
@@ -3886,45 +3927,28 @@ inline void generate_bootstrap_counts(std::uint32_t tree_seed, int n_samples,
 // (scale the integer tree by that constant afterwards, as for bootstrap=False)
 // or a non-negative integer (multiply the counts); anything else needs float64
 // tree weights.
-struct BootstrapWeights {
-    bool weighted_draw = false;   // sklearn >= 1.9: build a CDF from sample_weight
-    bool scaled = false;          // sklearn < 1.9: tree weight = sample_weight * counts
-    bool uniform = false;         // every sample weight equals `constant`
-    double constant = 1.;
-    std::vector<std::int32_t> mult;  // integer sample weights (scaled, not uniform)
-    std::int64_t total_bound = 0;    // upper bound of one tree's total integer weight
+struct BootstrapWeights : SampleWeights {
+    bool scaled;  // sklearn < 1.9: tree weight = sample_weight * counts
+    std::vector<std::int32_t> mult;
+    std::int64_t total_bound;
 
     const std::int32_t* mult_ptr() const noexcept { return mult.empty() ? nullptr : mult.data(); }
-    // Integer engines can serve the fit: integer counts, scaled at most by `constant`.
-    bool integer() const noexcept { return !scaled || uniform || !mult.empty(); }
-    // The integer tree's counts are multiplied by `constant` at the end.
-    bool scale_counts() const noexcept { return scaled && uniform && constant != 1.; }
+    bool integer() const noexcept { return uniform || !cdf.empty() || !mult.empty(); }
+    bool scale_counts() const noexcept { return uniform && constant != 1. && cdf.empty(); }
 
-    // `sw` was already checked finite and non-negative; `draw_by_weight` is
-    // true for sklearn >= 1.9.
-    void plan(bool bootstrap, const double* sw, int n, int n_boot, bool draw_by_weight) {
-        total_bound = bootstrap ? std::int64_t(n_boot) : std::int64_t(n);
-        if (!bootstrap || !sw) return;
-        if (draw_by_weight) {
-            weighted_draw = true;
-            return;
-        }
-        scaled = true;
-        constant = sw[0];
-        uniform = true;
-        bool integral = true;
+    BootstrapWeights(bool bootstrap, const double* sw, int n, int n_boot, bool draw_by_weight)
+        : SampleWeights(sw, n, bootstrap && draw_by_weight),
+          scaled(bootstrap && sw && !draw_by_weight),
+          total_bound(bootstrap ? n_boot : n) {
+        if (!scaled || uniform) return;
         double max_w = 0.;
         for (int i = 0; i < n; ++i) {
-            const double w = sw[i];
-            if (w != constant) uniform = false;
-            if (w != std::floor(w)) integral = false;
-            if (w > max_w) max_w = w;
+            if (sw[i] != std::floor(sw[i])) return;
+            max_w = std::max(max_w, sw[i]);
         }
-        if (uniform && constant > 0.) return;
-        uniform = false;
         // Below 2**24 total weight every integer engine packs (weight, class)
         // into 32 bits; mlxlearn.ensemble._forest mirrors this bound.
-        if (!integral || max_w * double(n_boot) >= double(1 << 24)) return;
+        if (max_w * double(n_boot) >= double(1 << 24)) return;
         mult.resize(std::size_t(n));
         for (int i = 0; i < n; ++i) mult[std::size_t(i)] = std::int32_t(sw[i]);
         total_bound = std::int64_t(n_boot) * std::int64_t(max_w);

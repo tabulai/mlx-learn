@@ -1,13 +1,9 @@
 #pragma once
 
-// Metal Shading Language kernels for fast uint8-domain dataset quantization
-// and persistent single-pass / work-budgeted exact CART Random Forest training
-// with exact 3-tier Gini scoring (float32 -> exact 128-bit rational -> integer
-// IEEE-754 float64 emulation).
-//
-// Compiled with Metal fast-math enabled so float32 fast-path division runs at
-// native hardware speed; every near-tie and every non-u8 / NaN / Inf check uses
-// exact integer bitwise arithmetic and is 100% immune to fast-math.
+// Persistent Gini training on byte-valued data for RandomForestClassifier
+// and ExtraTreesClassifier. Each threadgroup grows one tree until completion
+// or a handoff to the CPU. Near-tie comparisons and input validation use
+// integer arithmetic so they are independent of Metal fast-math.
 
 namespace mlx_forest {
 
@@ -18,6 +14,8 @@ using namespace metal;
 struct DsCfg {
     uint n;
     uint d;
+    uint random_splitter;
+    uint group_rows;
 };
 
 // Compact 32-bit sample word:
@@ -45,7 +43,7 @@ struct GpuNode {
     uint sq_lo;
     uint sq_hi;
     uint total_w;
-    uint count_off;
+    uint count_off;  // Random splits store the 31-bit threshold draw here.
 };
 
 struct GpuTreeMeta {
@@ -71,15 +69,11 @@ struct ForestGpuCfg {
     uint min_split;
     uint min_leaf;
     uint max_features;
-    uint w_bits;
-    uint w_mask;
     uint n_trees;
-    uint qr_max;
     uint hist_words;
     uint work_budget;
     uint tree_offset;
     uint small_wt;
-    uint pad1;
 };
 
 // Bitwise IEEE-754 check for exact integer values in [0..255] (handles -0.0f as 0,
@@ -101,108 +95,93 @@ static inline bool decode_u8_bits(float v, thread uint& iv) {
     return true;
 }
 
-// One threadgroup (256 threads) per feature f: register-local 256-bit presence
-// bitmask (zero atomics in inner loop!), exact bitwise u8/finite check,
-// val2bin LUT, bin_min table, feat_kind (0=Const, 1=Bin, 2=Exact), and nnz.
-kernel void ds_scan_u8(
-    device const float* X [[buffer(0)]],
-    device uchar* feat_kind [[buffer(1)]],
-    device uchar* val2bin [[buffer(2)]],
-    device float* bin_min [[buffer(3)]],
-    device uint* nnz_out [[buffer(4)]],
-    device atomic_uint* non_u8_flag [[buffer(5)]],
-    constant DsCfg& cfg [[buffer(6)]],
-    uint f [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    if (f >= cfg.d) return;
-    const uint n = cfg.n, d = cfg.d;
-    threadgroup atomic_uint mask[8];
-    threadgroup atomic_uint nz_cnt;
-    threadgroup uint tg_nonu8;
-    if (tid < 8u) atomic_store_explicit(mask + tid, 0u, memory_order_relaxed);
-    if (tid == 0u) {
-        atomic_store_explicit(&nz_cnt, 0u, memory_order_relaxed);
-        tg_nonu8 = 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint lm[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    uint lnz = 0u, bad = 0u;
-    for (uint r = tid; r < n; r += 256u) {
-        uint iv = 0u;
-        if (decode_u8_bits(X[ulong(r) * d + f], iv)) {
-            lm[iv >> 5u] |= (1u << (iv & 31u));
-            if (iv != 0u) ++lnz;
-        } else {
-            bad = 1u;
-            break;
-        }
-    }
-    const uint lane = tid & 31u;
-    for (uint w = 0u; w < 8u; ++w) {
-        const uint om = simd_or(lm[w]);
-        if (lane == 0u && om) atomic_fetch_or_explicit(mask + w, om, memory_order_relaxed);
-    }
-    const uint snz = simd_sum(lnz);
-    if (lane == 0u && snz) atomic_fetch_add_explicit(&nz_cnt, snz, memory_order_relaxed);
-    if (simd_any(bad != 0u)) tg_nonu8 = 1u;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tg_nonu8 != 0u) {
-        if (tid == 0u) atomic_store_explicit(non_u8_flag, 1u, memory_order_relaxed);
-        return;
-    }
-    if (tid == 0u) {
-        uint b = 0u, first_val = 256u;
-        device uchar* v2b = val2bin + ulong(f) * 256ul;
-        device float* bm = bin_min + ulong(f) * 256ul;
-        for (uint w = 0u; w < 8u; ++w) {
-            uint bits = atomic_load_explicit(mask + w, memory_order_relaxed);
-            while (bits) {
-                const uint bit = ctz(bits);
-                bits &= bits - 1u;
-                const uint val = (w << 5u) + bit;
-                if (first_val == 256u) first_val = val;
-                v2b[val] = uchar(b);
-                bm[b] = float(val);
-                ++b;
-            }
-        }
-        feat_kind[f] = (b <= 1u) ? uchar(0u) : ((b == 2u) ? uchar(1u) : uchar(2u));
-        nnz_out[f] = (first_val == 0u) ? atomic_load_explicit(&nz_cnt, memory_order_relaxed) : n;
-    }
-}
-
-// 32x32 tiled single-pass quantization writing both column-major qbin_col and
-// row-major qbin_row in unified memory.
+// Validate the input bits once while transposing into both byte layouts.
+// An invalid value sets a global flag. Both writes stay in bounds.
 kernel void ds_quantize_u8(
     device const float* X [[buffer(0)]],
-    device const uchar* val2bin [[buffer(1)]],
+    device atomic_uint* non_u8_flag [[buffer(1)]],
     device uchar* qbin_col [[buffer(2)]],
     device uchar* qbin_row [[buffer(3)]],
     constant DsCfg& cfg [[buffer(4)]],
+    device const ushort* row_order [[buffer(5)]],
     uint2 gid [[threadgroup_position_in_grid]],
-    uint2 lid [[thread_position_in_threadgroup]])
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup uchar tile[32][33];
     const uint f_base = gid.x * 32u, r_base = gid.y * 32u;
     const uint f = f_base + lid.x, r = r_base + lid.y;
     const uint n = cfg.n, d = cfg.d;
-    uchar bv = 0u;
+    uint v = 0u;
+    bool bad = false;
     if (r < n && f < d) {
-        uint iv = 0u;
-        if (decode_u8_bits(X[ulong(r) * d + f], iv)) {
-            bv = val2bin[ulong(f) * 256ul + iv];
-        }
-        qbin_row[ulong(r) * d + f] = bv;
+        const uint row = cfg.group_rows ? uint(row_order[r]) : r;
+        bad = !decode_u8_bits(X[ulong(row) * d + f], v);
+        qbin_row[ulong(r) * d + f] = uchar(v);
     }
-    tile[lid.y][lid.x] = bv;
+    if (simd_any(bad) && lane == 0u)
+        atomic_store_explicit(non_u8_flag, 1u, memory_order_relaxed);
+    tile[lid.y][lid.x] = uchar(v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint ft = f_base + lid.y, rt = r_base + lid.x;
     if (ft < d && rt < n) {
         qbin_col[ulong(ft) * n + rt] = tile[lid.x][lid.y];
+    }
+}
+
+// Scan contiguous bytes. The range excluding one observed value distinguishes
+// constant, binary and multi-level features without a presence histogram.
+kernel void ds_scan_u8(
+    device const uchar* qbin_col [[buffer(0)]],
+    device uchar* feat_kind [[buffer(1)]],
+    device float* bin_min [[buffer(2)]],
+    device uint* nnz_out [[buffer(3)]],
+    constant DsCfg& cfg [[buffer(4)]],
+    uint f [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]])
+{
+    if (f >= cfg.d) return;
+    threadgroup uint minima[8], maxima[8], nonzero[8];
+    const uint n = cfg.n;
+    device const uchar* col = qbin_col + ulong(f) * n;
+    const uint pivot = col[0];
+    uint lo = 255u, hi = 0u, nnz = 0u;
+    for (uint i = tid; i < n; i += 256u) {
+        const uint v = col[i];
+        nnz += uint(v != 0u);
+        if (v != pivot) {
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+    lo = simd_min(lo);
+    hi = simd_max(hi);
+    nnz = simd_sum(nnz);
+    if (lane == 0u) {
+        minima[group] = lo;
+        maxima[group] = hi;
+        nonzero[group] = nnz;
+    }
+    // RF thresholds use the next occupied byte, preserving gaps in the data.
+    // ET also caches the global extrema at the endpoints for its range scans.
+    device float* bm = bin_min + ulong(f) * 256ul;
+    if (!cfg.random_splitter || (tid != 0u && tid != 255u)) bm[tid] = float(tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0u) {
+        lo = simd_min(lane < 8u ? minima[lane] : 255u);
+        hi = simd_max(lane < 8u ? maxima[lane] : 0u);
+        nnz = simd_sum(lane < 8u ? nonzero[lane] : 0u);
+        if (lane == 0u) {
+            feat_kind[f] = (lo > hi) ? uchar(0u) : ((lo == hi) ? uchar(1u) : uchar(2u));
+            nnz_out[f] = nnz;
+            if (cfg.random_splitter) {
+                bm[0] = float(min(lo, pivot));
+                bm[255] = float(max(hi, pivot));
+            }
+        }
     }
 }
 
@@ -416,6 +395,26 @@ static inline uint find_next_bin_mask(threadgroup const uint* ne_mask, uint b) {
     return 256u;
 }
 
+static inline uint advance_seed(uint s) {
+    if (!s) s = 1u;
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
+}
+
+// For byte-valued features, the partition depends only on floor(threshold).
+// Divide the 39-bit product by 2^31-1 exactly. A nonintegral result is at
+// least 1/(2^31-1) from an integer, so binary64 rounding cannot change it.
+// The host reconstructs the full threshold from lo, hi and draw for queries.
+static inline uint random_cut(uint lo, uint hi, uint draw) {
+    const uint r = 0x7fffffffu;
+    if (draw == r) return lo;  // sklearn replaces the upper endpoint by lo
+    const ulong p = ulong(hi - lo) * draw;
+    const uint q = uint(p >> 31u);
+    return lo + q + uint((uint(p) & r) + q >= r);
+}
+
 static inline uint draw_next_tg(
     uint known, uint max_features,
     threadgroup ushort* order, threadgroup const uchar* feat_kind,
@@ -425,10 +424,7 @@ static inline uint draw_next_tg(
 {
     while (tg_fi > tg_fj && (tg_nvis < max_features || tg_nsamp == 0u)) {
         ++tg_nvis;
-        if (tg_seed == 0u) tg_seed = 1u;
-        tg_seed ^= tg_seed << 13u;
-        tg_seed ^= tg_seed >> 17u;
-        tg_seed ^= tg_seed << 5u;
+        tg_seed = advance_seed(tg_seed);
         uint j = tg_ndrawn + ((tg_seed & 0x7fffffffu) % (tg_fi - tg_fj + known - tg_ndrawn));
         if (j < known) { ++tg_ndrawn; continue; }
         j += tg_fj - known;
@@ -449,7 +445,8 @@ static inline uint draw_next_tg(
 // Persistent per-tree exact DFS builder with work-budgeted CPU handoff.
 // 1 threadgroup (256 threads) per tree; exact sklearn DFS order & RNG parity.
 // Uses compact 32-bit sample words: row = s & 0xffff, c = (s >> 16) & 0xff, w = s >> 24.
-kernel void persistent_rf_handoff(
+template <bool Random>
+kernel void persistent_handoff(
     device const uchar* qbin_col [[buffer(0)]],
     device const uchar* qbin_row [[buffer(1)]],
     device const uchar* feat_kind_dev [[buffer(2)]],
@@ -482,7 +479,11 @@ kernel void persistent_rf_handoff(
     threadgroup ushort* order = reinterpret_cast<threadgroup ushort*>(tg_mem + hw);
     threadgroup uchar* feat_kind = reinterpret_cast<threadgroup uchar*>(tg_mem + hw + d_u32);
 
-    for (uint i = tid; i < hw; i += 256u) tg_mem[i] = 0u;
+    // RF clears occupied bins after scoring. ExtraTrees initializes its
+    // smaller array of class counts on each draw.
+    if (!Random) {
+        for (uint i = tid; i < hw; i += 256u) tg_mem[i] = 0u;
+    }
     for (uint i = tid; i < d; i += 256u) {
         order[i] = ushort(i);
         feat_kind[i] = feat_kind_dev[i];
@@ -499,6 +500,7 @@ kernel void persistent_rf_handoff(
     threadgroup uint tg_best_lsq, tg_best_rsq;
     threadgroup int tg_best_feat;
     threadgroup uint tg_best_cut, tg_best_next, tg_best_lw, tg_best_rw, tg_best_pure;
+    threadgroup uint tg_best_draw;
 
     threadgroup uint tg_fi, tg_fj, tg_ndrawn, tg_nvis, tg_nsamp;
     threadgroup int tg_draw_f, tg_draw_j;
@@ -605,9 +607,11 @@ kernel void persistent_rf_handoff(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tg_stop) break;
 
-        // Path A: m <= 32 — barrier-free single-SIMDgroup subtree drain with
-        // zero-sort 2-value shortcut and lockstep bitonic sort + exact 3-tier scan.
+        // Path A: one SIMD group drains a subtree with at most 32 samples.
         if (tg_cur.size <= 32u) {
+            // Every group must select this path before group 0 changes
+            // tg_cur or reaches a handoff limit.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd_id == 0u) {
                 const int entry_sp = tg_entry_sp;
                 while (true) {
@@ -633,14 +637,14 @@ kernel void persistent_rf_handoff(
                     uint best_lsq = 0u, best_rsq = 0u;
                     int best_f = -1;
                     uint best_cut = 0u, best_next = 0u, best_lw = 0u, best_rw = 0u, best_pure = 0u;
+                    uint best_lo = 0u, best_draw = 0u;
 
                     while (true) {
                         int f = -1, j_sel = -1;
                         if (simd_lane == 0u) {
                             while (f_i > f_j && (n_vis < cfg.max_features || n_samp == 0u)) {
                                 ++n_vis;
-                                if (seed == 0u) seed = 1u;
-                                seed ^= seed << 13u; seed ^= seed >> 17u; seed ^= seed << 5u;
+                                seed = advance_seed(seed);
                                 uint j = n_drawn + ((seed & 0x7fffffffu) % (f_i - f_j + known - n_drawn));
                                 if (j < known) { ++n_drawn; continue; }
                                 j += f_j - known;
@@ -659,6 +663,8 @@ kernel void persistent_rf_handoff(
                             if (simd_lane == 0u) { ushort t = order[f_j]; order[f_j] = order[j_sel]; order[j_sel] = t; ++f_j; }
                             continue;
                         }
+                        // Draw once for every varying feature, even after a perfect split.
+                        if (Random && simd_lane == 0u) seed = advance_seed(seed);
                         if (best_pure) {
                             if (simd_lane == 0u) { ++n_samp; --f_i; ushort t = order[f_i]; order[f_i] = order[j_sel]; order[j_sel] = t; }
                             continue;
@@ -670,13 +676,19 @@ kernel void persistent_rf_handoff(
                             const uint lw2 = (b0 < b1) ? w0 : w1;
                             best_sc = float(total_w);
                             best_f = f; best_cut = lo_b; best_next = hi_b;
+                            // Any threshold between two distinct bytes gives
+                            // this partition. Preserve the actual draw for queries.
+                            best_lo = lo_b; best_draw = seed & 0x7fffffffu;
                             best_lw = lw2; best_rw = total_w - lw2; best_pure = 1u;
                             best_lsq = lw2 * lw2; best_rsq = best_rw * best_rw;
                         } else {
                             const uint b_other = simd_shuffle(b, ctz(diff_m));
-                            if (!simd_any(active && (b != b0) && (b != b_other))) {
-                                const uint lo_b = min(b0, b_other), hi_b = max(b0, b_other);
-                                const bool in_lo = active && (b == lo_b);
+                            if (Random || !simd_any(active && (b != b0) && (b != b_other))) {
+                                const uint lo_b = Random ? simd_min(b) : min(b0, b_other);
+                                const uint hi_b = Random ? simd_max(active ? b : 0u) : max(b0, b_other);
+                                const uint draw = Random ? (simd_broadcast_first(seed) & 0x7fffffffu) : 0u;
+                                const uint cut = Random ? random_cut(lo_b, hi_b, draw) : lo_b;
+                                const bool in_lo = active && (b <= cut);
                                 const uint lw2 = simd_sum(in_lo ? my_w : 0u);
                                 const uint rw2 = total_w - lw2;
                                 uint lsq2 = 0u, rsq2 = 0u;
@@ -702,7 +714,8 @@ kernel void persistent_rf_handoff(
                                         best_sc, best_lsq, best_lw, best_rsq, best_rw, f32_tol, false);
                                     if (better) {
                                         best_sc = sc2; best_lsq = lsq2; best_rsq = rsq2;
-                                        best_f = f; best_cut = lo_b; best_next = hi_b;
+                                        best_f = f; best_cut = cut; best_next = hi_b;
+                                        best_lo = lo_b; best_draw = draw;
                                         best_lw = lw2; best_rw = rw2; best_pure = pure2;
                                     }
                                 }
@@ -833,37 +846,70 @@ kernel void persistent_rf_handoff(
                     best_next = simd_broadcast_first(best_next);
                     if (best_f >= 0) {
                         const bool go_l = active && (uint(my_qrow[best_f]) <= best_cut);
-                        const uint li = simd_prefix_exclusive_sum(uint(go_l));
-                        const uint ri = simd_prefix_exclusive_sum(uint(active && !go_l));
                         const uint ln = simd_sum(uint(go_l));
-                        if (active) dst[go_l ? li : (ln + ri)] = my_s;
-                        const int sp_r = tg_sp, sp_l = tg_sp + 1;
+                        const uint nid = tg_node_cnt - 1u;
                         if (simd_lane == 0u) {
-                            const uint nid = tg_node_cnt - 1u;
                             my_nodes[nid].feature = best_f;
-                            my_nodes[nid].thr_lo = bin_min[ulong(best_f) * 256ul + best_cut];
-                            my_nodes[nid].thr_hi = bin_min[ulong(best_f) * 256ul + best_next];
-                            stack[sp_r].begin = tg_cur.begin + ln;
-                            stack[sp_r].size = m - ln;
-                            stack[sp_r].depth = depth + 1u;
-                            stack[sp_r].known_constants = f_j;
-                            stack[sp_r].parent = int(nid);
-                            stack[sp_r].left_child = 0u;
-                            stack[sp_r].total_w = total_w - best_lw;
-                            stack[sp_l].begin = tg_cur.begin;
-                            stack[sp_l].size = ln;
-                            stack[sp_l].depth = depth + 1u;
-                            stack[sp_l].known_constants = f_j;
-                            stack[sp_l].parent = int(nid);
-                            stack[sp_l].left_child = 1u;
-                            stack[sp_l].total_w = best_lw;
-                            tg_sp = sp_l + 1;
+                            if (Random) {
+                                my_nodes[nid].thr_lo = float(best_lo);
+                                my_nodes[nid].thr_hi = float(best_next);
+                                my_nodes[nid].count_off = best_draw;
+                            } else {
+                                my_nodes[nid].thr_lo = bin_min[ulong(best_f) * 256ul + best_cut];
+                                my_nodes[nid].thr_hi = bin_min[ulong(best_f) * 256ul + best_next];
+                            }
                         }
-                        for (uint c = 0u; c < k; ++c) {
-                            const uint lc = simd_sum((go_l && my_c_raw == c) ? my_w : 0u);
+                        if (best_pure) {
+                            // Both children are leaves. The pop guard reserves
+                            // these two node slots. Emit them in DFS order
+                            // without partitioning or pushing child frames.
+                            const uint left = nid + 1u, right = nid + 2u;
+                            const uint cl = simd_min(go_l ? my_c_raw : 16u);
+                            const uint cr = simd_min(active && !go_l ? my_c_raw : 16u);
+                            const uint lw = simd_broadcast_first(best_lw), rw = total_w - lw;
+                            if (simd_lane < k) {
+                                my_counts[ulong(left) * k + simd_lane] = (cl == simd_lane) ? lw : 0u;
+                                my_counts[ulong(right) * k + simd_lane] = (cr == simd_lane) ? rw : 0u;
+                            }
                             if (simd_lane == 0u) {
-                                stack[sp_l].cw[c] = lc;
-                                stack[sp_r].cw[c] = tg_cur.cw[c] - lc;
+                                my_nodes[nid].left = int(left);
+                                my_nodes[nid].right = int(right);
+                                my_nodes[left] = {-1, -1, -2, int(ln), -2.0f, -2.0f,
+                                                  lw * lw, 0u, lw, left * k};
+                                my_nodes[right] = {-1, -1, -2, int(m - ln), -2.0f, -2.0f,
+                                                   rw * rw, 0u, rw, right * k};
+                                tg_node_cnt += 2u;
+                                tg_max_depth = max(tg_max_depth, depth + 1u);
+                            }
+                        } else {
+                            const uint li = simd_prefix_exclusive_sum(uint(go_l));
+                            const uint ri = simd_lane - li;  // active lanes form a prefix
+                            if (active) dst[go_l ? li : (ln + ri)] = my_s;
+                            const int sp_r = tg_sp, sp_l = tg_sp + 1;
+                            if (simd_lane == 0u) {
+                                stack[sp_r].begin = tg_cur.begin + ln;
+                                stack[sp_r].size = m - ln;
+                                stack[sp_r].depth = depth + 1u;
+                                stack[sp_r].known_constants = f_j;
+                                stack[sp_r].parent = int(nid);
+                                stack[sp_r].left_child = 0u;
+                                stack[sp_r].total_w = total_w - best_lw;
+                                stack[sp_l].begin = tg_cur.begin;
+                                stack[sp_l].size = ln;
+                                stack[sp_l].depth = depth + 1u;
+                                stack[sp_l].known_constants = f_j;
+                                stack[sp_l].parent = int(nid);
+                                stack[sp_l].left_child = 1u;
+                                stack[sp_l].total_w = best_lw;
+                                tg_sp = sp_l + 1;
+                            }
+                            for (uint c = 0u; c < k; ++c) {
+                                const uint lc = tg_cur.cw[c] == 0u ? 0u
+                                    : simd_sum((go_l && my_c_raw == c) ? my_w : 0u);
+                                if (simd_lane == 0u) {
+                                    stack[sp_l].cw[c] = lc;
+                                    stack[sp_r].cw[c] = tg_cur.cw[c] - lc;
+                                }
                             }
                         }
                     }
@@ -873,7 +919,7 @@ kernel void persistent_rf_handoff(
                         while (tg_sp > entry_sp) {
                             if ((cfg.work_budget > 0u && tg_work >= cfg.work_budget) ||
                                 tg_node_cnt + 2u >= meta.node_cap || tg_sp >= 62) {
-                                tg_stop = 1u;
+                                // The outer pop loop checks the same limits.
                                 break;
                             }
                             tg_sp -= 1;
@@ -916,12 +962,12 @@ kernel void persistent_rf_handoff(
                             break;
                         }
                     }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    // Child lanes may read another lane's partition writes.
+                    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
                     if (simd_broadcast_first(cont) == 0u) break;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg_stop) break;
             continue;
         }
 
@@ -932,7 +978,8 @@ kernel void persistent_rf_handoff(
         device const uint* src = ((depth & 1u) ? bank1 : bank0) + meta.sample_base + tg_cur.begin;
         device uint* dst = ((depth & 1u) ? bank0 : bank1) + meta.sample_base + tg_cur.begin;
         threadgroup atomic_uint* h = reinterpret_cast<threadgroup atomic_uint*>(tg_mem);
-        const bool use_qr = (m <= cfg.qr_max);
+        // At most one sample per lane: retain the row pointer across draws.
+        // Larger nodes scan a column in batches of 256 lanes.
         const bool single_item = (m <= 256u);
         const uint n_pairs = (ak + 1u) >> 1u;
 
@@ -941,7 +988,7 @@ kernel void persistent_rf_handoff(
         const uint h_row = h_s & 0xffffu;
         const uint h_c_raw = (h_s >> 16u) & 0xffu;
         const uint h_w = h_act ? (h_s >> 24u) : 0u;
-        device const uchar* h_qrow = (h_act && use_qr) ? (qbin_row + ulong(h_row) * d) : nullptr;
+        device const uchar* h_qrow = h_act ? (qbin_row + ulong(h_row) * d) : nullptr;
         const uint h_sl = h_act ? ((ak == 2u) ? uint(h_c_raw != c0_ak2) : uint(tg_cmap[h_c_raw])) : 0u;
         const uint h_pw = h_sl >> 1u;
         const uint h_pa = h_w << ((h_sl & 1u) << 4u);
@@ -952,17 +999,21 @@ kernel void persistent_rf_handoff(
 
             if (tg_best_pure) {
                 const uint r0 = src[0] & 0xffffu;
-                const uint b0 = use_qr ? uint(qbin_row[ulong(r0) * d + f]) : uint(cq[r0]);
+                const uint b0 = single_item ? uint(qbin_row[ulong(r0) * d + f]) : uint(cq[r0]);
                 uint diff = 0u;
-                if (single_item) {
+                // draw_next_tg has already rejected globally constant
+                // features. A full root needs no extra variation test.
+                if (m == n) {
+                    diff = 1u;
+                } else if (single_item) {
                     if (h_act) {
-                        const uint b = use_qr ? uint(h_qrow[f]) : uint(cq[h_row]);
+                        const uint b = uint(h_qrow[f]);
                         if (b != b0) diff = 1u;
                     }
                 } else {
                     for (uint i = tid; i < m; i += 256u) {
                         const uint r = src[i] & 0xffffu;
-                        const uint b = use_qr ? uint(qbin_row[ulong(r) * d + f]) : uint(cq[r]);
+                        const uint b = uint(cq[r]);
                         if (b != b0) { diff = 1u; break; }
                     }
                 }
@@ -976,6 +1027,7 @@ kernel void persistent_rf_handoff(
                         ushort t = order[tg_fj]; order[tg_fj] = order[tg_draw_j]; order[tg_draw_j] = t;
                         ++tg_fj;
                     } else {
+                        if (Random) tg_seed = advance_seed(tg_seed);
                         ++tg_nsamp; --tg_fi;
                         ushort t = order[tg_fi]; order[tg_fi] = order[tg_draw_j]; order[tg_draw_j] = t;
                     }
@@ -987,16 +1039,139 @@ kernel void persistent_rf_handoff(
                 continue;
             }
 
+            if (Random) {
+                // ExtraTrees needs a range and one class histogram per draw.
+                // Use eight banks of 16 counters, reusing the RF scratch area.
+                if (tid < 8u * 16u) atomic_store_explicit(h + tid, 0u, memory_order_relaxed);
+                uint min_b = 255u, max_b = 0u;
+                if (single_item) {
+                    if (h_act) min_b = max_b = uint(h_qrow[f]);
+                } else {
+                    uint i = tid;
+                    if (m >= 2048u || m == n) {
+                        const uint low = uint(bin_min[ulong(f) * 256ul]);
+                        const uint high = uint(bin_min[ulong(f) * 256ul + 255u]);
+                        // The full root already has both column extrema.
+                        if (m == n) {
+                            min_b = low; max_b = high;
+                            i = m;
+                        }
+                        // Each SIMD group can stop once it has observed both
+                        // extrema. Test only after four independent loads per
+                        // lane, leaving a partial final tile to the scalar loop.
+                        const uint stop = m & ~1023u;
+                        for (; i < stop; i += 1024u) {
+                            const uint a = cq[src[i] & 0xffffu];
+                            const uint b = cq[src[i + 256u] & 0xffffu];
+                            const uint c = cq[src[i + 512u] & 0xffffu];
+                            const uint d0 = cq[src[i + 768u] & 0xffffu];
+                            min_b = min(min_b, min(min(a, b), min(c, d0)));
+                            max_b = max(max_b, max(max(a, b), max(c, d0)));
+                            if (simd_any(min_b == low) && simd_any(max_b == high)) {
+                                min_b = low; max_b = high;
+                                i = m;
+                                break;
+                            }
+                        }
+                    }
+                    for (; i < m; i += 256u) {
+                        const uint b = uint(cq[src[i] & 0xffffu]);
+                        min_b = min(min_b, b);
+                        max_b = max(max_b, b);
+                    }
+                }
+                const uint sg_min = simd_min(min_b), sg_max = simd_max(max_b);
+                if (simd_lane == 0u) {
+                    sg_lsq[simd_id] = sg_min;
+                    sg_rsq[simd_id] = sg_max;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint lo = simd_min(simd_lane < 8u ? sg_lsq[simd_lane] : 255u);
+                const uint hi = simd_max(simd_lane < 8u ? sg_rsq[simd_lane] : 0u);
+                const uint seed = advance_seed(tg_seed);
+                const uint draw = seed & 0x7fffffffu;
+                const uint cut = random_cut(lo, hi, draw);
+                if (lo < hi) {
+                    // Count the right child only. This skips all zero pixels.
+                    threadgroup atomic_uint* bank = h + (tid & 7u) * 16u;
+                    if (single_item) {
+                        if (h_act && min_b > cut)
+                            atomic_fetch_add_explicit(bank + h_c_raw, h_w, memory_order_relaxed);
+                    } else {
+                        uint i = tid;
+                        for (; i + 768u < m; i += 1024u) {
+                            const uint a = src[i], b = src[i + 256u];
+                            const uint c = src[i + 512u], d0 = src[i + 768u];
+                            const uint va = cq[a & 0xffffu], vb = cq[b & 0xffffu];
+                            const uint vc = cq[c & 0xffffu], vd = cq[d0 & 0xffffu];
+                            if (va > cut) atomic_fetch_add_explicit(bank + ((a >> 16u) & 255u), a >> 24u, memory_order_relaxed);
+                            if (vb > cut) atomic_fetch_add_explicit(bank + ((b >> 16u) & 255u), b >> 24u, memory_order_relaxed);
+                            if (vc > cut) atomic_fetch_add_explicit(bank + ((c >> 16u) & 255u), c >> 24u, memory_order_relaxed);
+                            if (vd > cut) atomic_fetch_add_explicit(bank + ((d0 >> 16u) & 255u), d0 >> 24u, memory_order_relaxed);
+                        }
+                        for (; i < m; i += 256u) {
+                            const uint s = src[i];
+                            if (uint(cq[s & 0xffffu]) > cut)
+                                atomic_fetch_add_explicit(bank + ((s >> 16u) & 0xffu),
+                                                          s >> 24u, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_id == 0u) {
+                    if (lo == hi) {
+                        if (tid == 0u) {
+                            order[tg_draw_j] = order[tg_fj];
+                            order[tg_fj++] = ushort(f);
+                        }
+                    } else {
+                        uint lc = 0u, rc = 0u;
+                        if (simd_lane < k) {
+                            for (uint g = 0u; g < 8u; ++g)
+                                rc += atomic_load_explicit(h + g * 16u + simd_lane, memory_order_relaxed);
+                            lc = tg_cur.cw[simd_lane] - rc;
+                        }
+                        const uint rw = simd_sum(rc), lw = total_w - rw;
+                        const uint lsq = simd_sum(lc * lc), rsq = simd_sum(rc * rc);
+                        if (tid == 0u) {
+                            tg_seed = seed;
+                            const float sc = float(lsq) / float(lw) + float(rsq) / float(rw);
+                            if (tg_best_feat < 0 || exact_better_3tier(
+                                    sc, lsq, lw, rsq, rw, tg_best_sc, tg_best_lsq, tg_best_lw,
+                                    tg_best_rsq, tg_best_rw, f32_tol, false)) {
+                                tg_best_sc = sc; tg_best_lsq = lsq; tg_best_rsq = rsq;
+                                tg_best_feat = int(f); tg_best_cut = cut;
+                                tg_best_next = (lo << 8u) | hi;
+                                tg_best_draw = draw;
+                                tg_best_lw = lw; tg_best_rw = rw;
+                                tg_best_pure = uint(lsq == lw * lw && rsq == rw * rw);
+                            }
+                            ++tg_nsamp; --tg_fi;
+                            order[tg_draw_j] = order[tg_fi];
+                            order[tg_fi] = ushort(f);
+                        }
+                    }
+                    if (tid == 0u) {
+                        tg_draw_action = draw_next_tg(
+                            known, cfg.max_features, order, feat_kind,
+                            tg_fi, tg_fj, tg_ndrawn, tg_nvis, tg_nsamp, tg_seed, tg_draw_f, tg_draw_j);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+
             uint my_nz = 0u;
             if (single_item) {
                 if (h_act) {
-                    const uint b = use_qr ? uint(h_qrow[f]) : uint(cq[h_row]);
+                    const uint b = uint(h_qrow[f]);
                     if (b != 0u) {
                         my_nz = 1u;
                         atomic_fetch_add_explicit(h + b * n_pairs + h_pw, h_pa, memory_order_relaxed);
                     }
                 }
-            } else if (!use_qr && ak == 2u) {
+            } else if (ak == 2u) {
                 uint i = tid;
                 for (; i + 768u < m; i += 1024u) {
                     const uint s0 = src[i], s1 = src[i + 256u], s2 = src[i + 512u], s3 = src[i + 768u];
@@ -1028,7 +1203,7 @@ kernel void persistent_rf_handoff(
                             memory_order_relaxed);
                     }
                 }
-            } else if (!use_qr && ak == k) {
+            } else if (ak == k) {
                 uint i = tid;
                 for (; i + 768u < m; i += 1024u) {
                     const uint s0 = src[i], s1 = src[i + 256u], s2 = src[i + 512u], s3 = src[i + 768u];
@@ -1073,7 +1248,7 @@ kernel void persistent_rf_handoff(
                                                   memory_order_relaxed);
                     }
                 }
-            } else if (!use_qr) {
+            } else {
                 uint i = tid;
                 for (; i + 768u < m; i += 1024u) {
                     const uint s0 = src[i], s1 = src[i + 256u], s2 = src[i + 512u], s3 = src[i + 768u];
@@ -1116,18 +1291,6 @@ kernel void persistent_rf_handoff(
                         atomic_fetch_add_explicit(h + b * n_pairs + (sl >> 1u),
                                                   (s >> 24u) << ((sl & 1u) << 4u),
                                                   memory_order_relaxed);
-                    }
-                }
-            } else {
-                for (uint i = tid; i < m; i += 256u) {
-                    const uint s = src[i];
-                    const uint b = uint(qbin_row[ulong(s & 0xffffu) * d + f]);
-                    if (b != 0u) {
-                        my_nz = 1u;
-                        const uint sl = uint(tg_cmap[(s >> 16u) & 0xffu]);
-                        atomic_fetch_add_explicit(
-                            h + b * n_pairs + (sl >> 1u), (s >> 24u) << ((sl & 1u) << 4u),
-                            memory_order_relaxed);
                     }
                 }
             }
@@ -1368,16 +1531,22 @@ kernel void persistent_rf_handoff(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        // Snapshot the result before the barrier. If no split was found,
+        // lane 0 can immediately start initializing the next node.
+        const int best_feature = tg_best_feat;
         const uint new_known = tg_fj;
         if (tid < k) atomic_store_explicit(tg_lcw + tid, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tg_best_feat < 0) continue;
+        if (best_feature < 0) continue;
 
-        const uint bf = uint(tg_best_feat), bcut = tg_best_cut;
+        const uint bf = uint(best_feature), bcut = tg_best_cut;
         device const uchar* bcq = qbin_col + ulong(bf) * n;
-        uint cur_l = 0u, cur_r = m;
+        // For unit weights the left weight gives the right child's start,
+        // so both children can be written in ascending sample order.
+        const bool stable = Random && total_w == m;
+        uint cur_l = 0u, cur_r = 0u;
         if (single_item) {
-            const uint bv = h_act ? (use_qr ? uint(h_qrow[bf]) : uint(bcq[h_row])) : 0u;
+            const uint bv = h_act ? uint(h_qrow[bf]) : 0u;
             const bool go_l = h_act && (bv <= bcut);
             const bool go_r = h_act && !go_l;
             const uint my_w_p = go_l ? h_w : 0u;
@@ -1402,23 +1571,24 @@ kernel void persistent_rf_handoff(
             const uint ls = simd_sum(uint(go_l)), rs = simd_sum(uint(go_r));
             if (simd_lane == 0u) { part_sg_l[simd_id] = ls; part_sg_r[simd_id] = rs; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint loff = 0u, roff = m;
-            for (uint g = 0u; g < simd_id; ++g) { loff += part_sg_l[g]; roff -= part_sg_r[g]; }
+            uint loff = 0u, roff = 0u;
+            for (uint g = 0u; g < simd_id; ++g) { loff += part_sg_l[g]; roff += part_sg_r[g]; }
             if (go_l) dst[loff + lp] = h_s;
-            else if (go_r) dst[roff - 1u - rp] = h_s;
+            else if (go_r) dst[stable ? tg_best_lw + roff + rp : m - 1u - roff - rp] = h_s;
             for (uint g = 0u; g < 8u; ++g) cur_l += part_sg_l[g];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             uint pb = 0u;
             for (uint base = 0u; base < m; base += 1024u) {
-                const uint i0 = base + tid, i1 = i0 + 256u, i2 = i0 + 512u, i3 = i0 + 768u;
+                const uint step = Random ? 1u : 256u;
+                const uint i0 = base + (Random ? 4u * tid : tid), i1 = i0 + step, i2 = i1 + step, i3 = i2 + step;
                 const bool a0 = (i0 < m), a1 = (i1 < m), a2 = (i2 < m), a3 = (i3 < m);
                 const uint s0 = a0 ? src[i0] : 0u, s1 = a1 ? src[i1] : 0u;
                 const uint s2 = a2 ? src[i2] : 0u, s3 = a3 ? src[i3] : 0u;
-                const uint b0 = a0 ? (use_qr ? uint(qbin_row[ulong(s0 & 0xffffu) * d + bf]) : uint(bcq[s0 & 0xffffu])) : 0u;
-                const uint b1 = a1 ? (use_qr ? uint(qbin_row[ulong(s1 & 0xffffu) * d + bf]) : uint(bcq[s1 & 0xffffu])) : 0u;
-                const uint b2 = a2 ? (use_qr ? uint(qbin_row[ulong(s2 & 0xffffu) * d + bf]) : uint(bcq[s2 & 0xffffu])) : 0u;
-                const uint b3 = a3 ? (use_qr ? uint(qbin_row[ulong(s3 & 0xffffu) * d + bf]) : uint(bcq[s3 & 0xffffu])) : 0u;
+                const uint b0 = a0 ? uint(bcq[s0 & 0xffffu]) : 0u;
+                const uint b1 = a1 ? uint(bcq[s1 & 0xffffu]) : 0u;
+                const uint b2 = a2 ? uint(bcq[s2 & 0xffffu]) : 0u;
+                const uint b3 = a3 ? uint(bcq[s3 & 0xffffu]) : 0u;
                 const bool gl0 = a0 && (b0 <= bcut), gr0 = a0 && !gl0;
                 const bool gl1 = a1 && (b1 <= bcut), gr1 = a1 && !gl1;
                 const bool gl2 = a2 && (b2 <= bcut), gr2 = a2 && !gl2;
@@ -1456,16 +1626,18 @@ kernel void persistent_rf_handoff(
                 const uint po = pb * 8u;
                 if (simd_lane == 0u) { part_sg_l[po + simd_id] = ls; part_sg_r[po + simd_id] = rs; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint loff = cur_l + lp, roff = cur_r - rp;
-                for (uint g = 0u; g < simd_id; ++g) { loff += part_sg_l[po + g]; roff -= part_sg_r[po + g]; }
-                if (gl0) dst[loff++] = s0; else if (gr0) dst[--roff] = s0;
-                if (gl1) dst[loff++] = s1; else if (gr1) dst[--roff] = s1;
-                if (gl2) dst[loff++] = s2; else if (gr2) dst[--roff] = s2;
-                if (gl3) dst[loff++] = s3; else if (gr3) dst[--roff] = s3;
+                uint loff = cur_l + lp, roff = cur_r + rp;
+                for (uint g = 0u; g < simd_id; ++g) { loff += part_sg_l[po + g]; roff += part_sg_r[po + g]; }
+                roff = stable ? tg_best_lw + roff : m - 1u - roff;
+                const uint inc = stable ? 1u : ~0u;
+                if (gl0) dst[loff++] = s0; else if (gr0) { dst[roff] = s0; roff += inc; }
+                if (gl1) dst[loff++] = s1; else if (gr1) { dst[roff] = s1; roff += inc; }
+                if (gl2) dst[loff++] = s2; else if (gr2) { dst[roff] = s2; roff += inc; }
+                if (gl3) dst[loff++] = s3; else if (gr3) { dst[roff] = s3; roff += inc; }
                 uint bl = 0u, br = 0u;
                 for (uint g = 0u; g < 8u; ++g) { bl += part_sg_l[po + g]; br += part_sg_r[po + g]; }
                 cur_l += bl;
-                cur_r -= br;
+                cur_r += br;
                 pb ^= 1u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1473,8 +1645,14 @@ kernel void persistent_rf_handoff(
         if (tid == 0u) {
             const uint nid = tg_node_cnt - 1u;
             my_nodes[nid].feature = int(bf);
-            my_nodes[nid].thr_lo = bin_min[ulong(bf) * 256ul + bcut];
-            my_nodes[nid].thr_hi = bin_min[ulong(bf) * 256ul + tg_best_next];
+            if (Random) {
+                my_nodes[nid].thr_lo = float(tg_best_next >> 8u);
+                my_nodes[nid].thr_hi = float(tg_best_next & 255u);
+                my_nodes[nid].count_off = tg_best_draw;
+            } else {
+                my_nodes[nid].thr_lo = bin_min[ulong(bf) * 256ul + bcut];
+                my_nodes[nid].thr_hi = bin_min[ulong(bf) * 256ul + tg_best_next];
+            }
             const int sp_r = tg_sp, sp_l = tg_sp + 1;
             stack[sp_r].begin = tg_cur.begin + cur_l;
             stack[sp_r].size = m - cur_l;
@@ -1497,7 +1675,9 @@ kernel void persistent_rf_handoff(
             }
             tg_sp = sp_l + 1;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Publish both the child frames and the device sample bank before
+        // the next node is consumed by a different set of threads.
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 
     if (tg_sp > 0) {
@@ -1513,6 +1693,19 @@ kernel void persistent_rf_handoff(
         meta.out_work = tg_work;
     }
 }
+
+// Specialize the splitter so RF retains its histogram-only kernel.
+template [[host_name("persistent_rf_handoff")]]
+kernel void persistent_handoff<false>(
+    device const uchar*, device const uchar*, device const uchar*, device const float*,
+    device uint*, device uint*, device GpuTreeMeta*, device Frame*, device GpuNode*,
+    device uint*, device ushort*, constant ForestGpuCfg&, threadgroup uint*, uint, uint, uint, uint);
+
+template [[host_name("persistent_et_handoff")]]
+kernel void persistent_handoff<true>(
+    device const uchar*, device const uchar*, device const uchar*, device const float*,
+    device uint*, device uint*, device GpuTreeMeta*, device Frame*, device GpuNode*,
+    device uint*, device ushort*, constant ForestGpuCfg&, threadgroup uint*, uint, uint, uint, uint);
 )FOREST_TRAIN";
 
 }  // namespace mlx_forest

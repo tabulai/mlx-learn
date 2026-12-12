@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from mlxlearn import config_context, get_last_backend_event, gpu_available
-from mlxlearn.ensemble import RandomForestClassifier
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from mlxlearn.exceptions import UnsupportedInputError
 
 pytestmark = pytest.mark.gpu
@@ -80,6 +80,25 @@ def test_gpu_fit_matches_cpu_node_for_node(classes, levels, bootstrap):
     assert get_last_backend_event().backend == "mlx"
     np.testing.assert_array_equal(ptr_g, ptr_c)
     np.testing.assert_array_equal(dp_g.toarray(), dp_c.toarray())
+
+
+@pytest.mark.parametrize("estimator", [RandomForestClassifier, ExtraTreesClassifier])
+def test_metal_unsplittable_siblings_at_threadgroup_boundary(estimator):
+    # Both children have mixed labels but constant features. The first fits
+    # one sample per thread and the next requires a second pass.
+    X = np.repeat(np.array([[11], [199]], dtype=np.float32), [256, 257], axis=0)
+    y = np.arange(len(X)) % 3
+    params = {"n_estimators": 8, "random_state": 19, "bootstrap": False}
+    with config_context(device="cpu"):
+        expected = estimator(**params).fit(X, y)
+    with config_context(device="gpu"):
+        actual = estimator(**params).fit(X, y)
+    assert actual.execution_backend_ == "mlx"
+    for tree, ref in zip(actual.estimators_, expected.estimators_, strict=True):
+        np.testing.assert_array_equal(tree.tree_.n_node_samples, [513, 256, 257])
+        np.testing.assert_array_equal(tree.tree_.threshold, ref.tree_.threshold)
+    np.testing.assert_array_equal(actual.apply(X), expected.apply(X))
+    np.testing.assert_allclose(actual.predict_proba(X), expected.predict_proba(X), atol=1e-12)
 
 
 def test_metal_validation_rounding_and_pickle():

@@ -12,8 +12,23 @@ All notable changes to this project are documented here. The format follows
   draws random split thresholds and uses the full sample by default. It shares
   the native forest builder, pruning, bootstrap and out-of-bag scoring,
   warm starts, and CPU and Metal prediction with `RandomForestClassifier`.
-  Training runs on the CPU. Both classifiers support Gini, entropy and
-  log loss, dense input with missing values, sparse input and multiple outputs.
+  Eligible byte-valued Gini fits also share compact samples, sparse-column
+  scans, vectorized counting and hybrid Metal training. The CPU groups
+  rows by class for randomized splits, including repeated bootstrap draws.
+  Both classifiers support Gini, entropy and log loss, dense input with
+  missing values, sparse input and multiple outputs.
+- Both forest trainers pack bootstrap counts in one pass and handle small
+  pure splits directly on Metal. Hybrid scheduling accounts for CPU workers,
+  tree count, depth and distinct rows per tree. ExtraTrees also stops GPU
+  range searches once both feature extrema have been observed.
+  [Paired benchmarks](benchmarks/results/forest-training-m4-max-2026-12-12/README.md)
+- Both forests validate and convert dense byte-valued features in one
+  pass on CPU and Metal, preserving the gaps between observed values.
+  [Updated MNIST results](benchmarks/results/forest-byte-training-m4-max-2026-12-12/README.md)
+- ExtraTrees preserves class order through hybrid training without bootstrap
+  and reuses vector masks across candidate splits. On an M4 Max, fitting
+  100 unlimited-depth trees took 16% less time than the previous build.
+  [Full MNIST results](benchmarks/results/extra-trees-mnist-m4-max-2026-12-12/README.md)
 - `mlxlearn.ensemble.RandomForestClassifier` trains with `criterion="entropy"`
   and `"log_loss"`, missing values encoded as NaN, SciPy sparse inputs and
   multi-output targets. These fits use a multithreaded native port of
@@ -34,7 +49,19 @@ All notable changes to this project are documented here. The format follows
   mostly send rows the same way, and stay on the CPU instead of Metal when the
   trees are very deep.
 
+### Changed
+
+- Both forests share CPU training workers and bootstrap sampling. CPU
+  prediction builds one node array for float32 and float64 inputs. On full
+  MNIST, preparing it took 50% less time for ExtraTrees and 45% less for
+  RandomForest. [Paired results](benchmarks/results/forest-review-m4-max-2026-12-12/README.md)
+
 ### Fixed
+
+- RandomForest keeps full feature indices above 65,535 and follows the
+  installed scikit-learn version when separating nearly equal values.
+  Both forests handle unsplittable siblings consistently on Metal and
+  refit cloned member trees with standalone splitter seeds.
 
 - Fixed a native crash when a forest worker switched from integer to
   fractional weights between trees. The native loaders also validate sparse

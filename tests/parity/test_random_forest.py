@@ -13,7 +13,7 @@ from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
 from sklearn.metrics import f1_score
 
 from mlxlearn import config_context, get_last_backend_event
-from mlxlearn.ensemble import RandomForestClassifier, _forest
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, _forest
 from mlxlearn.exceptions import UnsupportedInputError, UnsupportedParameterError
 
 SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
@@ -269,18 +269,26 @@ def test_label_dtypes_and_readonly_float64_queries(dtype):
     np.testing.assert_allclose(model.predict_proba(q), ref.predict_proba(q), atol=1e-12)
 
 
-def test_float64_to_float32_midpoint_and_overflow_boundary():
-    left = float(2**24 + 2)
-    right = float(2**24 + 4)
+@pytest.mark.parametrize("classifier", [ExtraTreesClassifier, RandomForestClassifier])
+@pytest.mark.parametrize("offset, tie", [(0, 0), (2, 1)])
+def test_float64_to_float32_midpoint_and_overflow_boundary(classifier, offset, tie):
+    left = float(2**24 + offset)
+    right = left + 2
     midpoint = (left + right) / 2
     X = np.array([[left, 0.0], [left, 0.0], [right, 0.0], [right, 0.0]], dtype=np.float32)
     y = np.array([0, 0, 1, 1])
     with config_context(device="cpu"):
-        model = RandomForestClassifier(n_estimators=5, bootstrap=False, max_features=None, random_state=0).fit(
-            X, y
-        )
-    q = np.array([[np.nextafter(midpoint, left), 0.0], [midpoint, 0.0], [np.nextafter(midpoint, right), 0.0]])
-    np.testing.assert_array_equal(model.predict(q), [0, 1, 1])
+        model = classifier(n_estimators=5, bootstrap=False, max_features=None, random_state=0).fit(X, y)
+        # Both ties-to-even directions, across full traversal blocks and a short tail.
+        values = [np.nextafter(midpoint, left), midpoint, np.nextafter(midpoint, right)]
+        q = np.column_stack((np.resize(values, 257), np.zeros(257)))
+        expected = np.resize([0, tie, 1], len(q))
+        plan = model._ensure_cpu_plan()
+        for query in (q, q.astype(np.float32), q):
+            np.testing.assert_array_equal(model.predict(query), expected)
+            np.testing.assert_array_equal(model.predict_proba(query), np.eye(2)[expected])
+            np.testing.assert_array_equal(model.apply(query), model.apply(X[expected * 2]))
+            assert model._ensure_cpu_plan() is plan
 
     q_bad = np.array([[1e300, 0.0]], dtype=np.float64)
     with pytest.raises(ValueError, match="large|infinit"):

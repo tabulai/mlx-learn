@@ -72,7 +72,7 @@ The latest release benchmarks use MLX 0.32.4.
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 | `ensemble.RandomForestClassifier` | unreleased | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
-| `ensemble.ExtraTreesClassifier` | unreleased | randomized splits on CPU, automatic Metal prediction, same criteria and inputs as random forests | `max_leaf_nodes`, `monotonic_cst`, explicit GPU training |
+| `ensemble.ExtraTreesClassifier` | unreleased | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -159,11 +159,23 @@ sample and weight limits, `min_impurity_decrease`, `ccp_alpha` and
 range of each sampled nonconstant feature. If a candidate has missing
 values, one random draw sends all of them to the same child. The best
 valid candidate wins. Each tree uses all rows by default. Set
-`bootstrap=True` to use `max_samples` or `oob_score`. Random split training
-uses the multithreaded CPU builder. With `device="auto"`, eligible dense
-predictions can use Metal. Explicit `device="gpu"` training raises
-`UnsupportedInputError`. Without the native forest extension, the NumPy
-implementation supports finite, dense, single-output Gini fits.
+`bootstrap=True` to use `max_samples` or `oob_score`.
+
+| ExtraTreesClassifier fit | Engine |
+|---|---|
+| Dense, single-output Gini with integer features in [0, 255] and the limits below | Compact CPU builder or hybrid Metal and CPU training in automatic mode. Explicit `device="gpu"` starts trees on Metal and can finish deep trees on CPU. |
+| Other supported inputs, including continuous features, larger row counts, weights, missing values, sparse input, entropy and multi-output targets | Multithreaded native CPU splitter. Explicit `device="gpu"` raises `UnsupportedInputError`. |
+
+The compact ExtraTrees builder accepts 64–65,535 rows, up to 2,048 features
+and 2–12 classes. It supports unit weights or bootstrap counts with up to
+65,535 draws and a maximum multiplicity of 255. Leave sample and class
+weights unset, use a minimum leaf size of one and keep
+`min_weight_fraction_leaf` and `min_impurity_decrease` at zero.
+Metal also limits rows times trees per fit to 32 million. Automatic mode
+considers hybrid training at 8,000 rows and 16 new trees once the Metal
+pipelines are ready. A cold fit can prepare Metal while training on CPU.
+Without the native CPU extension, the NumPy implementation supports finite,
+dense, single-output Gini fits.
 
 | RandomForestClassifier fit | Engine |
 |---|---|
@@ -190,6 +202,12 @@ more splits answer dense queries on the CPU, which beat Metal there.
 Multi-output forests return one probability array per output.
 Out-of-bag scores for multi-output targets need binary outputs, as in
 scikit-learn.
+
+Dense CPU queries share one 16-byte record per node across float32 and
+float64 inputs. Comparisons use float32 feature values, including for
+float64 queries. Leaf probabilities and tree offsets use separate storage.
+During training, scikit-learn 1.7 allows splits between adjacent float32
+values. From 1.8 both splitters use a float32 tolerance of `1e-7`.
 
 Metal computes probabilities using pairs of single-precision floats. When
 the leading classes are close enough for rounding to affect the label, the

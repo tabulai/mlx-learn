@@ -29,6 +29,7 @@
 // sorts for continuous features, and nonzero-only extraction for sparse columns.
 #pragma once
 #include "_forest_fast_cpu.h"
+#include <type_traits>
 
 #pragma GCC visibility push(hidden)
 namespace mlx_forest {
@@ -53,9 +54,9 @@ struct Dataset {
     int max_k = 0;
     int criterion = kGini;
     bool random_splitter = false;
-    bool legacy_random_constant = false;  // sklearn 1.7 random splitter
+    bool legacy_zero_tolerance = false;  // sklearn 1.7 treats every distinct float as separable
     float tolerance() const noexcept {
-        return random_splitter && legacy_random_constant ? 0.f : feature_tolerance;
+        return legacy_zero_tolerance ? 0.f : feature_tolerance;
     }
     std::vector<int> k_of;
     std::vector<int> k_off;
@@ -65,6 +66,11 @@ struct Dataset {
     // Dense: column-major copy of X.
     RawVector<float> colx;
     FastDsView bins;  // exact byte bins for unweighted, single-output random splits
+    // Unit-weight random splits can group rows by class once for the whole
+    // forest. Stable partitions retain those groups in both children.
+    RawVector<std::int32_t> grouped_rows;
+    std::vector<double> root_counts;
+
     // Sparse: CSC with sorted indices, borrowed from the caller.
     const float* sp_data = nullptr;
     const std::int32_t* sp_idx = nullptr;
@@ -90,6 +96,15 @@ struct Dataset {
     RawVector<std::uint8_t> codes;
 
     const float* col(int f) const noexcept { return colx.data() + std::size_t(f) * std::size_t(n); }
+
+    void group_by_class() {
+        root_counts.assign(std::size_t(kt), 0.);
+        for (int y : lab) ++root_counts[y];
+        std::vector<int> next(std::size_t(kt), 0);
+        for (int k = 1; k < kt; ++k) next[k] = next[k - 1] + int(root_counts[k - 1]);
+        grouped_rows.resize(std::size_t(n));
+        for (int r = 0; r < n; ++r) grouped_rows[next[lab[r]]++] = r;
+    }
 };
 
 // Assign one-byte codes to a dense column with at most 256 distinct values
@@ -120,16 +135,17 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
     ds.colx.resize(std::size_t(n) * std::size_t(d));
     float* __restrict colx = ds.colx.data();
     // Blocked transpose: 64-row tiles keep both sides cache resident.
-    const int row_tiles = (n + 63) / 64;
+    const int row_tiles = 1 + (n - 1) / 64;
     parallel_for(std::size_t(row_tiles), workers, double(n) * double(d) * 1.5, [&](std::size_t t) {
         const int r0 = int(t) * 64;
-        const int r1 = std::min(n, r0 + 64);
-        for (int f0 = 0; f0 < d; f0 += 64) {
-            const int f1 = std::min(d, f0 + 64);
+        const int r1 = r0 + std::min(n - r0, 64);
+        for (int f0 = 0; f0 < d;) {
+            const int f1 = f0 + std::min(d - f0, 64);
             for (int r = r0; r < r1; ++r) {
                 const float* src = x + std::size_t(r) * std::size_t(d);
                 for (int f = f0; f < f1; ++f) colx[std::size_t(f) * std::size_t(n) + std::size_t(r)] = src[f];
             }
+            f0 = f1;
         }
     });
     ds.has_nan.assign(std::size_t(d), 0u);
@@ -148,6 +164,10 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
             lo = std::min(lo, v);
             hi = std::max(hi, v);
         }
+        // A declined byte fit may reach here without a Python finiteness
+        // scan. An all-NaN column keeps the opposite pair of infinities.
+        if (lo == -std::numeric_limits<float>::infinity() || hi == std::numeric_limits<float>::infinity())
+            throw InputError("Input X contains infinity.");
         ds.has_nan[f] = nan ? 1u : 0u;
         ds.constant[f] = (!nan && hi <= lo + ds.tolerance()) ? 1u : 0u;
         if (!ds.random_splitter && !ds.constant[f] && hi >= lo) {
@@ -206,7 +226,7 @@ inline void build_sparse(Dataset& ds, int workers) {
             lo = std::min(lo, 0.f);
             hi = std::max(hi, 0.f);
         }
-        ds.constant[f] = (hi <= lo + feature_tolerance) ? 1u : 0u;
+        ds.constant[f] = (hi <= lo + ds.tolerance()) ? 1u : 0u;
     });
 
     // Value-sorted column copies without explicit zeros.
@@ -367,6 +387,9 @@ struct GenTree {
 
 struct Workspace {
     RawVector<Sample> bank[2];
+    RawVector<std::int32_t> rows[2];
+    std::vector<float> best_vals;
+    RawVector<std::uint8_t> best_bytes;
     std::vector<std::int32_t> features, constant_features, slot;
     RawVector<VItem> items, tmp, neg, pos, orig;
     // Sparse small-node lists: for each feature with a nonzero in the node
@@ -639,8 +662,14 @@ public:
     void build(const double* __restrict weights, unsigned seed, GenTree& out) {
         const int n = ds_.n, d = ds_.d, kt = ds_.kt;
         seed_ = seed;
-        for (int b = 0; b < 2; ++b)
-            if (int(ws_.bank[b].size()) < n) ws_.bank[b].resize(std::size_t(n));
+        const bool grouped = !ds_.grouped_rows.empty();
+        if (grouped) {
+            for (auto& rows : ws_.rows) rows.resize(std::size_t(n));
+            if (ds_.bins.qcol) ws_.best_bytes.resize(std::size_t(n));
+            else ws_.best_vals.resize(std::size_t(n));
+        } else {
+            for (auto& bank : ws_.bank) bank.resize(std::size_t(n));
+        }
         ws_.features.resize(std::size_t(d));
         ws_.constant_features.resize(std::size_t(d));
         std::iota(ws_.features.begin(), ws_.features.end(), 0);
@@ -659,18 +688,20 @@ public:
         }
         lists_ = false;
 
-        Sample* root = ws_.bank[0].data();
-        int size = 0;
-        total_w_ = 0.;
+        int size = grouped ? n : 0;
+        total_w_ = size;
         bool integral = true;
-        const bool single = ds_.outputs == 1;
-        for (int r = 0; r < n; ++r) {
-            const double w = weights[r];
-            total_w_ += w;
-            integral = integral && w == std::floor(w);
-            if (w != 0.) {
-                if (ds_.sparse) ws_.slot[std::size_t(r)] = size;
-                root[size++] = {r, single ? ds_.lab[std::size_t(r)] : 0, w};
+        if (!grouped) {
+            Sample* root = ws_.bank[0].data();
+            const bool single = ds_.outputs == 1;
+            for (int r = 0; r < n; ++r) {
+                const double w = weights[r];
+                total_w_ += w;
+                integral = integral && w == std::floor(w);
+                if (w != 0.) {
+                    if (ds_.sparse) ws_.slot[std::size_t(r)] = size;
+                    root[size++] = {r, single ? ds_.lab[std::size_t(r)] : 0, w};
+                }
             }
         }
         // Integer weights keep every class sum an exact integer, so cheap exact
@@ -685,7 +716,7 @@ public:
             // range scan also depends on the order left by previous candidates.
             faithful_ = faithful_ || ds_.sparse || (ds_.any_nan && p_.legacy_splitter);
             if (ds_.bins.qcol) ws_.byte_vals.resize(std::size_t(n));
-            else if (!ds_.sparse) ws_.vals.resize(std::size_t(n));
+            else if (!ds_.sparse && !faithful_) ws_.vals.resize(std::size_t(n));
             screen_ = false;
         }
         if (faithful_) screen_ = false;
@@ -708,6 +739,8 @@ public:
             const std::size_t frame_at = ws_.stack.size() - 1u;
             const Workspace::Frame fr = ws_.stack.back();
             ws_.stack.pop_back();
+            if (out.nodes.size() >= std::size_t(std::numeric_limits<std::int32_t>::max()))
+                throw InputError("Tree exceeds the supported number of nodes.");
             const int node_id = int(out.nodes.size());
             if (fr.parent >= 0) {
                 Node& parent = out.nodes[std::size_t(fr.parent)];
@@ -717,7 +750,7 @@ public:
             // The faithful-order mode permutes one samples array in place, as
             // scikit-learn does; otherwise each depth reads the bank the parent
             // partitioned into.
-            Sample* src = ws_.bank[faithful_ ? 0 : (fr.depth & 1)].data() + fr.begin;
+            Sample* src = grouped ? nullptr : ws_.bank[faithful_ ? 0 : (fr.depth & 1)].data() + fr.begin;
             const int m = fr.size;
 
             double* __restrict t = ws_.t.data();
@@ -728,6 +761,9 @@ public:
                 const double* stored = ws_.frame_t.data() + frame_at * stride;
                 std::copy(stored, stored + kt, t);
                 wt = stored[kt];
+            } else if (grouped) {
+                std::copy(ds_.root_counts.begin(), ds_.root_counts.end(), t);
+                wt = n;
             } else {
                 std::fill(ws_.t.begin(), ws_.t.end(), 0.);
                 for (int i = 0; i < m; ++i) {
@@ -738,7 +774,7 @@ public:
                 }
             }
 
-            bool leaf = fr.depth >= p_.max_depth || m < p_.min_split || m < 2 * p_.min_leaf ||
+            bool leaf = fr.depth >= p_.max_depth || m < p_.min_split || m / 2 < p_.min_leaf ||
                         wt < 2. * p_.min_weight_leaf;
             double impurity = fr.impurity;
             if (first) {
@@ -751,15 +787,21 @@ public:
             int known = fr.known;
             double il = 0., ir = 0.;
             if (!leaf) {
-                known = split_node(src, m, wt, fr.known, fr.begin, best);
+                const std::int32_t* rows = nullptr;
+                if (grouped) {
+                    rows = fr.depth == 0 ? ds_.grouped_rows.data() : ws_.rows[fr.depth & 1].data() + fr.begin;
+                }
+                known = split_node(src, rows, m, wt, fr.known, fr.begin, best);
                 if (best.feature < 0) {
                     leaf = true;
                 } else {
                     // Children impurities as sklearn recomputes them after partitioning.
                     double wl = 0.;
-                    std::fill(ws_.child.begin(), ws_.child.end(), 0.);
+                    if (!grouped) std::fill(ws_.child.begin(), ws_.child.end(), 0.);
                     double* __restrict cl = ws_.child.data();
-                    if (faithful_ && p_.legacy_splitter && best.n_missing) {
+                    if (grouped) {
+                        wl = best.n_left;
+                    } else if (faithful_ && p_.legacy_splitter && best.n_missing) {
                         wl = partition_legacy_missing(src, m, best, wt, cl);
                     } else {
                         const Sample* part = src;
@@ -783,6 +825,12 @@ public:
                     gain = std::fma(-(wl / wt), il, gain);
                     gain *= wt / total_w_;
                     if (gain + eps < p_.min_decrease) leaf = true;
+                    // The carried class counts are sufficient for terminal children.
+                    if (grouped && !leaf && fr.depth + 1 < p_.max_depth && (il > eps || ir > eps)) {
+                        auto* dst = ws_.rows[(fr.depth + 1) & 1].data() + fr.begin;
+                        if (ds_.bins.qcol) partition_grouped(rows, dst, m, best.n_left, ws_.best_bytes.data());
+                        else partition_grouped(rows, dst, m, best.n_left, ws_.best_vals.data());
+                    }
                 }
             }
 
@@ -843,6 +891,7 @@ private:
     bool faithful_ = false;
     double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
     double child_w_ = 0.;  // left child's weight after the last partition
+    float best_cut_ = 0.f;  // inclusive float or byte cut for partitioning grouped rows
     // Sparse: the current node's nonzeros are held in per-feature lists.
     bool lists_ = false;
     // Sparse: sparse_nonzeros left ws_.neg and ws_.pos sorted by value.
@@ -919,20 +968,12 @@ private:
         wl += w;
     }
 
-    inline std::uint32_t draw() noexcept {
-        if (seed_ == 0u) seed_ = 1u;
-        seed_ ^= seed_ << 13;
-        seed_ ^= seed_ >> 17;
-        seed_ ^= seed_ << 5;
-        return seed_ & 0x7fffffffu;
-    }
-
     inline std::int64_t rand_int(std::int64_t low, std::int64_t high) noexcept {
-        return low + std::int64_t(draw()) % (high - low);
+        return low + std::int64_t(forest_draw(seed_)) % (high - low);
     }
 
     // Both splitters use the same feature permutation and constant bookkeeping.
-    int split_node(Sample* src, int m, double wt, int n_known, int begin, Best& best) {
+    int split_node(Sample* src, const std::int32_t* rows, int m, double wt, int n_known, int begin, Best& best) {
         set_margin(wt);
         if (ds_.sparse) {
             if (faithful_) ws_.sorted_rows.clear();
@@ -955,9 +996,9 @@ private:
             f_j += n_found;
             const int f = features[f_j];
             last_feature = f;
-            const bool varies = ds_.random_splitter
-                ? evaluate_random(f, src, m, wt, begin, best)
-                : evaluate(f, src, m, wt, begin, best);
+            const bool varies = rows ? evaluate_grouped(f, rows, m, best)
+                : ds_.random_splitter ? evaluate_random(f, src, m, wt, begin, best)
+                                      : evaluate(f, src, m, wt, begin, best);
             if (!varies) {
                 std::swap(features[f_j], features[n_total]);
                 ++n_found;
@@ -984,40 +1025,129 @@ private:
     }
 
     double random_threshold(double lo, double hi) noexcept {
-        // Preserve sklearn's rand_uniform operation order and endpoint rule.
-        const double t = (hi - lo) * double(draw()) / 2147483647. + lo;
-        return t == hi ? lo : t;
+        return forest_random_threshold(lo, hi, forest_draw(seed_));
     }
 
-    // Reuse the forest's exact byte bins on images and other integer inputs.
-    // The threshold is uniform in the original feature range, not in bin
-    // indices. Subtract the right child's counts to skip zero-valued pixels.
-    bool evaluate_random_bins(int f, const Sample* s, int m, double wt, Best& best) {
-        if (ds_.bins.kind[f] == 0) return false;
-        const auto* col = ds_.bins.col_q(f);
-        const float* levels = ds_.bins.bmin + std::size_t(f) * 256;
-        auto* values = ws_.byte_vals.data();
-        std::uint8_t lo = 255, hi = 0;
+    // The splitter already counted the left child. Scatter in source order
+    // without gathering feature values a second time to recount it.
+    template<class GoesLeft, class Scatter>
+    static void partition_stable(int m, int nl, GoesLeft goes_left, Scatter scatter) {
+        int left = 0, right = nl;
         for (int i = 0; i < m; ++i) {
-            const auto v = col[s[i].row];
+            const bool take = goes_left(i);
+            const int at = take ? left : right;
+            if (at >= m) throw std::runtime_error("random forest split partition mismatch");
+            scatter(i, at);
+            left += take;
+            right += !take;
+        }
+        if (left != nl) throw std::runtime_error("random forest split partition mismatch");
+    }
+
+    template<class T>
+    void partition_grouped(const std::int32_t* __restrict rows, std::int32_t* __restrict dst,
+                           int m, int nl, const T* __restrict values) const {
+        const T cut = T(best_cut_);
+        partition_stable(m, nl, [=](int i) { return values[i] <= cut; },
+                         [=](int i, int at) { dst[at] = rows[i]; });
+    }
+
+    // Stable partitioning leaves all rows of a class adjacent, so we can
+    // count hits with a vector reduction instead of a histogram scatter.
+    template<class T, class Vector>
+    bool grouped_candidate(int f, const std::int32_t* __restrict rows, int m, Best& best,
+                           const T* __restrict col, Vector& scratch, Vector& saved) {
+        T* __restrict values = scratch.data();
+        T lo = std::numeric_limits<T>::max(), hi = std::numeric_limits<T>::lowest();
+        int i = 0;
+        if constexpr (std::is_same_v<T, std::uint8_t>) {
+            int low = 255, high = 0;
+            gather_random_bytes(m, [&](int j) { return col[rows[j]]; }, values, low, high);
+            lo = T(low);
+            hi = T(high);
+            i = m;
+        }
+#if defined(__aarch64__)
+        if constexpr (std::is_same_v<T, float>) {
+            auto mn = vdupq_n_f32(lo), mx = vdupq_n_f32(hi);
+            for (; i <= m - 4; i += 4) {
+                const float32x4_t v = {col[rows[i]], col[rows[i + 1]], col[rows[i + 2]], col[rows[i + 3]]};
+                vst1q_f32(values + i, v);
+                mn = vminq_f32(mn, v);
+                mx = vmaxq_f32(mx, v);
+            }
+            lo = vminvq_f32(mn);
+            hi = vmaxvq_f32(mx);
+        }
+#endif
+        for (; i < m; ++i) {
+            const T v = col[rows[i]];
             values[i] = v;
             lo = std::min(lo, v);
             hi = std::max(hi, v);
         }
+        if (hi <= lo + ds_.tolerance()) return false;
+        const double threshold = random_threshold(lo, hi);
+        T cut = T(threshold);
+        if constexpr (std::is_same_v<T, float>) {
+            // Largest float <= the original double threshold. Nearest rounding
+            // could include the first value on the right of a narrow split.
+            if (double(cut) > threshold) cut = std::nextafter(cut, -std::numeric_limits<float>::infinity());
+        }
+        int nl = 0;
+        for (int k = 0; k < ds_.kt; ++k) {
+            const int n = int(ws_.t[k]);
+            int hits = 0;
+            if constexpr (std::is_same_v<T, float>) {
+                for (int j = 0; j < n; ++j) hits += values[j] <= cut;
+            } else {
+                hits = count_bytes_le(values, n, cut);
+            }
+            ws_.l[k] = hits;
+            nl += hits;
+            values += n;
+        }
+        if (nl < p_.min_leaf || m - nl < p_.min_leaf ||
+            nl < p_.min_weight_leaf || m - nl < p_.min_weight_leaf) return true;
+        const double score = crit_.proxy(ws_.l.data(), ws_.t.data(), nl, m - nl);
+        if (score > best.proxy) {
+            best = {score, f, threshold, nl > m - nl, nl};
+            best_cut_ = cut;
+            saved.swap(scratch);
+            ws_.child.swap(ws_.l);
+        }
+        return true;
+    }
+
+    bool evaluate_grouped(int f, const std::int32_t* rows, int m, Best& best) {
+        if (ds_.bins.qcol) {
+            if (ds_.bins.kind[f] == 0) return false;
+            return grouped_candidate(f, rows, m, best, ds_.bins.col_q(f), ws_.byte_vals, ws_.best_bytes);
+        }
+        if (ds_.constant[f]) return false;
+        return grouped_candidate(f, rows, m, best, ds_.col(f), ws_.vals, ws_.best_vals);
+    }
+
+    // Byte-valued features retain the original levels. Subtract the right
+    // child's counts to skip zero-valued pixels.
+    bool evaluate_random_bins(int f, const Sample* s, int m, double wt, Best& best) {
+        if (ds_.bins.kind[f] == 0) return false;
+        const auto* col = ds_.bins.col_q(f);
+        auto* values = ws_.byte_vals.data();
+        int lo = 255, hi = 0;
+        gather_random_bytes(m, [&](int i) { return col[s[i].row]; }, values, lo, hi);
         if (lo == hi) return false;
-        const double threshold = random_threshold(levels[lo], levels[hi]);
-        const int cut = int(std::upper_bound(levels + lo, levels + hi, threshold) - levels);
+        const double threshold = random_threshold(lo, hi);
+        const auto cut = std::uint8_t(threshold);
         std::copy(ws_.t.begin(), ws_.t.end(), ws_.l.begin());
         double* l = ws_.l.data();
         int nl = m;
         double wl = wt;
-        for (int i = 0; i < m; ++i) {
-            if (values[i] >= cut) {
-                --nl;
-                l[s[i].y] -= s[i].w;
-                wl -= s[i].w;
-            }
-        }
+        for_each_byte_above(values, m, cut, [&](int i) {
+            --nl;
+            l[s[i].y] -= s[i].w;
+            wl -= s[i].w;
+        });
         if (nl < p_.min_leaf || m - nl < p_.min_leaf) return true;
         score_random(f, threshold, m, nl, 0, false, wl, wt, best);
         return true;
@@ -1065,17 +1195,17 @@ private:
                 }
                 nm = m - i;
             } else {
-                float* values = ws_.vals.data();
+                float* values = faithful_ ? nullptr : ws_.vals.data();
                 for (int i = 0; i < m; ++i) {
                     const float v = col[s[i].row];
-                    values[i] = v;
+                    if (values) values[i] = v;
                     nm += std::isnan(v);
                     lo = std::min(lo, v);
                     hi = std::max(hi, v);
                 }
             }
         }
-        if (nm == m || ((nm == 0 || ds_.legacy_random_constant) && hi <= lo + ds_.tolerance()))
+        if (nm == m || ((nm == 0 || ds_.legacy_zero_tolerance) && hi <= lo + ds_.tolerance()))
             return false;
 
         const double threshold = random_threshold(lo, hi);
@@ -1141,7 +1271,7 @@ private:
         for (int i = 0; i + 1 < len; ++i) {
             nl += add(i, wl);
             const float v0 = value_at(i), v1 = value_at(i + 1);
-            if (v1 <= v0 + feature_tolerance) continue;
+            if (v1 <= v0 + ds_.tolerance()) continue;
             if (nl < min_leaf) continue;
             if (m - nl < min_leaf) return;
             if (wl < mwl) continue;
@@ -1208,7 +1338,7 @@ private:
             items[nn++] = {v, i};
         }
         const int nm = m - nn;
-        if (nn == 0 || (hi <= lo + feature_tolerance && nm == 0)) return false;
+        if (nn == 0 || (hi <= lo + ds_.tolerance() && nm == 0)) return false;
         sort_vitems(items, ws_.tmp.data(), nn);
 
         double* __restrict l = ws_.l.data();
@@ -1273,7 +1403,7 @@ private:
             if (hn[c] > 0) present[np++] = c;
         const int nn = m - nm;
         if (nn == 0) return false;
-        if (vals[present[np - 1]] <= vals[present[0]] + feature_tolerance && nm == 0) return false;
+        if (vals[present[np - 1]] <= vals[present[0]] + ds_.tolerance() && nm == 0) return false;
 
         double* __restrict l = ws_.l.data();
         auto value_at = [vals, &present](int i) noexcept { return vals[present[i]]; };
@@ -1418,7 +1548,7 @@ private:
         // Node extremes over the nonzeros plus the implicit zeros, if any.
         const float lo = nneg ? ws_.neg[0].v : (nz > 0 ? 0.f : ws_.pos[0].v);
         const float hi = npos ? ws_.pos[std::size_t(npos - 1)].v : (nz > 0 ? 0.f : ws_.neg[std::size_t(nneg - 1)].v);
-        if (hi <= lo + feature_tolerance) return false;
+        if (hi <= lo + ds_.tolerance()) return false;
 
         // Zero block sums: node totals minus the nonzero samples.
         double* __restrict zs = ws_.z.data();
@@ -1586,14 +1716,14 @@ private:
         sort_range(pos, m);
         // Only the two ends of the zero block can border a candidate split.
         if (neg < pos) items[neg].v = items[pos - 1].v = 0.f;
-        if (items[m - 1].v <= items[0].v + feature_tolerance) return false;
+        if (items[m - 1].v <= items[0].v + ds_.tolerance()) return false;
         std::fill(ws_.l.begin(), ws_.l.end(), 0.);
         double wl = 0.;
         int prev = 0;
         for (int i = 1; i < m; ++i) {
             if (i > neg && i < pos) i = pos;
             if (i == m) break;
-            if (items[i].v <= items[i - 1].v + feature_tolerance) continue;
+            if (items[i].v <= items[i - 1].v + ds_.tolerance()) continue;
             if (i < p_.min_leaf || m - i < p_.min_leaf) continue;
             update_faithful(s, m, prev, i, ws_.l.data(), wl, wt);
             if (wl < p_.min_weight_leaf || wt - wl < p_.min_weight_leaf) continue;
@@ -1642,7 +1772,7 @@ private:
             double wl = left ? wm : 0.;
             int pos = 0;
             for (int i = 1; i < nn; ++i) {
-                if (items[i].v <= items[i - 1].v + feature_tolerance) continue;
+                if (items[i].v <= items[i - 1].v + ds_.tolerance()) continue;
                 const int nl = i + (left ? nm : 0);
                 if (nl < p_.min_leaf || m - nl < p_.min_leaf) continue;
                 update_faithful(s, nn, pos, i, l, wl, wt, left ? nullptr : &wm);
@@ -1722,7 +1852,7 @@ private:
         Sample* scratch = ws_.bank[1].data();
         for (int i = 0; i < nn; ++i) scratch[i] = s[items[i].pos];
         std::memcpy(s, scratch, std::size_t(nn) * sizeof(Sample));
-        if (nn == 0 || (items[nn - 1].v <= items[0].v + feature_tolerance && n_missing == 0)) return false;
+        if (nn == 0 || (items[nn - 1].v <= items[0].v + ds_.tolerance() && n_missing == 0)) return false;
 
         if (n_missing && p_.legacy_splitter) {
             evaluate_legacy_missing(f, s, nn, m, wt, best);
@@ -1755,7 +1885,7 @@ private:
                 } else {
                     if (missing_left && p == 0) p = n_missing;
                     ++p;
-                    while (p < end_non_missing && items[p - off].v <= items[p - 1 - off].v + feature_tolerance) ++p;
+                    while (p < end_non_missing && items[p - off].v <= items[p - 1 - off].v + ds_.tolerance()) ++p;
                     p_prev = p - 1;
                 }
                 if (p == m) continue;
@@ -1797,40 +1927,33 @@ private:
         const int m = fr.size;
         const int f = best.feature;
         const double thr = best.threshold;
-        int nl = 0;
+        auto scatter = [src, dst](int i, int at) { dst[at] = src[i]; };
         if (ds_.sparse) {
             ws_.vals.assign(std::size_t(m), 0.f);
             sparse_nonzeros(f, src, m, fr.begin);
             for (const VItem& it : ws_.neg) ws_.vals[std::size_t(it.pos)] = it.v;
             for (const VItem& it : ws_.pos) ws_.vals[std::size_t(it.pos)] = it.v;
-            for (int i = 0; i < m; ++i)
-                if (double(ws_.vals[std::size_t(i)]) <= thr) ++nl;
-            int li = 0, ri = nl;
+            const float* values = ws_.vals.data();
             std::int32_t* slot = ws_.slot.data();
-            for (int i = 0; i < m; ++i) {
-                const int at = (double(ws_.vals[std::size_t(i)]) <= thr) ? li++ : ri++;
-                dst[at] = src[i];
-                slot[src[i].row] = fr.begin + at;
-            }
+            partition_stable(m, best.n_left, [=](int i) { return double(values[i]) <= thr; },
+                             [&](int i, int at) {
+                                 scatter(i, at);
+                                 slot[src[i].row] = fr.begin + at;
+                             });
         } else if (ds_.bins.qcol) {
             const auto* col = ds_.bins.col_q(f);
-            const float* levels = ds_.bins.bmin + std::size_t(f) * 256;
-            int ri = best.n_left;
-            for (int i = 0; i < m; ++i)
-                dst[levels[col[src[i].row]] <= thr ? nl++ : ri++] = src[i];
+            const auto cut = std::uint8_t(thr);
+            partition_stable(m, best.n_left, [=](int i) { return col[src[i].row] <= cut; },
+                             scatter);
         } else {
             const float* __restrict col = ds_.col(f);
             const bool ml = best.missing_left;
-            auto goes_left = [col, thr, ml](std::int32_t row) noexcept {
-                const float v = col[row];
+            auto goes_left = [=](int i) noexcept {
+                const float v = col[src[i].row];
                 return (v != v) ? ml : (double(v) <= thr);
             };
-            for (int i = 0; i < m; ++i)
-                if (goes_left(src[i].row)) ++nl;
-            int li = 0, ri = nl;
-            for (int i = 0; i < m; ++i) dst[goes_left(src[i].row) ? li++ : ri++] = src[i];
+            partition_stable(m, best.n_left, goes_left, scatter);
         }
-        if (nl != best.n_left) throw std::runtime_error("random forest split partition mismatch");
     }
 };
 

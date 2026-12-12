@@ -55,3 +55,25 @@ def test_portable_extra_trees(monkeypatch, options, weighted):
     np.testing.assert_array_equal(model.apply(X), ref.apply(X))
     np.testing.assert_array_equal(model.predict(X), ref.predict(X))
     np.testing.assert_array_equal(model.predict_proba(X), ref.predict_proba(X))
+
+
+def test_portable_sparse_queries_and_oob_without_densifying(monkeypatch):
+    from scipy.sparse import csr_matrix
+
+    monkeypatch.setattr(_forest, "_cpu_native", None)
+    X = np.random.default_rng(14).integers(0, 4, (64, 5)).astype(np.float32)
+    y = (X[:, 0] > 1).astype(int)
+    params = {"n_estimators": 32, "random_state": 13, "bootstrap": True, "oob_score": True}
+    ref = SkExtraTreesClassifier(**params).fit(X, y)
+    with config_context(device="cpu"):
+        model = ExtraTreesClassifier(**params).fit(X, y)
+    np.testing.assert_array_equal(model.oob_decision_function_, ref.oob_decision_function_)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Sparse traversal densified the query")
+
+    query = csr_matrix(X)
+    monkeypatch.setattr(csr_matrix, "toarray", unexpected)
+    np.testing.assert_array_equal(model.apply(query), ref.apply(X))
+    np.testing.assert_array_equal(model.predict(query), ref.predict(X))
+    np.testing.assert_array_equal(model.predict_proba(query), ref.predict_proba(X))

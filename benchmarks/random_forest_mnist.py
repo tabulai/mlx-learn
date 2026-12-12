@@ -1,8 +1,8 @@
 """Benchmark RandomForestClassifier or ExtraTreesClassifier on MNIST against scikit-learn.
 
 Run on an idle machine with `python -m benchmarks.random_forest_mnist`.
-Add `--estimator extra-trees` to benchmark randomized splits on CPU with
-automatic or CPU-only inference.
+Add `--estimator extra-trees` to benchmark randomized splits with automatic
+and CPU training. Add `--include-gpu` to time forced Metal training as well.
 Uses the standard 60,000 train / 10,000 test float32 split matching
 `benchmarks/decision_tree_mnist.py`.
 """
@@ -79,10 +79,13 @@ def run_depth(
     include_sk1: bool,
     *,
     estimator: str = "random-forest",
+    include_gpu: bool = False,
 ):
     from mlxlearn import config_context, ensemble, get_last_backend_event
 
     reference, devices = ESTIMATORS[estimator]
+    if include_gpu:
+        devices = DEVICES
     classifier = getattr(ensemble, reference.__name__)
     base_params = {
         "n_estimators": n_estimators,
@@ -173,7 +176,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--estimator", choices=ESTIMATORS, default="random-forest",
-        help="Choose a forest (default: random-forest). Extra trees use CPU training.",
+        help="Choose a forest (default: random-forest).",
+    )
+    parser.add_argument(
+        "--include-gpu", action="store_true",
+        help="Also measure explicit GPU training for ExtraTrees on supported forest sizes.",
     )
     parser.add_argument("--depth", action="append", help="Repeat for depths, e.g. --depth 8 --depth none")
     parser.add_argument("--n-estimators", type=int, default=100)
@@ -185,6 +192,8 @@ def main():
     args = parser.parse_args()
 
     reference, devices = ESTIMATORS[args.estimator]
+    if args.include_gpu:
+        devices = DEVICES
     depths = [_parse_depth(d) for d in (args.depth or DEFAULT_DEPTHS)]
     if args.estimator != "random-forest":
         print(reference.__name__, flush=True)
@@ -215,6 +224,7 @@ def main():
             args.predict_repeats,
             not args.skip_sk1,
             estimator=args.estimator,
+            include_gpu=args.include_gpu,
         )
         results.append(res)
         fm = res["fit_median_ms"]

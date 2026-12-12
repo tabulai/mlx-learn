@@ -1,0 +1,61 @@
+--- a/src/mlxlearn/_kernels/_forest_fast_cpu.h
++++ b/src/mlxlearn/_kernels/_forest_fast_cpu.h
+@@ -1129,16 +1129,17 @@
+ #if defined(__aarch64__)
+     if (size >= 16) {
++        // Keep scattered loads independent of the NEON range reduction.
++        for (int j = 0; j < size; ++j) values[j] = read(j);
+         uint8x16_t mn = vdupq_n_u8(255), mx = vdupq_n_u8(0);
+         for (; i <= size - 16; i += 16) {
+-#if defined(__clang__)
+-#pragma clang loop unroll(full)
+-#endif
+-            for (int j = 0; j < 16; ++j) values[i + j] = read(i + j);
+             const auto v = vld1q_u8(values + i);
+             mn = vminq_u8(mn, v);
+             mx = vmaxq_u8(mx, v);
+         }
+-        lo = vminvq_u8(mn);
+-        hi = vmaxvq_u8(mx);
++        // Cover any tail with one final overlapping load.
++        const auto last = vld1q_u8(values + size - 16);
++        lo = vminvq_u8(vminq_u8(mn, last));
++        hi = vmaxvq_u8(vmaxq_u8(mx, last));
++        return;
+     }
+ #endif
+@@ -1218,5 +1219,26 @@
+         for (int c = 0; c < ak; ++c) {
+             const int count = int(acw[c]);
++#if defined(__aarch64__)
++            // Count the partial vector first. Padding at the end of the workspace
++            // permits a full load even for the last class. Mask neighbouring lanes.
++            const auto bound = vdupq_n_u8(std::uint8_t(cut));
++            const int rem = count & 15;
++            uint8x16_t sums = vdupq_n_u8(0);
++            const uint8x16_t indices = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
++            const auto tail = vcgtq_u8(vld1q_u8(values + begin + count - rem), bound);
++            sums = vsubq_u8(sums, vandq_u8(tail, vcltq_u8(indices, vdupq_n_u8(rem))));
++            int acc = 0;
++            for (int j = 0; j < count - rem;) {
++                // Leave room in each byte for the partial vector.
++                const int last = std::min(j + 254 * 16, count - rem);
++                for (; j < last; j += 16)
++                    sums = vsubq_u8(sums, vcgtq_u8(vld1q_u8(values + begin + j), bound));
++                acc += vaddlvq_u8(sums);
++                sums = vdupq_n_u8(0);
++            }
++            right[c] = acc + vaddlvq_u8(sums);
++#else
+             right[c] = count - count_bytes_le(values + begin, count, std::uint8_t(cut));
++#endif
+             begin += count;
+         }
+@@ -1267,5 +1289,6 @@
+     }
+     if constexpr (Random) {
+-        if (int(cws.random_values.size()) < n_active) cws.random_values.resize(std::size_t(n_active));
++        if (int(cws.random_values.size()) < n_active + 16)
++            cws.random_values.resize(std::size_t(n_active) + 16u);
+
+         // Order unit-weight samples once per pending subtree. The two-bank

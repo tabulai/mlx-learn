@@ -119,6 +119,42 @@ PARAMS = [
 ]
 
 
+def test_perfect_split_keeps_float32_constant_features_in_order():
+    # In sklearn >= 1.8 a perfect split in the left child still has to mark
+    # column 2 constant there. Its permutation determines the tie on the right.
+    group = np.repeat([0, 1], 4)
+    bit = np.arange(8) % 2
+    near = np.where(group, 2 + bit, 1 + np.finfo(np.float32).eps * bit)
+    X = np.column_stack([group, bit, near, bit]).astype(np.float32)
+    y = 2 * group + bit
+    model, ref = _fit_pair(
+        X, y, n_estimators=1, bootstrap=False, max_features=None, random_state=19
+    )
+    _assert_forest_matches_sklearn(model, ref, X)
+
+
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_float32_split_tolerance_matches_sklearn(criterion, sparse):
+    # sklearn 1.7 accepts the first gap. Later versions merge the two
+    # near-zero values and treat that child as constant.
+    X = np.repeat(np.array([0, 1e-30, 1], dtype=np.float32), 64)[:, None]
+    y = np.repeat([0, 1, 1], 64)
+    if sparse:
+        X = sp.csc_matrix(X)
+    model, ref = _fit_pair(
+        X, y, n_estimators=1, bootstrap=False, criterion=criterion, random_state=1
+    )
+    _assert_forest_matches_sklearn(model, ref, X)
+
+
+def test_binning_accepts_finite_features_outside_int32_range():
+    X = np.repeat(np.array([-1e30, 0, 1e30], dtype=np.float32), 32)[:, None]
+    y = np.repeat(np.arange(3), 32)
+    model, ref = _fit_pair(X, y, n_estimators=1, bootstrap=False, random_state=19)
+    _assert_forest_matches_sklearn(model, ref, X)
+
+
 @pytest.mark.parametrize("criterion", ["entropy", "log_loss"])
 @pytest.mark.parametrize("params", PARAMS)
 def test_entropy_exact_parity(criterion, params):

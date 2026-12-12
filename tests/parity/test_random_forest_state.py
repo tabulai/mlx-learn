@@ -37,11 +37,28 @@ def test_member_trees_predict_encoded_labels(data, multi_output):
     params = {"n_estimators": 5, "random_state": 1, "n_jobs": 1}
     model = RandomForestClassifier(**params).fit(X, y)
     ref = SkRandomForestClassifier(**params).fit(X, y)
+    assert model.estimator_.get_params() == ref.estimator_.get_params()
     np.testing.assert_array_equal(model.predict(X), ref.predict(X))
     for member, expected in zip(model.estimators_, ref.estimators_, strict=True):
+        assert member.get_params() == expected.get_params()
+        assert member.max_features_ == expected.max_features_
         np.testing.assert_array_equal(member.classes_, expected.classes_)
         np.testing.assert_array_equal(member.predict(X), expected.predict(X))
         assert member.predict(X[:1]).dtype == expected.predict(X[:1]).dtype
+
+
+def test_oob_rejects_unequal_class_counts_before_traversal(data, monkeypatch):
+    X, y = data
+    targets = np.column_stack([y == "east", np.zeros(len(y), dtype=bool)])
+    model = RandomForestClassifier(n_estimators=3, random_state=3, oob_score=True)
+
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("Invalid OOB targets should be rejected before querying the forest")
+
+    monkeypatch.setattr(model, "_predict_validated", unexpected_query)
+    with pytest.raises(ValueError, match="same number of classes"):
+        model.fit(X, targets)
+    assert not hasattr(model, "estimators_")
 
 
 @pytest.mark.parametrize("sparse_query", [False, True])
@@ -212,3 +229,33 @@ def test_warm_start_cannot_rewrite_previous_bootstrap_draws(data, change):
     with pytest.raises(ValueError):
         model.fit(X, y, sample_weight=weight)
     np.testing.assert_array_equal(model.estimators_samples_, draws)
+
+
+@pytest.mark.parametrize("multi_output", [False, True])
+def test_refit_cloned_member_uses_standalone_seed_and_labels(data, multi_output):
+    from sklearn.base import clone
+    from sklearn.tree import DecisionTreeClassifier
+
+    X, y = data
+    if multi_output:
+        y = np.column_stack([y, np.where(X[:, 1] > 0, "north", "south")])
+    model = RandomForestClassifier(
+        n_estimators=1, random_state=12, max_features=2, criterion="entropy"
+    ).fit(X, y)
+    member = clone(model.estimators_[0])
+    with pytest.raises(NotFittedError):
+        member.predict(X)
+    with pytest.raises(NotFittedError):
+        member.predict_proba(X)
+    member.set_params(class_weight="balanced")
+    weights = np.linspace(0.3, 2, len(X))
+    expected = DecisionTreeClassifier(**member.get_params()).fit(X, y, sample_weight=weights)
+    assert member.fit(X, y, sample_weight=weights) is member
+    np.testing.assert_array_equal(member.tree_.threshold, expected.tree_.threshold)
+    np.testing.assert_array_equal(member.predict(X), expected.predict(X))
+    np.testing.assert_array_equal(member.apply(csr_matrix(X)), expected.apply(csr_matrix(X)))
+    np.testing.assert_allclose(
+        member.cost_complexity_pruning_path(X, y).ccp_alphas,
+        expected.cost_complexity_pruning_path(X, y).ccp_alphas,
+        atol=1e-14,
+    )

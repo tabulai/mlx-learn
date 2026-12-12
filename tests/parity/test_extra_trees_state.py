@@ -176,3 +176,37 @@ def test_unsupported_parameter_names_the_correct_estimator(data):
     with pytest.raises(UnsupportedParameterError, match="ExtraTreesClassifier") as exc:
         ExtraTreesClassifier(max_leaf_nodes=3).fit(X, y)
     assert exc.value.parameter == "max_leaf_nodes"
+
+
+def test_warm_start_without_growth_reuses_oob_and_query_plans(data):
+    X, y = data
+    scores = []
+
+    def score(y_true, y_pred):
+        scores.append(np.mean(y_true.ravel() == y_pred))
+        return scores[-1]
+
+    model = ExtraTreesClassifier(
+        n_estimators=32, warm_start=True, random_state=4, bootstrap=True, oob_score=score
+    ).fit(X, y)
+    before = model.predict(X)
+    plan = model._plan_cache.cpu
+    with pytest.warns(UserWarning, match="without increasing n_estimators"):
+        model.fit(X, y)
+    assert scores == [model.oob_score_]
+    assert model._plan_cache.cpu is plan
+    np.testing.assert_array_equal(model.predict(X), before)
+    model.set_params(n_estimators=33).fit(X, y)
+    assert len(scores) == 2
+    assert model.oob_score_ == scores[-1]
+
+
+def test_sparse_query_rejects_overflow_when_duplicates_are_summed(data):
+    X, y = data
+    model = ExtraTreesClassifier(n_estimators=1, random_state=2).fit(X, y)
+    values = np.full(2, np.finfo(np.float32).max, dtype=np.float32)
+    query = csr_matrix((values, [1, 1], [0, 2]), shape=(1, X.shape[1]))
+    with pytest.raises(ValueError, match="infinity"):
+        model.predict(query)
+    assert query.nnz == 2
+    assert np.isfinite(query.data).all()

@@ -12,11 +12,8 @@ except ImportError:  # Python < 3.13
         return x * y + z
 
 
-_FEATURE_TOLERANCE = np.float32(1e-7)
-# In sklearn 1.7 even adjacent floats can draw a random threshold.
-_RANDOM_TOLERANCE = (
-    np.float32(0) if tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8) else _FEATURE_TOLERANCE
-)
+# In sklearn 1.7 both splitters can separate adjacent float32 values.
+_FEATURE_TOLERANCE = np.float32(0 if tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8) else 1e-7)
 _EPS = np.finfo(np.float64).eps
 
 
@@ -129,7 +126,6 @@ def _split(
 ):
     if not random_splitter:
         codes, weights = codes[rows], weights[rows]
-    tolerance = _RANDOM_TOLERANCE if random_splitter else _FEATURE_TOLERANCE
     known, end = len(constants), len(features)
     fixed, drawn = known, 0
     n_visited, n_sampled = 0, 0
@@ -146,7 +142,7 @@ def _split(
         feature = features[index]
         values = X[rows, feature]
         lo, hi = values.min(), values.max()
-        if hi <= lo + tolerance:
+        if hi <= lo + _FEATURE_TOLERANCE:
             features[index], features[fixed] = features[fixed], feature
             fixed += 1
             continue

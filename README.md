@@ -54,7 +54,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
 | `mlxlearn.ensemble.RandomForestClassifier` | unreleased; exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
-| `mlxlearn.ensemble.ExtraTreesClassifier` | unreleased, randomized thresholds with multithreaded CPU training and automatic CPU or Metal prediction |
+| `mlxlearn.ensemble.ExtraTreesClassifier` | unreleased, randomized thresholds with multithreaded CPU and hybrid Metal training |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
@@ -367,6 +367,10 @@ multi-output targets and fractional tree weights use a multithreaded native
 CPU splitter. See the [support matrix](docs/support_matrix.md#random-forests)
 for weight handling, warm starts and version differences.
 
+On MNIST with unlimited depth, [hybrid scheduling and training changes](benchmarks/results/forest-training-m4-max-2026-12-12/README.md)
+reduced median RandomForest fit time by 28% for 16 trees, 21% for 32 trees
+and 9% for 200 trees on an M4 Max. At 100 trees the change was under 1%.
+
 **Entropy, missing values, sparse inputs and multi-output targets** (idle Apple
 M4 Max, 16 CPU cores; scikit-learn 1.9.0; 100 trees; median of five warm runs;
 mlx-learn `predict_proba` includes compiling the query plan). Probabilities match
@@ -407,8 +411,10 @@ Each tree uses the full training set by default. At each node, the splitter
 draws a threshold for each sampled nonconstant feature and keeps the best
 valid split. Set `bootstrap=True` to sample rows with replacement or use
 out-of-bag scoring. Both classifiers share [forest options and prediction
-kernels](docs/support_matrix.md#random-forests). ExtraTrees trains on the
-CPU and can use Metal for large dense prediction batches in automatic mode.
+kernels](docs/support_matrix.md#random-forests). On eligible dense data with
+integer feature values in [0, 255], automatic mode can train trees on Metal
+and the CPU together. Other supported inputs use the multithreaded CPU
+splitter. Both classifiers can use Metal for large dense prediction batches.
 
 **MNIST, 100 trees on an Apple M4 Max.** Automatic mode matched every
 scikit-learn 1.9.1 label on the 10,000 test images at each depth. Times
@@ -417,15 +423,28 @@ milliseconds. The scikit-learn baseline used all 16 cores.
 
 | Depth | Accuracy | Fit mlx-learn / sklearn | Fit speedup | Predict mlx-learn / sklearn | Predict speedup |
 |---|---:|---:|---:|---:|---:|
-| 8 | 92.18% | 194.8 / 779.5 | 4.00× | 1.13 / 15.46 | 13.66× |
-| 12 | 95.51% | 406.4 / 994.2 | 2.45× | 2.22 / 17.79 | 8.02× |
-| Unlimited | 97.23% | 758.8 / 1,403.6 | 1.85× | 2.84 / 30.32 | 10.67× |
+| 8 | 92.18% | 32.3 / 779.8 | 24.12× | 1.21 / 16.63 | 13.69× |
+| 12 | 95.51% | 84.0 / 1,517.1 | 18.06× | 2.64 / 32.94 | 12.49× |
+| Unlimited | 97.23% | 216.1 / 2,153.6 | 9.96× | 4.33 / 34.61 | 7.99× |
 
+Automatic mode trained with Metal and CPU workers at all three depths.
 Prediction used the CPU at depth 8 and Metal at the two deeper settings.
-[Raw timings and accuracy](benchmarks/results/extra-trees-mnist-m4-max-2026-12-12.json)
+In a separate [unlimited-depth comparison](benchmarks/results/extra-trees-mnist-m4-max-2026-12-12/README.md),
+12 alternating pairs measured 135.04 ms for mlx-learn and 1,359.82 ms
+for scikit-learn, a **10.07×** speedup. A 21-fit run measured **10.04×**.
+Across four runs the speedup ranged from 9.96× to 10.07×. All 2,050,662
+nodes matched scikit-learn in the tree-by-tree check.
+
+The [forest review benchmarks](benchmarks/results/forest-review-m4-max-2026-12-12/README.md)
+compare both classifiers on the same MNIST trees. CPU query setup took
+50% less time for ExtraTrees and 45% less time for RandomForest.
+
+Earlier measurements cover the [initial rebuild](benchmarks/results/extra-trees-training-m4-max-2026-12-12/README.md),
+[hybrid scheduling](benchmarks/results/forest-training-m4-max-2026-12-12/README.md)
+and [byte conversion for both forests](benchmarks/results/forest-byte-training-m4-max-2026-12-12/README.md).
 
 ```sh
-python -m benchmarks.random_forest_mnist --estimator extra-trees --repeats 5 --predict-repeats 9
+python -m benchmarks.random_forest_mnist --estimator extra-trees --include-gpu --skip-sk1 --repeats 5 --predict-repeats 9
 ```
 
 ## Recent benchmark highlights

@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -98,20 +99,168 @@ struct FastDsView {
     const int* csc_nnz = nullptr;
     const std::size_t* csc_off = nullptr;
     const std::uint32_t* csc_data = nullptr;
+    bool grouped_rows = false;
     bool has_csc = false;
+
+    const float* bin_values(int f) const noexcept {
+        static constexpr auto bytes = [] {
+            std::array<float, 256> values{};
+            for (int i = 0; i < 256; ++i) values[i] = float(i);
+            return values;
+        }();
+        return bmin ? bmin + std::size_t(f) * 256u : bytes.data();
+    }
 
     inline const std::uint8_t* col_q(int f) const noexcept {
         return qcol + std::size_t(f) * std::size_t(rows);
     }
 };
 
+// Compact 32-bit sample word:
+//   bits [0..15]  : row index in [0..65535]
+//   bits [16..23] : class index in [0..15]
+//   bits [24..31] : sample weight in [1..255]
+using CompactSample = std::uint32_t;
+
+inline CompactSample pack_compact_sample(std::uint32_t row, std::uint32_t cls, std::uint32_t w) noexcept {
+    return (row & 0xffffu) | ((cls & 0xffu) << 16u) | ((w & 0xffu) << 24u);
+}
+
+// Compact in ascending row order. Check the original, full-width weights
+// while packing, so overflow can still use the exact same draws on fallback.
+// CPU and Metal roots have different field widths but the same bounds.
+template <class Count, class Total, class Size>
+inline int init_compact_root(int n, int classes, const Index* __restrict labels,
+                             const std::int32_t* __restrict counts, CompactSample* __restrict dst,
+                             Count* __restrict cw, Total& total, Size& size) noexcept {
+    int pos = 0, max_w = 1;
+    if (counts) {
+        for (int r = 0; r < n; ++r) {
+            const int w = counts[r];
+            const int c = labels[r];
+            if (w > 255) return w;
+            max_w = std::max(max_w, w);
+            cw[c] += w;
+            // Zero-weight rows leave the cursor in place. The next write
+            // overwrites the unused word. pos <= r keeps every store in bounds.
+            dst[pos] = pack_compact_sample(r, c, w);
+            pos += int(w != 0);
+        }
+        for (int c = 0; c < classes; ++c) total += cw[c];
+    } else {
+        for (int r = 0; r < n; ++r) {
+            const int c = labels[r];
+            dst[r] = pack_compact_sample(r, c, 1);
+            ++cw[c];
+        }
+        pos = n;
+        total = n;
+    }
+    size = pos;
+    return max_w;
+}
+
+// Unbootstrapped ExtraTrees can group rows once while quantizing the
+// dataset. Samples refer to their new positions in both byte layouts.
+// The caller supplies zeroed class counts and at most 12 classes.
+template <class Count>
+inline void group_compact_root(int n, int classes, const Index* labels, Count* cw,
+                               std::uint16_t* order, CompactSample* root) noexcept {
+    for (int r = 0; r < n; ++r) ++cw[labels[r]];
+    std::uint32_t pos[12] = {};
+    for (int c = 1; c < classes; ++c) pos[c] = pos[c - 1] + cw[c - 1];
+    for (int r = 0; r < n; ++r) {
+        const auto c = labels[r];
+        const auto i = pos[c]++;
+        order[i] = std::uint16_t(r);
+        root[i] = pack_compact_sample(i, c, 1u);
+    }
+}
+
+// Visit only the selected rows. Sparse extraction uses a zero cut.
+// For random splits these rows are the right child of the candidate.
+template <typename Add>
+inline void for_each_byte_above(const std::uint8_t* values, int size, int cut, Add add) noexcept {
+    int i = 0;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    const auto bound = vdupq_n_u8(std::uint8_t(cut));
+    for (; i <= size - 16; i += 16) {
+        const auto mask = vcgtq_u8(vld1q_u8(values + i), bound);
+        // Each matching byte becomes four consecutive bits, low lane first.
+        std::uint64_t hits = vget_lane_u64(vreinterpret_u64_u8(
+            vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+        while (hits) {
+            const int bit = __builtin_ctzll(hits);
+            add(i + (bit >> 2));
+            hits ^= 0xfULL << bit;
+        }
+    }
+#endif
+    for (; i < size; ++i) if (values[i] > cut) add(i);
+}
+
+inline void write_sparse_column(const std::uint8_t* col, int n, std::uint32_t* dst) noexcept {
+    for_each_byte_above(col, n, 0, [&](int r) {
+        *dst++ = (std::uint32_t(r) << 8u) | col[r];
+    });
+}
+
+#if defined(__aarch64__)
+// An exact byte value survives conversion to [0, 255] and
+// back. Accept both signs of zero. Bitwise equality rejects subnormals
+// even when the process has enabled flush-to-zero.
+inline uint8x16_t decode_u8x16(const float* x, uint32x4_t& bad) noexcept {
+    auto decode = [&](int i) {
+        const auto v = vld1q_f32(x + i);
+        const auto bits = vreinterpretq_u32_f32(v);
+        const auto u = vminq_u32(vcvtq_u32_f32(v), vdupq_n_u32(255));
+        const auto roundtrip = vreinterpretq_u32_f32(vcvtq_f32_u32(u));
+        const auto negzero = vceqq_u32(bits, vdupq_n_u32(0x80000000u));
+        bad = vorrq_u32(bad, vbicq_u32(veorq_u32(roundtrip, bits), negzero));
+        return vmovn_u32(u);
+    };
+    const auto a = decode(0), b = decode(4), c = decode(8), d = decode(12);
+    return vcombine_u8(vmovn_u16(vcombine_u16(a, b)), vmovn_u16(vcombine_u16(c, d)));
+}
+
+// Swap one bit of the row and column indices at each stage.
+inline void transpose_bytes16(uint8x16_t* tile) noexcept {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        if (i & 1) continue;
+        const auto a = tile[i], b = tile[i + 1];
+        tile[i] = vtrn1q_u8(a, b);
+        tile[i + 1] = vtrn2q_u8(a, b);
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        if (i & 2) continue;
+        const auto a = vreinterpretq_u16_u8(tile[i]), b = vreinterpretq_u16_u8(tile[i + 2]);
+        tile[i] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+        tile[i + 2] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        if (i & 4) continue;
+        const auto a = vreinterpretq_u32_u8(tile[i]), b = vreinterpretq_u32_u8(tile[i + 4]);
+        tile[i] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+        tile[i + 4] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        if (i & 8) continue;
+        const auto a = vreinterpretq_u64_u8(tile[i]), b = vreinterpretq_u64_u8(tile[i + 8]);
+        tile[i] = vreinterpretq_u8_u64(vtrn1q_u64(a, b));
+        tile[i + 8] = vreinterpretq_u8_u64(vtrn2q_u64(a, b));
+    }
+}
+#endif
+
 // Reusable CPU backing store for direct uint8-domain dataset quantization
 // (eliminates the 188 MB column-major float32 transpose in ForestDataset::build).
 struct FastU8CpuDataset {
     RawVector<std::uint8_t> qcol;
     RawVector<std::uint8_t> qrow;
-    RawVector<float> bmin;
-    RawVector<std::uint8_t> v2b;
     RawVector<std::uint8_t> kind;
     RawVector<std::uint8_t> very_sparse;
     RawVector<int> csc_nnz;
@@ -119,138 +268,110 @@ struct FastU8CpuDataset {
     RawVector<std::uint32_t> csc_data;
     std::size_t tot_csc = 0u;
 
-    bool build(const float* __restrict x, int n_rows, int n_features, int workers) {
+    bool build(const float* __restrict x, int n_rows, int n_features, int workers,
+               bool columns_only = false, const std::uint16_t* row_order = nullptr) {
         const std::size_t n = std::size_t(n_rows);
         const std::size_t d = std::size_t(n_features);
         const std::size_t nd = n * d;
         if (!precheck_u8_sample(x, nd)) return false;
 
-        // Pass 1: Parallel row-major scan for exact bitwise u8 verification,
-        // 256-bit presence masks, and non-zero counts (zero transpose!).
-        const int n_chunks = std::max(1, std::min({workers, 32, (n_rows + 511) / 512}));
-        std::vector<std::uint64_t> chunk_masks(std::size_t(n_chunks) * d * 4u, 0ULL);
-        std::vector<std::uint32_t> chunk_nz(std::size_t(n_chunks) * d, 0u);
+        // Raw bytes are already ordered. Both splitters can operate on
+        // gapped bins directly, visiting only values present in the node.
+        if (qcol.size() < nd) qcol.resize(nd);
+        if (!columns_only && qrow.size() < nd) qrow.resize(nd);
+        auto* __restrict qc = qcol.data();
+        auto* __restrict qr = columns_only ? nullptr : qrow.data();
         std::atomic<bool> failed{false};
-
-        parallel_for(std::size_t(n_chunks), n_chunks, double(nd) * 2., [&](std::size_t ci) {
-            const std::size_t r0 = (ci * n) / std::size_t(n_chunks);
-            const std::size_t r1 = ((ci + 1u) * n) / std::size_t(n_chunks);
-            std::uint64_t* __restrict lm = chunk_masks.data() + ci * d * 4u;
-            std::uint32_t* __restrict lnz = chunk_nz.data() + ci * d;
-            for (std::size_t r = r0; r < r1; ++r) {
-                if ((r & 63u) == 0u && failed.load(std::memory_order_relaxed)) return;
-                const float* __restrict row = x + r * d;
-                for (std::size_t f = 0u; f < d; ++f) {
-                    std::uint32_t iv = 0u;
-                    if (!decode_u8_f32_bits(row[f], iv)) {
+        constexpr std::size_t block_rows = 256;
+        parallel_for((n + block_rows - 1) / block_rows, workers, double(nd) * 3., [&](std::size_t blk) {
+            const std::size_t stop = std::min(n, (blk + 1) * block_rows);
+            const auto start = blk * block_rows;
+            if (failed.load(std::memory_order_relaxed)) return;
+            std::size_t row_end = start, col_end = 0;
+#if defined(__aarch64__)
+            uint32x4_t bad = vdupq_n_u32(0);
+            row_end = stop - ((stop - start) % 16u);
+            col_end = d - d % 16u;
+            for (std::size_t r = start; r < row_end; r += 16) {
+                const float* rows[16];
+                for (int i = 0; i < 16; ++i)
+                    rows[i] = x + (row_order ? row_order[r + i] : r + i) * d;
+                for (std::size_t f = 0; f < col_end; f += 16) {
+                    uint8x16_t tile[16];
+                    for (int i = 0; i < 16; ++i) {
+                        const auto off = (r + i) * d + f;
+                        tile[i] = decode_u8x16(rows[i] + f, bad);
+                        if (qr) vst1q_u8(qr + off, tile[i]);
+                    }
+                    transpose_bytes16(tile);
+                    for (int i = 0; i < 16; ++i)
+                        vst1q_u8(qc + (f + i) * n + r, tile[i]);
+                }
+            }
+            if (vmaxvq_u32(bad)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+#endif
+            // Scalar fringe, or the entire block on other architectures.
+            for (std::size_t r = start; r < stop; ++r) {
+                const auto* row = x + (row_order ? row_order[r] : r) * d;
+                for (std::size_t f = r < row_end ? col_end : 0; f < d; ++f) {
+                    std::uint32_t v;
+                    if (!decode_u8_f32_bits(row[f], v)) {
                         failed.store(true, std::memory_order_relaxed);
                         return;
                     }
-                    lm[(f << 2u) + (iv >> 6u)] |= (1ULL << (iv & 63u));
-                    lnz[f] += (iv != 0u);
+                    qc[f * n + r] = std::uint8_t(v);
+                    if (qr) qr[r * d + f] = std::uint8_t(v);
                 }
             }
         });
         if (failed.load(std::memory_order_relaxed)) return false;
 
-        if (v2b.size() < d * 256u) v2b.resize(d * 256u);
-        if (bmin.size() < d * 256u) bmin.resize(d * 256u);
-        if (kind.size() < d) kind.resize(d);
-        if (very_sparse.size() < d) very_sparse.resize(d);
-        if (csc_nnz.size() < d) csc_nnz.resize(d);
-        if (csc_off.size() < d + 1u) csc_off.resize(d + 1u);
+        // Raw byte codes are the original values. Every feature shares
+        // the same bin endpoints, even when some levels are absent.
+        kind.resize(d);
+        very_sparse.resize(d);
+        csc_nnz.resize(d);
+        csc_off.resize(d + 1);
+        parallel_for(d, workers, double(nd), [&](std::size_t f) {
+            const auto* col = qc + f * n;
+            std::uint8_t lo = 255, hi = 0;
+            std::size_t nz = 0, i = 0;
+#if defined(__aarch64__)
+            auto mn = vdupq_n_u8(255), mx = vdupq_n_u8(0);
+            auto sums = vdupq_n_u32(0);
+            for (; i + 16 <= n; i += 16) {
+                const auto v = vld1q_u8(col + i);
+                mn = vminq_u8(mn, v);
+                mx = vmaxq_u8(mx, v);
+                sums = vpadalq_u16(sums, vpaddlq_u8(vminq_u8(v, vdupq_n_u8(1))));
+            }
+            lo = vminvq_u8(mn); hi = vmaxvq_u8(mx);
+            nz = vaddvq_u32(sums);
+#endif
+            for (; i < n; ++i) {
+                lo = std::min(lo, col[i]); hi = std::max(hi, col[i]);
+                nz += col[i] != 0;
+            }
+            kind[f] = lo == hi ? 0u : 2u;  // Constant or exact byte feature.
+            very_sparse[f] = nz * 5 <= n;
+            const bool use_csc = !columns_only && lo != hi && n <= (1u << 24) && nz * 20 <= n * 7;
+            csc_nnz[f] = use_csc ? int(nz) : 0;
+        });
 
-        tot_csc = 0u;
-        for (std::size_t f = 0u; f < d; ++f) {
-            std::uint64_t m[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-            std::uint32_t nz = 0u;
-            for (int ci = 0; ci < n_chunks; ++ci) {
-                const std::uint64_t* cm = chunk_masks.data() + (std::size_t(ci) * d + f) * 4u;
-                m[0] |= cm[0]; m[1] |= cm[1]; m[2] |= cm[2]; m[3] |= cm[3];
-                nz += chunk_nz[std::size_t(ci) * d + f];
-            }
-            std::uint8_t* v2b_f = v2b.data() + f * 256u;
-            float* bm_f = bmin.data() + f * 256u;
-            std::uint32_t b = 0u, first_val = 256u;
-            for (int w = 0; w < 4; ++w) {
-                std::uint64_t bits = m[w];
-                while (bits) {
-                    const std::uint32_t bit = std::uint32_t(__builtin_ctzll(bits));
-                    bits &= bits - 1ULL;
-                    const std::uint32_t val = (std::uint32_t(w) << 6u) + bit;
-                    if (first_val == 256u) first_val = val;
-                    v2b_f[val] = std::uint8_t(b);
-                    bm_f[b] = float(val);
-                    ++b;
-                }
-            }
-            kind[f] = (b <= 1u) ? 0u : ((b == 2u) ? 1u : 2u);
-            const std::uint32_t eff_nz = (first_val == 0u) ? nz : std::uint32_t(n);
-            very_sparse[f] = (eff_nz * 5u <= std::uint32_t(n)) ? 1u : 0u;
-            const bool want_csc = (kind[f] == 2u) && (eff_nz > 0u) &&
-                                  (eff_nz * 20u <= std::uint32_t(n) * 7u);
-            csc_nnz[f] = want_csc ? int(eff_nz) : 0;
+        tot_csc = 0;
+        for (std::size_t f = 0; f < d; ++f) {
             csc_off[f] = tot_csc;
             tot_csc += std::size_t(csc_nnz[f]);
         }
         csc_off[d] = tot_csc;
-
-        // Pass 2: Cache-tiled 32x32 single-pass quantization writing both qrow and qcol.
-        if (qcol.size() < nd) qcol.resize(nd);
-        if (qrow.size() < nd) qrow.resize(nd);
-        constexpr std::size_t block_rows = 256u;
-        const std::size_t n_rblk = (n + block_rows - 1u) / block_rows;
-        const std::uint8_t* __restrict v2b_p = v2b.data();
-        std::uint8_t* __restrict qcol_p = qcol.data();
-        std::uint8_t* __restrict qrow_p = qrow.data();
-
-        parallel_for(n_rblk, workers, double(nd) * 3., [&](std::size_t blk) {
-            const std::size_t r0 = blk * block_rows;
-            const std::size_t r1 = std::min(r0 + block_rows, n);
-            alignas(32) std::uint8_t tile[32][32];
-            for (std::size_t rb = r0; rb < r1; rb += 32u) {
-                const std::size_t rn = std::min<std::size_t>(32u, r1 - rb);
-                std::size_t f0 = 0u;
-                for (; f0 + 32u <= d; f0 += 32u) {
-                    for (std::size_t dr = 0u; dr < rn; ++dr) {
-                        const float* __restrict xr = x + (rb + dr) * d + f0;
-                        std::uint8_t* __restrict qr = qrow_p + (rb + dr) * d + f0;
-                        for (std::size_t df = 0u; df < 32u; ++df) {
-                            const std::uint32_t iv = std::uint32_t(int(xr[df])) & 255u;
-                            const std::uint8_t bv = v2b_p[(f0 + df) * 256u + iv];
-                            qr[df] = bv;
-                            tile[df][dr] = bv;
-                        }
-                    }
-                    for (std::size_t df = 0u; df < 32u; ++df) {
-                        std::memcpy(qcol_p + (f0 + df) * n + rb, tile[df], rn);
-                    }
-                }
-                for (; f0 < d; ++f0) {
-                    const std::uint8_t* __restrict v2b_f = v2b_p + f0 * 256u;
-                    std::uint8_t* __restrict qc = qcol_p + f0 * n + rb;
-                    for (std::size_t dr = 0u; dr < rn; ++dr) {
-                        const std::uint32_t iv = std::uint32_t(int(x[(rb + dr) * d + f0])) & 255u;
-                        const std::uint8_t bv = v2b_f[iv];
-                        qrow_p[(rb + dr) * d + f0] = bv;
-                        qc[dr] = bv;
-                    }
-                }
-            }
-        });
-
-        // Pass 3: Parallel sparse CSC extraction from column-major qcol.
         if (csc_data.size() < tot_csc) csc_data.resize(tot_csc);
-        if (tot_csc > 0u) {
+        if (tot_csc > 0) {
             parallel_for(d, workers, double(nd) * 2., [&](std::size_t f) {
-                if (csc_nnz[f] == 0) return;
-                std::uint32_t* out_c = csc_data.data() + csc_off[f];
-                const std::uint8_t* col = qcol_p + f * n;
-                int pos = 0;
-                for (int r = 0; r < n_rows; ++r) {
-                    if (col[r]) out_c[pos++] = (std::uint32_t(r) << 8u) | std::uint32_t(col[r]);
-                }
-                csc_nnz[f] = pos;
+                if (csc_nnz[f])
+                    write_sparse_column(qc + f * n, n_rows, csc_data.data() + csc_off[f]);
             });
         }
         return true;
@@ -263,7 +384,6 @@ struct FastU8CpuDataset {
         v.classes = n_classes;
         v.qcol = qcol.data();
         v.qrow = qrow.data();
-        v.bmin = bmin.data();
         v.kind = kind.data();
         v.very_sparse = very_sparse.data();
         v.csc_nnz = csc_nnz.data();
@@ -316,32 +436,56 @@ struct FastFrame {
     int begin, size, depth, known_constants, parent;
     bool left_child;
     std::int64_t total_w, squares;
-    std::int64_t cw[16];
+    // The compact path caps the total at 65535. Match the output count
+    // type so we can append a whole node directly. Square in 64 bits.
+    Index cw[16];
 };
-
-// Compact 32-bit sample word:
-//   bits [0..15]  : row index in [0..65535]
-//   bits [16..23] : class index in [0..15]
-//   bits [24..31] : sample weight in [1..255]
-using CompactSample = std::uint32_t;
-
-inline CompactSample pack_compact_sample(std::uint32_t row, std::uint32_t cls, std::uint32_t w) noexcept {
-    return (row & 0xffffu) | ((cls & 0xffu) << 16u) | ((w & 0xffu) << 24u);
-}
 
 struct FastCpuWS {
     alignas(64) std::uint16_t h16[4][256 * 12] = {};
     alignas(64) std::uint8_t seen[256] = {};
     std::vector<CompactSample> big_rsw, right_buf;
     std::vector<std::uint8_t> node_wl8;
-    std::vector<std::int32_t> boot_cnt;
+    std::vector<std::uint8_t> random_values, random_weights;
     std::vector<std::uint16_t> ord_heap;
     std::vector<FastFrame> stk_vec;
+
+    std::uint16_t* feature_order(int d, std::uint16_t* scratch) {
+        if (d <= 1024) return scratch;
+        if (int(ord_heap.size()) < d) ord_heap.resize(std::size_t(d));
+        return ord_heap.data();
+    }
 };
 
 struct FastBestSplit : IntBestSplit {
     std::uint32_t lcw[12] = {};
 };
+
+// Match sklearn's rand_uniform arithmetic, including its upper-endpoint rule.
+// The Metal trainer records the same draw for double-precision reconstruction.
+inline double forest_random_threshold(double lo, double hi, unsigned draw) noexcept {
+    const double threshold = (hi - lo) * double(draw) / 2147483647. + lo;
+    return threshold == hi ? lo : threshold;
+}
+
+// With unit-weight samples grouped by class, a class count needs only
+// comparisons and a horizontal sum. Flush before the byte lanes overflow.
+inline int count_bytes_le(const std::uint8_t* values, int n, std::uint8_t cut) noexcept {
+    int i = 0, count = 0;
+#if defined(__aarch64__)
+    const auto bound = vdupq_n_u8(cut);
+    while (n - i >= 16) {
+        const int end = i + std::min((n - i) / 16, 255) * 16;
+        auto sums = vdupq_n_u8(0);
+        for (; i < end; i += 16) {
+            sums = vsubq_u8(sums, vcleq_u8(vld1q_u8(values + i), bound));
+        }
+        count += vaddlvq_u8(sums);
+    }
+#endif
+    for (; i < n; ++i) count += int(values[i] <= cut);
+    return count;
+}
 
 // ---------------------------------------------------------------------------
 // ARM64 NEON uint16 histogram scanners (ak = 2, <=4, <=8, <=12; total_w <= 65535)
@@ -373,7 +517,7 @@ inline bool scan_fast_ak2(const FastDsView& ds, int f, int order_idx,
         }
         return false;
     }
-    const float* bmin = ds.bmin + std::size_t(f) * 256u;
+    const float* bmin = ds.bin_values(f);
     const double dW = double(total_w), err = 64. * eps * dW * dW;
     double bound = -1.;
     if (std::isfinite(best.score)) {
@@ -459,7 +603,7 @@ inline bool scan_fast_ak4(const FastDsView& ds, int f, int order_idx,
         }
         return false;
     }
-    const float* bmin = ds.bmin + std::size_t(f) * 256u;
+    const float* bmin = ds.bin_values(f);
     const double dW = double(total_w), err = 64. * eps * dW;
     double bound = std::isfinite(best.score) ? (best.score + dW - err) : -1.;
     const std::uint32_t atmp[4] = {
@@ -556,7 +700,7 @@ inline bool scan_fast_ak8(const FastDsView& ds, int f, int order_idx,
         }
         return false;
     }
-    const float* bmin = ds.bmin + std::size_t(f) * 256u;
+    const float* bmin = ds.bin_values(f);
     const double dW = double(total_w), err = 64. * eps * dW;
     double bound = std::isfinite(best.score) ? (best.score + dW - err) : -1.;
     std::uint32_t atmp[8];
@@ -657,7 +801,7 @@ inline bool scan_fast_ak12(const FastDsView& ds, int f, int order_idx,
         }
         return false;
     }
-    const float* bmin = ds.bmin + std::size_t(f) * 256u;
+    const float* bmin = ds.bin_values(f);
     const double dW = double(total_w), err = 64. * eps * dW;
     double bound = std::isfinite(best.score) ? (best.score + dW - err) : -1.;
     std::uint32_t atmp[12] = {};
@@ -764,7 +908,7 @@ inline bool scan_fast_scalar(const FastDsView& ds, int f, int order_idx,
         }
         return false;
     }
-    const float* bmin = ds.bmin + std::size_t(f) * 256u;
+    const float* bmin = ds.bin_values(f);
     const double dW = double(total_w), err = 64. * eps * dW;
     double bound = std::isfinite(best.score) ? (best.score + dW - err) : -1.;
     std::int64_t lc[ST] = {}, lw = 0, lsq = 0, rsq = 0;
@@ -1080,18 +1224,242 @@ inline int accum_csc_h(const FastDsView& ds, int f, int m, unsigned wb, std::uin
     return tnz;
 }
 
+// Gather one feature while finding its bounds. The caller chooses row or
+// column access, and the same reduction serves both forest builders.
+template <typename Read>
+inline void gather_random_bytes(int size, Read read, std::uint8_t* __restrict values,
+                                int& lo, int& hi) noexcept {
+    int i = 0;
+#if defined(__aarch64__)
+    if (size >= 16) {
+        // Keep scattered loads independent of the NEON range reduction.
+#pragma clang loop unroll_count(16)
+        for (int j = 0; j < size; ++j) values[j] = read(j);
+        // Seed with the final vector, overlapping only for partial tails.
+        auto mn = vld1q_u8(values + size - 16), mx = mn;
+        for (; i < size - 16; i += 16) {
+            const auto v = vld1q_u8(values + i);
+            mn = vminq_u8(mn, v);
+            mx = vmaxq_u8(mx, v);
+        }
+        lo = vminvq_u8(mn);
+        hi = vmaxvq_u8(mx);
+        return;
+    }
+#endif
+    for (; i < size; ++i) {
+        const int v = read(i);
+        values[i] = std::uint8_t(v);
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+}
+
+// Stable partitioning keeps classes contiguous. Cache the vector boundaries
+// for unit-weight runs once per node, reusing them for all candidate features.
+struct RandomClassRuns {
+#if defined(__aarch64__)
+    static constexpr int limit = 255 * 16;  // at most 255 hits per byte
+    uint8x16_t valid, lanes[12];
+    int start[12], tail[12];
+
+    void prepare(int m, int ak, const std::int64_t* acw) noexcept {
+        const uint8x16_t index = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        if (m <= 16) valid = vcltq_u8(index, vdupq_n_u8(m));
+        int pos = 0;
+        for (int c = 0; c < ak; ++c) {
+            const int n = int(acw[c]);
+            start[c] = pos;
+            // Each active class occupies at least one byte. Include its last
+            // full vector in the tail when the count is a multiple of 16.
+            tail[c] = pos + ((n - 1) & ~15);
+            const auto mask = m <= 16
+                ? vcltq_u8(vsubq_u8(index, vdupq_n_u8(pos)), vdupq_n_u8(n))
+                : vcltq_u8(index, vdupq_n_u8(pos + n - tail[c]));
+            lanes[c] = vshrq_n_u8(mask, 7);
+            pos += n;
+        }
+    }
+#endif
+};
+
+// One candidate per varying feature. The shared DFS handles the feature
+// permutation, constant tracking, active classes, and winning partition.
+__attribute__((always_inline))
+inline bool scan_random_bytes(const FastDsView& ds, int f, int m, int ak,
+                              std::int64_t tw, const std::int64_t* acw,
+                              const CompactSample* __restrict src,
+                              const std::uint8_t* const* rows,
+                              const std::uint8_t* node_wl, unsigned wb, std::uint32_t wm,
+                              FastCpuWS& ws, unsigned& seed, FastBestSplit& best,
+                              const int* sizes, const RandomClassRuns& runs) noexcept {
+    int lo = 255, hi = 0, size = m;
+    auto* values = ws.random_values.data();
+    // The right partition buffer is unused until the winning split is known.
+    auto* sparse_wl = reinterpret_cast<std::uint8_t*>(ws.right_buf.data());
+    if (node_wl) {
+        const auto* col = ds.csc_data + ds.csc_off[f];
+        // The sparse path requires fewer nonzeros in the entire column
+        // than rows in this node, so at least one value is zero. Compact
+        // matches without branching on whether each row belongs here.
+        lo = 0;
+        size = 0;
+#pragma clang loop unroll_count(4)
+        for (int i = 0; i < ds.csc_nnz[f]; ++i) {
+            const auto e = col[i];
+            const auto wl = node_wl[e >> 8];
+            const int v = int(e & 255u);
+            sparse_wl[size] = wl;
+            values[size] = std::uint8_t(v);
+            size += wl != 0;
+            hi = std::max(hi, wl ? v : 0);
+        }
+#if defined(__aarch64__)
+    } else if (m <= 16 && !sizes && rows) {
+        for (int i = 0; i < m; ++i) values[i] = rows[i][f];
+        const auto v = vld1q_u8(values);
+        hi = vmaxvq_u8(vandq_u8(runs.valid, v));
+        lo = vminvq_u8(vornq_u8(v, runs.valid));
+#endif
+    } else if (rows) {
+        gather_random_bytes(m, [&](int i) { return rows[i][f]; }, values, lo, hi);
+    } else {
+        const auto* col = ds.col_q(f);
+        gather_random_bytes(m, [&](int i) { return col[src[i] & 0xffffu]; }, values, lo, hi);
+    }
+    if (lo == hi) return false;
+    const unsigned draw = forest_draw(seed);
+    // Byte endpoints keep every nonintegral quotient at least 1/(2^31-1)
+    // from an integer. Defer the double threshold until a candidate wins.
+    const int cut = draw == 0x7fffffffu ? lo
+        : lo + int((std::uint64_t(hi - lo) * draw) / 0x7fffffffu);
+    std::int64_t rw = 0, lsq = 0, rsq = 0;
+    std::uint32_t left[12];
+    auto add = [&](int c, std::int64_t r) {
+        const std::int64_t l = acw[c] - r;
+        left[c] = std::uint32_t(l);
+        rw += r;
+        lsq += l * l;
+        rsq += r * r;
+    };
+    if (node_wl) {
+        std::uint32_t right[12] = {};
+        for_each_byte_above(values, size, cut, [&](int i) {
+            const auto wl = sparse_wl[i];
+            right[wl >> wb] += wl & wm;
+        });
+        for (int c = 0; c < ak; ++c) add(c, right[c]);
+    } else if (sizes) {
+        int begin = 0;
+        // Mask the per-row multiplicities and accumulate in 16-bit lanes.
+        // Even the whole node weighs at most 65535 on this path.
+        const auto* w = ws.random_weights.data();
+        for (int c = 0; c < ak; ++c) {
+            const int end = begin + sizes[c];
+#if defined(__aarch64__)
+            const auto bound = vdupq_n_u8(std::uint8_t(cut));
+            const int rem = sizes[c] & 15;
+            const uint8x16_t indices = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+            const auto tail = vcgtq_u8(vld1q_u8(values + end - rem), bound);
+            const auto active = vandq_u8(tail, vcltq_u8(indices, vdupq_n_u8(rem)));
+            auto sums = vpaddlq_u8(vandq_u8(active, vld1q_u8(w + end - rem)));
+            for (int j = begin; j < end - rem; j += 16) {
+                const auto mask = vcgtq_u8(vld1q_u8(values + j), bound);
+                sums = vpadalq_u8(sums, vandq_u8(mask, vld1q_u8(w + j)));
+            }
+            add(c, vaddlvq_u16(sums));
+#else
+            std::uint32_t r = 0;
+            for (int i = begin; i < end; ++i)
+                if (values[i] > cut) r += w[i];
+            add(c, r);
+#endif
+            begin = end;
+        }
+#if defined(__aarch64__)
+    } else if (m <= 16) {
+        const auto hits = vcgtq_u8(vld1q_u8(values), vdupq_n_u8(std::uint8_t(cut)));
+        for (int c = 0; c < ak; ++c)
+            add(c, vaddvq_u8(vandq_u8(hits, runs.lanes[c])));
+    } else if (m <= RandomClassRuns::limit) {
+        const auto bound = vdupq_n_u8(std::uint8_t(cut));
+        for (int c = 0; c < ak; ++c) {
+            // The workspace has 16 padding bytes, so the last load is safe
+            // even if the class ends at the very end of the dataset.
+            const int end = runs.tail[c];
+            auto hits = vandq_u8(vcgtq_u8(vld1q_u8(values + end), bound), runs.lanes[c]);
+            for (int j = runs.start[c]; j < end; j += 16)
+                hits = vsubq_u8(hits, vcgtq_u8(vld1q_u8(values + j), bound));
+            add(c, vaddlvq_u8(hits));
+        }
+#endif
+    } else {
+        int begin = 0;
+        for (int c = 0; c < ak; ++c) {
+            const int n = int(acw[c]);
+            add(c, n - count_bytes_le(values + begin, n, std::uint8_t(cut)));
+            begin += n;
+        }
+    }
+    const auto lw = tw - rw;
+    const double lg = gini_i64(lsq, lw), rg = gini_i64(rsq, rw);
+    const double score = std::fma(-double(rw), rg, -double(lw) * lg);
+    if (score > best.score) {
+        best.feature = f;
+        best.score = score;
+        best.threshold = forest_random_threshold(lo, hi, draw);
+        best.bin_cut = cut;
+        best.left_gini = lg;
+        best.right_gini = rg;
+        best.left_w = lw;
+        best.right_w = rw;
+        std::copy_n(left, ak, best.lcw);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Fast exact DFS CART builder (k <= 12, total_w <= 65535, max_w <= 255, min_leaf == 1)
 // ---------------------------------------------------------------------------
 
+template <bool Random = false>
 inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
                            const ForestParams& params, unsigned wb, std::uint32_t wm,
                            int max_w, CompactSample* bank0, CompactSample* bank1, int n_active,
                            std::uint16_t* order, std::vector<FastFrame>& stk,
                            unsigned seed, FastCpuWS& cws, BuiltTree& out) {
     const int n = ds.rows, d = ds.features, k = ds.classes;
-    if (int(cws.right_buf.size()) < n_active + 4) {
+    if (int(cws.right_buf.size()) < n_active + 4)
         cws.right_buf.resize(static_cast<std::size_t>(n_active) + 4u);
+    if constexpr (Random) {
+        if (int(cws.random_values.size()) < n_active + 16)
+            cws.random_values.resize(std::size_t(n_active) + 16u);
+
+        if (max_w > 1 && int(cws.random_weights.size()) < n_active + 16)
+            cws.random_weights.resize(std::size_t(n_active) + 16u);
+
+        // Group once per pending subtree. Stable partitions preserve class
+        // runs. A repeated bootstrap draw adds weight but occupies one row.
+        // Hybrid ExtraTrees already grouped the rows during quantization.
+        if (!ds.grouped_rows) {
+            for (const auto& root : stk) {
+                auto* samples = ((root.depth & 1) ? bank1 : bank0) + root.begin;
+                int pos[12] = {};
+                if (root.size == root.total_w) {
+                    for (int c = 1; c < k; ++c) pos[c] = pos[c - 1] + int(root.cw[c - 1]);
+                } else {
+                    int freq[12] = {};
+                    for (int i = 0; i < root.size; ++i) ++freq[(samples[i] >> 16) & 255u];
+                    for (int c = 1; c < k; ++c) pos[c] = pos[c - 1] + freq[c - 1];
+                }
+                for (int i = 0; i < root.size; ++i) {
+                    const auto s = samples[i];
+                    cws.right_buf[pos[(s >> 16) & 255u]++] = s;
+                }
+                std::copy_n(cws.right_buf.data(), root.size, samples);
+            }
+        }
+    } else if (int(cws.big_rsw.size()) < n_active + 4) {
         cws.big_rsw.resize(static_cast<std::size_t>(n_active) + 4u);
     }
     const bool can8 = ds.has_csc && ((std::uint32_t(k) << wb) <= 255u) && (std::uint32_t(max_w) <= wm);
@@ -1126,9 +1494,7 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
         if (t.depth > out.depth) out.depth = t.depth;
         const double imp = gini_i64(t.squares, t.total_w);
         out.nodes.push_back({-1, -1, -2, t.size, -2., imp});
-        Index ctmp[16];
-        for (int c = 0; c < k; ++c) ctmp[c] = Index(t.cw[c]);
-        out.counts_i32.insert(out.counts_i32.end(), ctmp, ctmp + k);
+        out.counts_i32.insert(out.counts_i32.end(), t.cw, t.cw + k);
 
         if (t.depth >= params.max_depth || t.size < params.min_split || imp <= eps) continue;
 
@@ -1184,10 +1550,35 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
             big_rsw_ready = true;
         };
 
+        int class_sizes[12];
+        RandomClassRuns runs;
+#if defined(__aarch64__)
+        if constexpr (Random) {
+            if (t.total_w == t.size && t.size <= RandomClassRuns::limit)
+                runs.prepare(t.size, ak, acw);
+        }
+#endif
         std::uint32_t s_sw_tiny[16];
         int s2_sl0 = 0;
         std::int64_t s2_w0 = 0, s2_w1 = 0;
-        if (use_qr) {
+        if constexpr (Random) {
+            if (use_qr) {
+                for (int i = 0; i < t.size; ++i) {
+                    rptr[i] = qrow + std::size_t(src[i] & 0xffffu) * std::size_t(d);
+                }
+            }
+            // Gather weights and distinct class sizes once for all candidates.
+            if (t.total_w != t.size) {
+                auto* weights = cws.random_weights.data();
+                for (int i = 0; i < t.size; ++i) weights[i] = std::uint8_t(src[i] >> 24u);
+                int end = 0;
+                for (int c = 0; c < ak; ++c) {
+                    const int begin = end;
+                    while (end < t.size && ((src[end] >> 16u) & 255u) == acls[c]) ++end;
+                    class_sizes[c] = end - begin;
+                }
+            }
+        } else if (use_qr) {
             const std::uint32_t u0 = std::uint32_t(c0_ak2);
             if (t.size == 2) {
                 rptr[0] = qrow + std::size_t(src[0] & 0xffffu) * std::size_t(d);
@@ -1244,11 +1635,7 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
 
         while (f_i > f_j && (n_vis < params.max_features || n_samp == 0)) {
             ++n_vis;
-            if (!seed) seed = 1u;
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            int j = n_drawn + int(fm.mod(seed & 0x7fffffffu, std::uint32_t(f_i - f_j + known - n_drawn)));
+            int j = n_drawn + int(fm.mod(forest_draw(seed), std::uint32_t(f_i - f_j + known - n_drawn)));
             if (j < known) { ++n_drawn; continue; }
             j += f_j - known;
             const int f = int(order[j]);
@@ -1264,6 +1651,19 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
                     const std::uint8_t b0 = qb[src[0] & 0xffffu];
                     for (int i = 1; i < t.size; ++i) if (qb[src[i] & 0xffffu] != b0) { ok = true; break; }
                 }
+                // Even after a perfect split sklearn still draws a threshold
+                // for each varying feature, interleaved with feature draws.
+                if constexpr (Random) {
+                    if (ok) forest_draw(seed);
+                }
+            } else if constexpr (Random) {
+                const int nnz = can8 ? ds.csc_nnz[f] : 0;
+                const bool sparse = nnz > 0 && t.size >= 128 && nnz * 3 < t.size * 2;
+                if (sparse) ensure_nwl();
+                ok = scan_random_bytes(ds, f, t.size, ak, t.total_w, acw, rsw_ptr,
+                                       use_qr ? rptr : nullptr, sparse ? cws.node_wl8.data() : nullptr,
+                                       wb, wm, cws, seed, best,
+                                       t.total_w != t.size ? class_sizes : nullptr, runs);
             } else if (use_qr && t.size == 2) {
                 std::uint8_t b0 = rptr[0][f], b1 = rptr[1][f];
                 if (b0 != b1) {
@@ -1274,7 +1674,7 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
                     best.score = 0.; best.feature = f; best.order_idx = n_samp;
                     best.by_bin = true; best.bin_cut = b0; best.bin_cut_lo = b0;
                     best.bin_next = b1; best.bin_next_hi = b1;
-                    best.threshold = (double(ds.bmin[f * 256 + b0]) + double(ds.bmin[f * 256 + b1])) * 0.5;
+                    best.threshold = (double(ds.bin_values(f)[b0]) + double(ds.bin_values(f)[b1])) * 0.5;
                     best.left_gini = 0.; best.right_gini = 0.;
                     best.left_w = w0; best.right_w = w1;
                     best.lcw[0] = (sl0 == 0) ? std::uint32_t(w0) : 0u;
@@ -1303,7 +1703,7 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
                             const double sc = -double(lw) * lg;
                             if (split_is_better(sc, n_samp, lw, best)) {
                                 const std::uint32_t bn = k0 >> 16u;
-                                const float* bmin = ds.bmin + std::size_t(f) * 256u;
+                                const float* bmin = ds.bin_values(f);
                                 best.score = sc; best.feature = f; best.order_idx = n_samp;
                                 best.by_bin = true; best.bin_cut = 0; best.bin_cut_lo = 0;
                                 best.bin_next = int(bn); best.bin_next_hi = int(bn);
@@ -1336,7 +1736,7 @@ inline void run_dfs_cpu_v8(const FastDsView& ds, const FastModTable& fm,
                         }
                         if (has_z || ((keys[0] >> 16u) != (keys[tnz - 1] >> 16u))) {
                             ok = true;
-                            const float* bmin = ds.bmin + std::size_t(f) * 256u;
+                            const float* bmin = ds.bin_values(f);
                             const double dW = double(t.total_w);
                             if (ak == 2) {
                                 const std::int64_t t0 = acw[0], t1 = acw[1];
@@ -1585,9 +1985,7 @@ inline void run_dfs_cpu_k16(const FastDsView& ds, const FastModTable& fm,
         if (t.depth > out.depth) out.depth = t.depth;
         const double imp = gini_i64(t.squares, t.total_w);
         out.nodes.push_back({-1, -1, -2, t.size, -2., imp});
-        Index ctmp[16];
-        for (int c = 0; c < k; ++c) ctmp[c] = Index(t.cw[c]);
-        out.counts_i32.insert(out.counts_i32.end(), ctmp, ctmp + k);
+        out.counts_i32.insert(out.counts_i32.end(), t.cw, t.cw + k);
         if (t.depth >= params.max_depth || t.size < params.min_split || imp <= eps) continue;
 
         const CompactSample* src = ((t.depth & 1) ? bank1 : bank0) + t.begin;
@@ -1597,9 +1995,7 @@ inline void run_dfs_cpu_k16(const FastDsView& ds, const FastModTable& fm,
 
         while (f_i > f_j && (n_vis < params.max_features || n_samp == 0)) {
             ++n_vis;
-            if (!seed) seed = 1u;
-            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
-            int j = n_drawn + int(fm.mod(seed & 0x7fffffffu, std::uint32_t(f_i - f_j + known - n_drawn)));
+            int j = n_drawn + int(fm.mod(forest_draw(seed), std::uint32_t(f_i - f_j + known - n_drawn)));
             if (j < known) { ++n_drawn; continue; }
             j += f_j - known;
             const int f = int(order[j]);
@@ -1627,7 +2023,7 @@ inline void run_dfs_cpu_k16(const FastDsView& ds, const FastModTable& fm,
                 std::swap(order[f_j++], order[j]);
                 continue;
             }
-            const float* bmin = ds.bmin + std::size_t(f) * 256u;
+            const float* bmin = ds.bin_values(f);
             std::int64_t lcw[16] = {}, lw = 0;
             int prev_b = -1;
             for (int w = 0; w < 4; ++w) {
@@ -1701,36 +2097,68 @@ inline void run_dfs_cpu_k16(const FastDsView& ds, const FastModTable& fm,
     }
 }
 
+inline std::size_t compact_node_reserve(int rows, int max_depth) noexcept {
+    return max_depth > 0 && max_depth <= 10
+        ? std::size_t(1u << (max_depth + 1)) : std::size_t(std::min(rows * 2, 14000));
+}
+
+inline void reset_compact_output(BuiltTree& out, int classes, std::size_t nodes, int depth = 0) {
+    out.nodes.clear();
+    out.counts_i32.clear();
+    out.counts_f64.clear();
+    out.weighted_f64 = false;
+    out.depth = depth;
+    out.nodes.reserve(nodes);
+    out.counts_i32.reserve(nodes * std::size_t(classes));
+}
+
+// Both CPU-only fits and the CPU workers in a hybrid fit start here
+// for trees that have not yet processed their root.
+inline void build_compact_tree(const FastDsView& ds, const FastModTable& fm,
+                               const ForestParams& params, int max_w, FastFrame root,
+                               CompactSample* bank0, CompactSample* bank1, unsigned seed,
+                               FastCpuWS& ws, BuiltTree& out, bool random_splitter) {
+    root.squares = 0;
+    for (int c = 0; c < ds.classes; ++c)
+        root.squares += std::int64_t(root.cw[c]) * root.cw[c];
+    ws.stk_vec.clear();
+    ws.stk_vec.reserve(64);
+    ws.stk_vec.push_back(root);
+
+    std::uint16_t scratch[1024];
+    auto* order = ws.feature_order(ds.features, scratch);
+    for (int f = 0; f < ds.features; ++f) order[f] = std::uint16_t(f);
+
+    reset_compact_output(out, ds.classes, compact_node_reserve(ds.rows, params.max_depth));
+    const unsigned wb = max_w <= 15 ? 4u : 8u;
+    const auto build = random_splitter ? run_dfs_cpu_v8<true> : run_dfs_cpu_v8<false>;
+    build(ds, fm, params, wb, (1u << wb) - 1u, max_w, bank0, bank1, root.size,
+          order, ws.stk_vec, seed, ws, out);
+}
+
 inline void unpack_and_resume_gpu_tree(
     int t, const FastDsView& ds, const FastModTable& fm, const ForestParams& params,
     unsigned wb, std::uint32_t wm, int max_w,
     const GpuTreeMetaHost& meta, const GpuNodeHost* all_gn, const std::uint32_t* all_gc,
     const FrameGpuHost* all_stk, const std::uint16_t* all_ord,
-    CompactSample* all_b0, CompactSample* all_b1, FastCpuWS& cws, BuiltTree& out) {
+    CompactSample* all_b0, CompactSample* all_b1, FastCpuWS& cws, BuiltTree& out,
+    bool random_splitter = false) {
     const int k = ds.classes, d = ds.features;
     const std::uint32_t on = meta.on;
-    out.nodes.clear();
-    out.counts_i32.clear();
-    out.counts_f64.clear();
-    out.weighted_f64 = false;
-    const std::size_t est_nodes = (meta.osp == 0u)
-        ? std::size_t(on)
-        : std::max<std::size_t>(
-              std::size_t(on) + 256u,
-              (params.max_depth <= 10)
-                  ? std::size_t(1u << (params.max_depth + 1))
-                  : std::size_t(std::min(ds.rows * 2, 14000)));
-    if (out.nodes.capacity() < est_nodes) out.nodes.reserve(est_nodes);
-    if (out.counts_i32.capacity() < out.nodes.capacity() * std::size_t(k)) {
-        out.counts_i32.reserve(out.nodes.capacity() * std::size_t(k));
-    }
-    out.depth = int(meta.od);
+    const auto estimate = meta.osp == 0u ? std::size_t(on)
+        : std::max(std::size_t(on) + 256u, compact_node_reserve(ds.rows, params.max_depth));
+    reset_compact_output(out, k, estimate, int(meta.od));
 
     const GpuNodeHost* gn = all_gn + meta.nbase;
     const std::uint32_t* gc = all_gc + std::size_t(meta.nbase) * std::size_t(k);
     for (std::uint32_t i = 0; i < on; ++i) {
         const std::uint64_t sq = std::uint64_t(gn[i].slo) | (std::uint64_t(gn[i].shi) << 32u);
-        const double thr = (gn[i].f >= 0) ? (double(gn[i].tlo) + double(gn[i].thi)) * 0.5 : -2.0;
+        double thr = -2.;
+        if (gn[i].f >= 0) {
+            thr = random_splitter
+                ? forest_random_threshold(gn[i].tlo, gn[i].thi, gn[i].coff)
+                : (double(gn[i].tlo) + double(gn[i].thi)) * 0.5;
+        }
         const double imp = (gn[i].tw > 0u) ? gini_i64(std::int64_t(sq), std::int64_t(gn[i].tw)) : 0.0;
         out.nodes.push_back({gn[i].l, gn[i].r, gn[i].f, gn[i].s, thr, imp});
     }
@@ -1741,11 +2169,7 @@ inline void unpack_and_resume_gpu_tree(
     if (meta.osp == 0u) return;
 
     std::uint16_t ord_stack[1024];
-    std::uint16_t* order = ord_stack;
-    if (d > 1024) {
-        if (int(cws.ord_heap.size()) < d) cws.ord_heap.resize(std::size_t(d));
-        order = cws.ord_heap.data();
-    }
+    auto* order = cws.feature_order(d, ord_stack);
     std::memcpy(order, all_ord + std::size_t(t) * std::size_t(d), std::size_t(d) * sizeof(std::uint16_t));
 
     cws.stk_vec.clear();
@@ -1756,16 +2180,17 @@ inline void unpack_and_resume_gpu_tree(
                      gs[s].par, gs[s].lc != 0u, std::int64_t(gs[s].tw), 0, {}};
         std::int64_t sq = 0;
         for (int c = 0; c < k; ++c) {
-            ff.cw[c] = std::int64_t(gs[s].cw[c]);
-            sq += ff.cw[c] * ff.cw[c];
+            ff.cw[c] = Index(gs[s].cw[c]);
+            sq += std::int64_t(ff.cw[c]) * ff.cw[c];
         }
         ff.squares = sq;
         cws.stk_vec.push_back(ff);
     }
 
     if (k <= 12 && max_w <= 255) {
-        run_dfs_cpu_v8(ds, fm, params, wb, wm, max_w, all_b0 + meta.sb, all_b1 + meta.sb,
-                       int(meta.na), order, cws.stk_vec, meta.oseed, cws, out);
+        const auto resume = random_splitter ? run_dfs_cpu_v8<true> : run_dfs_cpu_v8<false>;
+        resume(ds, fm, params, wb, wm, max_w, all_b0 + meta.sb, all_b1 + meta.sb,
+               int(meta.na), order, cws.stk_vec, meta.oseed, cws, out);
     } else {
         run_dfs_cpu_k16(ds, fm, params, all_b0 + meta.sb, all_b1 + meta.sb,
                         int(meta.na), order, cws.stk_vec, meta.oseed, cws, out);
