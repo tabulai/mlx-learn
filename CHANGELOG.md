@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.11] — 2026-12-14
+
 ### Added
 
 - [`mlxlearn.ensemble.ExtraTreesClassifier`](README.md#extremely-randomized-trees)
@@ -57,6 +59,12 @@ All notable changes to this project are documented here. The format follows
   RandomForest. [Paired results](benchmarks/results/forest-review-m4-max-2026-12-12/README.md)
 
 ### Fixed
+
+- The standalone decision tree uses the same split tolerance in the native
+  and NumPy builders. The forest NumPy builder follows the installed
+  scikit-learn version.
+- Weighted forest fits use pairwise summation for the minimum leaf weight,
+  matching scikit-learn at rounding boundaries.
 
 - RandomForest keeps full feature indices above 65,535 and follows the
   installed scikit-learn version when separating nearly equal values.
@@ -1032,7 +1040,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/tabulai/mlx-learn/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/tabulai/mlx-learn/compare/v0.1.7...v0.1.8

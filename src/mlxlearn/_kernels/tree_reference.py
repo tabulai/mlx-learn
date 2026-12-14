@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-import sklearn
 
 try:
     from math import fma
@@ -12,15 +11,13 @@ except ImportError:  # Python < 3.13
         return x * y + z
 
 
-# In sklearn 1.7 both splitters can separate adjacent float32 values.
-_FEATURE_TOLERANCE = np.float32(0 if tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8) else 1e-7)
 _EPS = np.finfo(np.float64).eps
 
 
-def _best_threshold(values, codes, weights, min_leaf, min_weight_leaf):
+def _best_threshold(values, codes, weights, min_leaf, min_weight_leaf, tolerance):
     order = np.argsort(values, kind="stable")
     values = values[order]
-    cuts = np.flatnonzero(values[1:] > values[:-1] + _FEATURE_TOLERANCE) + 1
+    cuts = np.flatnonzero(values[1:] > values[:-1] + tolerance) + 1
     cuts = cuts[(cuts >= min_leaf) & (values.size - cuts >= min_leaf)]
     if not cuts.size:
         return None
@@ -122,7 +119,7 @@ def _random_candidate(
 
 def _split(
     X, rows, codes, weights, min_leaf, min_weight_leaf, features, constants, seed,
-    max_features, random_splitter, mass, weight,
+    max_features, random_splitter, mass, weight, tolerance,
 ):
     if not random_splitter:
         codes, weights = codes[rows], weights[rows]
@@ -142,7 +139,7 @@ def _split(
         feature = features[index]
         values = X[rows, feature]
         lo, hi = values.min(), values.max()
-        if hi <= lo + _FEATURE_TOLERANCE:
+        if hi <= lo + tolerance:
             features[index], features[fixed] = features[fixed], feature
             fixed += 1
             continue
@@ -159,7 +156,7 @@ def _split(
                 rows, values, threshold, codes, weights, mass, weight, min_leaf, min_weight_leaf
             )
         else:
-            candidate = _best_threshold(values, codes, weights, min_leaf, min_weight_leaf)
+            candidate = _best_threshold(values, codes, weights, min_leaf, min_weight_leaf, tolerance)
         if candidate is not None and (best is None or candidate[0] > best[0]):
             best = (*candidate, feature)
     if random_splitter and best is not None and feature != best[-1]:
@@ -188,12 +185,16 @@ def fit_reference(
     max_features=None,
     *,
     random_splitter=False,
+    legacy_zero_tolerance=False,
 ):
     """Return preorder nodes, class masses per node, and maximum depth.
 
     For random splits with inexact weights, append each node's independently
     summed weight to its class masses, as in the native forest builder.
     """
+    # Match the standalone native tree's tolerance by default. Forests
+    # following scikit-learn 1.7 can split any distinct float32 values.
+    tolerance = np.float32(0 if legacy_zero_tolerance else 1e-7)
     if weights is None:
         weights = np.ones(len(codes), dtype=np.float64)
     if max_features is None:
@@ -239,7 +240,7 @@ def fit_reference(
             continue
         split, constants, seed = _split(
             X, rows, codes, weights, min_leaf, min_weight_leaf, features, constants, seed,
-            max_features, random_splitter, mass, weight,
+            max_features, random_splitter, mass, weight, tolerance,
         )
         if split is None:
             continue

@@ -10,11 +10,12 @@ import pytest
 import scipy.sparse as sp
 import sklearn
 from sklearn.datasets import load_breast_cancer, load_digits
+from sklearn.ensemble import ExtraTreesClassifier as SkExtraTreesClassifier
 from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
 from sklearn.exceptions import DataConversionWarning
 
 from mlxlearn import config_context, get_last_backend_event
-from mlxlearn.ensemble import RandomForestClassifier
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from mlxlearn.exceptions import UnsupportedInputError
 
 SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
@@ -269,6 +270,47 @@ def test_uniform_weights_preserve_node_arithmetic(criterion, weight):
     )
     _assert_same_trees_bitwise(model, ref)
     np.testing.assert_array_equal(model.predict_proba(X), ref.predict_proba(X))
+
+
+@pytest.mark.parametrize(
+    "estimator, reference",
+    [(RandomForestClassifier, SkRandomForestClassifier), (ExtraTreesClassifier, SkExtraTreesClassifier)],
+)
+@pytest.mark.parametrize("bootstrap", [False, True])
+def test_min_weight_fraction_uses_numpy_sum(estimator, reference, bootstrap):
+    # Linear summation admits a forbidden split for twelve 0.1 weights and
+    # rejects a valid split for the balanced draw. Both are one ulp from half.
+    y = (np.arange(12) >= 6).astype(int)
+    X = y[:, None].astype(np.float32)
+    weights = None if bootstrap else np.full(len(y), 0.1)
+    params = {
+        "n_estimators": 1,
+        "bootstrap": bootstrap,
+        "class_weight": "balanced_subsample" if bootstrap else None,
+        "min_weight_fraction_leaf": 0.5,
+        "random_state": 21,
+    }
+    with config_context(device="cpu"):
+        model = estimator(**params).fit(X, y, sample_weight=weights)
+    ref = reference(**params).fit(X, y, sample_weight=weights)
+    _assert_same_trees_bitwise(model, ref)
+    np.testing.assert_array_equal(model.predict(X), ref.predict(X))
+
+
+def test_min_weight_fraction_matches_numpy_reduction_buffer():
+    # Ten active weights lie in the first NumPy buffer and two in the next.
+    # NumPy < 2.3 sums the two buffers separately and gets a smaller total.
+    rows = [491, 2242, 2543, 2919, 3103, 3440, 3616, 4820, 7179, 7579, 8193, 8196]
+    X = np.zeros((8200, 1), dtype=np.float32)
+    X[rows[6:], 0] = 1
+    y = X[:, 0].astype(int)
+    weights = np.zeros(len(y))
+    weights[rows] = 0.1
+    options = {"n_estimators": 1, "bootstrap": False, "min_weight_fraction_leaf": 0.5, "random_state": 21}
+    with config_context(device="cpu"):
+        model = RandomForestClassifier(**options).fit(X, y, sample_weight=weights)
+    ref = SkRandomForestClassifier(**options).fit(X, y, sample_weight=weights)
+    _assert_same_trees_bitwise(model, ref)
 
 
 def test_workspaces_reused_across_integer_and_fractional_trees():

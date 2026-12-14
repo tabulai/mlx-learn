@@ -1,22 +1,28 @@
-"""ExtraTreesClassifier when the native forest extension is absent."""
+"""Forest classifiers when the native forest extension is absent."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 from sklearn.ensemble import ExtraTreesClassifier as SkExtraTreesClassifier
+from sklearn.ensemble import RandomForestClassifier as SkRandomForestClassifier
 
 from mlxlearn import config_context, get_last_backend_event
-from mlxlearn.ensemble import ExtraTreesClassifier, _forest
+from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, _forest
 
 
-def test_portable_extra_trees_near_constant_feature(monkeypatch):
+@pytest.mark.parametrize(
+    "classifier, stock",
+    [(ExtraTreesClassifier, SkExtraTreesClassifier), (RandomForestClassifier, SkRandomForestClassifier)],
+    ids=["extra-trees", "random-forest"],
+)
+def test_portable_forest_near_constant_feature(monkeypatch, classifier, stock):
     monkeypatch.setattr(_forest, "_cpu_native", None)
     X = np.array([[0.0], [1e-9]], dtype=np.float32)
-    params = {"n_estimators": 1, "random_state": 42}
-    ref = SkExtraTreesClassifier(**params).fit(X, [0, 1])
+    params = {"n_estimators": 1, "random_state": 42, "bootstrap": False}
+    ref = stock(**params).fit(X, [0, 1])
     with config_context(device="cpu"):
-        model = ExtraTreesClassifier(**params).fit(X, [0, 1])
+        model = classifier(**params).fit(X, [0, 1])
     np.testing.assert_array_equal(
         model.estimators_[0].tree_.threshold, ref.estimators_[0].tree_.threshold
     )

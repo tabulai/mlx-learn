@@ -56,6 +56,8 @@ _INTEGER_SCALED_LIMIT = 1 << 24
 # it for trees with fractional weights, 1 for every tree, -1 never.
 # Tests force 1 to check it against integer-weight fits too.
 _FAITHFUL_ORDER = 0
+# Older NumPy reductions split even contiguous weight arrays into buffers.
+_BUFFERED_WEIGHT_SUM = tuple(int(p) for p in np.__version__.split(".")[:2]) < (2, 3)
 
 
 def _load_cpu_native():
@@ -684,6 +686,7 @@ class _TreeBatch:
     weights: _FitWeights
     n_threads: int
     single_tree: bool
+    weight_sum_buffer: int
 
     def native_args(self, forest):
         """Common positional arguments for the dense and general native builders."""
@@ -1082,6 +1085,7 @@ class _ForestClassifier(BackendMixin):
                 min_w_leaf,
                 max_features=batch.max_features,
                 random_splitter=self._random_splitter,
+                legacy_zero_tolerance=_LEGACY_ZERO_TOLERANCE,
             )
             packed = np.array(nodes, dtype=NODE_DTYPE).tobytes()
             raw_counts = np.asarray(counts, dtype=np.float64).tobytes()
@@ -1114,6 +1118,7 @@ class _ForestClassifier(BackendMixin):
             self._random_splitter,
             _LEGACY_ZERO_TOLERANCE,
             batch.single_tree,
+            batch.weight_sum_buffer,
         )
         return (packed, counts, depths, [True] * len(packed)), missing
 
@@ -1139,7 +1144,7 @@ class _ForestClassifier(BackendMixin):
 
         if _cpu_native is None:
             return _FitResult(self._fit_portable(X, codes, batch), "cpu", "numpy", reason)
-        result = _cpu_native.fit_forest(*args, _FAITHFUL_ORDER, *flags)
+        result = _cpu_native.fit_forest(*args, _FAITHFUL_ORDER, *flags, batch.weight_sum_buffer)
         if result is None:
             # ExtraTrees can decline non-byte features. Only the general
             # random splitter can continue training from these seeds.
@@ -1292,6 +1297,12 @@ class _ForestClassifier(BackendMixin):
             if self.warm_start and n_existing > 0:
                 rng.randint(_MAX_INT, size=n_existing)
             tree_seeds = np.ascontiguousarray(rng.randint(_MAX_INT, size=n_more), dtype=np.int32)
+            weight_sum_buffer = 0
+            if (
+                _BUFFERED_WEIGHT_SUM and self.min_weight_fraction_leaf
+                and (weights.sample_weight is not None or weights.balanced_subsample)
+            ):
+                weight_sum_buffer = np.getbufsize()
             batch = _TreeBatch(
                 seeds=tree_seeds,
                 max_depth=depth,
@@ -1301,6 +1312,7 @@ class _ForestClassifier(BackendMixin):
                 weights=weights,
                 n_threads=n_threads,
                 single_tree=single_tree,
+                weight_sum_buffer=weight_sum_buffer,
             )
             result = self._train_batch(
                 X, codes, batch, device=device, general=general, missing_seen=missing_seen
