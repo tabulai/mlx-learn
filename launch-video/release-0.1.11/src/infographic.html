@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mlx-learn 0.1.11</title>
+<!--
+  Release infographic, 1920x1080. Render with render.sh in this folder.
+  Source: the published PyPI wheel (mlx_learn-0.1.11-cp313-cp313-macosx_11_0_arm64.whl),
+  benchmarked in a clean venv on 2026-12-14:
+    benchmarks/results/forest-mnist-pypi-0.1.11-m4-max-2026-12-14/mnist-pypi-0.1.11.json
+    (scripts: benchmarks/experiments/forest-mnist-pypi-0.1.11-2026-12-14/)
+  Apple M4 Max, 16 cores, macOS 26.6.2, Python 3.13.3, MLX 0.32.2, NumPy 2.5.2,
+  scikit-learn 1.9.0 with n_jobs=-1. Full MNIST, 60,000 x 784 train, 10,000 test, float32.
+  100 trees, max_depth=None, random_state=42. Two warm-up pairs, then 24 timed fit pairs
+  per classifier in alternating order. Speedup = ratio of median fit times.
+    RandomForestClassifier (bootstrap=True, route metal-forest-hist x24)
+      fit median  scikit-learn 2,325.177 ms  mlx-learn 184.530 ms  12.6006x
+      warm predict, 10,000 rows, median of 15: mlx-learn 3.813 ms (scikit-learn 26.95 ms)
+      nodes matched 997,878 / 997,878
+    ExtraTreesClassifier (bootstrap=False, route metal-forest-random x24)
+      fit median  scikit-learn 1,335.505 ms  mlx-learn 130.634 ms  10.2232x
+      warm predict, 10,000 rows, median of 15: mlx-learn 4.091 ms (scikit-learn 39.90 ms)
+      nodes matched 2,050,662 / 2,050,662
+  Nodes in both forests: 997,878 + 2,050,662 = 3,048,540.
+  predict and predict_proba checked with np.testing.assert_array_equal (exact) on all
+  10,000 test images for both classifiers.
+-->
+<style>
+:root{
+  --paper:#f6f4ee; --ink:#0b0b0b; --ink2:#52514e; --ink3:#6b6964;
+  --hair:#d6d3c9; --axis:#b9b6ac;
+  --accent:#2a78d6; --ref:#8a8983;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden;background:var(--paper)}
+body{font-family:var(--sans);color:var(--ink);-webkit-font-smoothing:antialiased;position:relative;font-variant-numeric:tabular-nums}
+.wrap{position:absolute;left:96px;right:96px;top:0;bottom:0}
+.label{font-size:17px;letter-spacing:.14em;text-transform:uppercase;font-weight:650;color:var(--ink2);white-space:nowrap}
+code{font-family:var(--mono);font-size:.9em}
+
+/* masthead */
+#mast{position:absolute;left:0;right:0;top:56px;display:flex;align-items:baseline;justify-content:space-between}
+#mast .name{font-size:40px;font-weight:800;letter-spacing:-.025em}
+#mast .name span{font-weight:500;color:var(--ink2);margin-left:14px;letter-spacing:-.01em}
+#mast .what{font-size:22px;color:var(--ink2)}
+#rule{position:absolute;left:0;right:0;top:124px;height:3px;background:var(--ink)}
+
+/* left column */
+#left{position:absolute;left:0;top:160px;width:580px;bottom:118px;display:flex;flex-direction:column}
+.kicker{display:flex;align-items:center;gap:12px}
+.kicker i{display:block;width:12px;height:12px;background:var(--accent)}
+#head{margin-top:26px;font-size:80px;line-height:.98;font-weight:800;letter-spacing:-.04em}
+#sub{margin-top:26px;font-size:26px;line-height:1.4;color:var(--ink2);text-wrap:balance}
+#stats{margin-top:auto}
+.stat + .stat{margin-top:28px;padding-top:26px;border-top:1px solid var(--hair)}
+.stat .n{font-size:52px;font-weight:800;letter-spacing:-.035em;line-height:1;white-space:nowrap}
+.stat .n small{font-size:.5em;font-weight:600;letter-spacing:-.01em;margin-left:.12em}
+.stat .c{margin-top:12px;font-size:21px;line-height:1.4;color:var(--ink2);text-wrap:balance}
+
+/* chart */
+#chart{position:absolute;left:680px;right:0;top:160px}
+#chart .head{display:flex;justify-content:space-between;align-items:baseline;padding-bottom:14px;border-bottom:1px solid var(--hair)}
+#chart .aside{font-size:19px;color:var(--ink3)}
+#plot{position:relative}
+.cls{position:absolute;left:0;right:0}
+.cls .nm{position:absolute;left:0;bottom:0;font-size:28px;font-weight:700;letter-spacing:-.015em;white-space:nowrap}
+.cls .x{position:absolute;right:0;bottom:-10px;font-size:76px;font-weight:800;letter-spacing:-.04em;line-height:1;white-space:nowrap}
+.cls .x small{font-size:.55em;margin-left:.02em}
+.lane{position:absolute;left:0;right:0}
+.lane .who{position:absolute;left:0;font-size:20px;color:var(--ink2);transform:translateY(-50%);white-space:nowrap}
+.lane .bar{position:absolute;border-radius:0 4px 4px 0}
+.lane .bar.sk{background:var(--ref)}
+.lane .bar.us{background:var(--accent)}
+.lane .v{position:absolute;font-size:22px;font-weight:600;transform:translateY(-50%);white-space:nowrap;background:var(--paper);padding:2px 8px;line-height:1.2}
+.lane .v.us{font-weight:750}
+.lane .v small{font-size:.82em;font-weight:500;color:var(--ink3);margin-left:.22em}
+.gl{position:absolute;width:1px;background:var(--hair)}
+.gl.zero{background:var(--axis)}
+#ax{position:absolute;height:30px;border-top:1px solid var(--axis)}
+#ax span{position:absolute;top:0;font-size:17px;color:var(--ink3);padding-top:8px;transform:translateX(-50%);white-space:nowrap}
+#ax span::before{content:"";position:absolute;left:50%;top:0;width:1px;height:6px;background:var(--axis)}
+
+/* prediction strip */
+#pred{position:absolute;left:680px;right:0;bottom:118px;display:grid;grid-template-columns:2fr 1fr;column-gap:40px}
+#pred .row{margin-top:18px;padding-top:24px;border-top:1px solid var(--hair);display:grid;grid-template-columns:1fr;gap:40px}
+#pred .row.two{grid-template-columns:1fr 1fr}
+#pred .row .stat + .stat{margin-top:0;padding-top:0;border-top:0}
+
+/* footer */
+#foot{position:absolute;left:0;right:0;bottom:44px;padding-top:18px;border-top:1px solid var(--hair);display:flex;justify-content:space-between;align-items:baseline;gap:40px}
+#foot .how{font-size:18px;color:var(--ink3);line-height:1.35;white-space:nowrap}
+#foot .get{display:flex;align-items:baseline;gap:30px;white-space:nowrap}
+#foot code{font-family:var(--mono);font-size:21px;color:var(--ink)}
+#foot .repo{font-size:21px;color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div id="mast">
+    <div class="name">mlx-learn<span>0.1.11</span></div>
+    <div class="what">Classical machine learning for Apple silicon</div>
+  </div>
+  <div id="rule"></div>
+
+  <div id="left">
+    <div class="kicker"><i></i><span class="label">New in 0.1.11 · Forests</span></div>
+    <div id="head">RandomForest<br>and ExtraTrees</div>
+    <p id="sub">Two scikit-learn-compatible forest classifiers, with Metal acceleration for eligible fits and support for sparse data, missing values and multi-output targets.</p>
+    <div id="stats">
+      <div class="stat">
+        <div class="n">3,048,540 nodes</div>
+        <p class="c">matched scikit-learn node for node in the two 100-tree forests.</p>
+      </div>
+      <div class="stat">
+        <div class="n">10,000 of 10,000</div>
+        <p class="c">MNIST test images got identical predictions and probabilities from each forest.</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="chart">
+    <div class="head">
+      <span class="label">Median fit time · full MNIST · 100 trees, unlimited depth</span>
+      <span class="aside">24 alternating fit pairs each</span>
+    </div>
+    <div id="plot"></div>
+  </div>
+
+  <div id="pred">
+    <div>
+      <span class="label">Warm prediction · all 10,000 test images</span>
+      <div class="row two">
+        <div class="stat">
+          <div class="n">3.81<small>ms</small></div>
+          <p class="c">RandomForestClassifier</p>
+        </div>
+        <div class="stat">
+          <div class="n">4.09<small>ms</small></div>
+          <p class="c">ExtraTreesClassifier</p>
+        </div>
+      </div>
+    </div>
+    <div>
+      <span class="label">Apple silicon wheels</span>
+      <div class="row">
+        <div class="stat">
+          <div class="n">3.10–3.13</div>
+          <p class="c">Python versions on PyPI</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="foot">
+    <div class="how">Apple M4 Max · published 0.1.11 wheel on Python 3.13 · MLX 0.32.2 · scikit-learn 1.9.0 on all 16 cores</div>
+    <div class="get"><code>pip install mlx-learn==0.1.11</code><span class="repo">github.com/tabulai/mlx-learn</span></div>
+  </div>
+
+</div>
+<script>
+// [classifier, speedup, scikit-learn median ms, mlx-learn median ms]
+const forests = [
+  ['RandomForestClassifier', '12.60', 2325.18, 184.53],
+  ['ExtraTreesClassifier',   '10.22', 1335.51, 130.63],
+];
+const fmt = ms => ms.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const W = document.getElementById('chart').clientWidth;
+const x0 = 150, x1 = W - 170;               // bar track: 0 .. 2.5 s
+const MAX = 2500;
+const X = ms => x0 + ms / MAX * (x1 - x0);
+const NAME = 84, BAR = 42, GAP = 10, GROUP = 44, TOP = 0;
+let y = TOP, html = '', spans = [];
+forests.forEach(([nm, sp, sk, us], g) => {
+  if (g) y += GROUP;
+  html += `<div class="cls" style="top:${y}px;height:${NAME}px">
+    <div class="nm">${nm}</div>
+    <div class="x">${sp}<small>×</small></div>
+  </div>`;
+  y += NAME + 18;
+  const start = y;
+  [['scikit-learn', 'sk', sk], ['mlx-learn', 'us', us]].forEach(([who, c, ms], i) => {
+    if (i) y += GAP;
+    const mid = y + BAR / 2;
+    html += `<div class="lane" style="top:${mid}px">
+      <div class="who">${who}</div>
+      <div class="bar ${c}" style="left:${x0}px;width:${X(ms) - x0}px;top:${-BAR / 2}px;height:${BAR}px"></div>
+      <div class="v ${c}" style="left:${X(ms) + 6}px">${fmt(ms)}<small>ms</small></div>
+    </div>`;
+    y += BAR;
+  });
+  spans.push([start - 8, y + 8]);
+});
+const ticks = [[0, '0'], [500, '0.5 s'], [1000, '1 s'], [1500, '1.5 s'], [2000, '2 s'], [2500, '2.5 s']];
+let grid = '';
+spans.forEach(([a, b]) => ticks.forEach(([ms]) => {
+  grid += `<div class="gl${ms ? '' : ' zero'}" style="left:${X(ms)}px;top:${a}px;height:${b - a}px"></div>`;
+}));
+const bottom = y + 22;
+html = grid + html;
+html += `<div id="ax" style="top:${bottom}px;left:${x0 - 20}px;width:${x1 - x0 + 40}px">${ticks.map(([ms, t]) => `<span style="left:${X(ms) - x0 + 20}px">${t}</span>`).join('')}</div>`;
+document.getElementById('plot').innerHTML = html;
+document.getElementById('plot').style.marginTop = '26px';
+</script>
+</body>
+</html>
