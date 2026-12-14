@@ -51,7 +51,8 @@ jobs:
               assert cpu in wheel.namelist(), cpu
               for module in ("_solvers/_smo_native", "_solvers/_smo_block_native",
                              "_kernels/_svc_cpu_native", "_kernels/_radius_cpu_native", "_kernels/_ridge_cpu_native",
-                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query"):
+                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query",
+                             "_kernels/_forest_cpu_native", "_kernels/_forest_metal"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           PY
@@ -77,8 +78,10 @@ jobs:
           import mlxlearn
           from mlxlearn._solvers import _metal_loop, _smo_native, _smo_block_native
           from mlxlearn._kernels import _neighbors_cpu_native, _radius_cpu_native, _ridge_cpu_native, _svc_cpu_native
+          from mlxlearn._kernels import _forest_cpu_native, _forest_metal
           from mlxlearn.cluster import EMeans, KMeans, OMeans
           from mlxlearn.decomposition import PCA
+          from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
           from mlxlearn.tree import DecisionTreeClassifier
 
           version = re.search(r'^version = "([^"]+)"', pathlib.Path("pyproject.toml").read_text(), re.M).group(1)
@@ -118,6 +121,12 @@ jobs:
               assert tree.execution_backend_ == "cpu" and tree.get_n_leaves() == 2
               np.testing.assert_array_equal(tree.predict(queries), [0, 1])
               np.testing.assert_array_equal(tree.predict_proba(queries), [[1, 0], [0, 1]])
+              pixels = np.repeat(np.array([[0], [1]], dtype=np.float32), 64, axis=0)
+              labels = pixels[:, 0].astype(int)
+              for estimator in (RandomForestClassifier, ExtraTreesClassifier):
+                  forest = estimator(n_estimators=4, bootstrap=False, random_state=0).fit(pixels, labels)
+                  assert mlxlearn.get_last_backend_event().extra["solver"] in ("quantile-native", "random-byte-native")
+                  np.testing.assert_array_equal(forest.predict(pixels), labels)
               classifier = sklearn.neighbors.RadiusNeighborsClassifier(radius=0.5).fit(points, [0, 0, 1, 1])
               regressor = sklearn.neighbors.RadiusNeighborsRegressor(radius=0.5).fit(points, [0, 2, 4, 6])
               np.testing.assert_array_equal(classifier.predict(queries), [0, 1])

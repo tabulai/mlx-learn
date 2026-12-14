@@ -33,10 +33,46 @@ void parallel_trees(int trees, int workers, double estimated_ns, Train train) {
 // fits of fit_forest.
 // ---------------------------------------------------------------------------
 
+// sklearn sets the absolute minimum leaf mass with np.sum on the full
+// float64 weight array, including zeroes. Match NumPy's contiguous pairwise
+// reduction (loops_utils.h.src). The splitter itself still sums in row order.
+double pairwise_weight_sum(const double* w, int n) noexcept {
+    if (n > 128) {
+        const int mid = (n / 2) & ~7;
+        return pairwise_weight_sum(w, mid) + pairwise_weight_sum(w + mid, n - mid);
+    }
+    int i = 0;
+    double total = 0.;
+    if (n >= 8) {
+        double lane[8];
+        std::copy_n(w, 8, lane);
+        for (i = 8; i <= n - 8; i += 8)
+            for (int j = 0; j < 8; ++j) lane[j] += w[i + j];
+        total = ((lane[0] + lane[1]) + (lane[2] + lane[3])) +
+                ((lane[4] + lane[5]) + (lane[6] + lane[7]));
+    }
+    for (; i < n; ++i) total += w[i];
+    return total;
+}
+
+double weight_sum(const double* weights, int n, int buffer_size) noexcept {
+    if (buffer_size <= 0 || n <= buffer_size) return pairwise_weight_sum(weights, n);
+    // NumPy before 2.3 reduces one buffer at a time, then sums those totals.
+    double total = 0.;
+    while (n > 0) {
+        const int count = std::min(n, buffer_size);
+        total += pairwise_weight_sum(weights, count);
+        weights += count;
+        n -= count;
+    }
+    return total;
+}
+
 struct GeneralFit {
     general::Params params;
     // The absolute minimum leaf weight depends on each tree's sample.
     double min_weight_fraction_leaf = 0.;
+    int weight_sum_buffer = 0;
     bool seed_is_splitter = false;
 };
 
@@ -63,18 +99,21 @@ void run_general_trees(const general::Dataset& ds, const general::Criterion& cri
         }
     }
 
+    // Only scaled or class-balanced draws can change the total between trees.
+    const double fraction = gf.min_weight_fraction_leaf;
+    const bool sum_draws = fraction > 0. && wp.bootstrap && (wp.scaled || wp.balanced_subsample);
+    double total = wp.bootstrap ? wp.n_boot : wp.n;
+    if (fraction > 0. && !wp.bootstrap && wp.sw) total = weight_sum(wp.sw, wp.n, gf.weight_sum_buffer);
+
     trees.resize(std::size_t(n_estimators));
     const double est_ns = double(n_estimators) * double(ds.n) * double(gf.params.max_features) * 40.;
     parallel_trees<general::Workspace>(n_estimators, workers, est_ns, [&](auto& ws, std::size_t ti) {
         const std::uint32_t tseed = std::uint32_t(seed_ptr[ti]);
-        double total = ds.n;
-        if (ds.grouped_rows.empty()) {
-            general::tree_weights(ds, wp, tseed, ws);
-            total = 0.;
-            for (double w : ws.weights) total += w;
-        }
+        if (ds.grouped_rows.empty()) general::tree_weights(ds, wp, tseed, ws);
         auto params = gf.params;
-        params.min_weight_leaf = gf.min_weight_fraction_leaf * total;
+        const double leaf_weight_total = sum_draws
+            ? weight_sum(ws.weights.data(), wp.n, gf.weight_sum_buffer) : total;
+        params.min_weight_leaf = fraction * leaf_weight_total;
         general::Builder builder(ds, crit, params, ws, xlogx.empty() ? nullptr : xlogx.data(), xlogx.size());
         const unsigned seed = gf.seed_is_splitter ? tseed : derive_splitter_seed(tseed);
         builder.build(ws.weights.data(), seed, trees[ti]);
@@ -99,7 +138,8 @@ inline general::Criterion general_criterion(const general::Dataset& ds) {
 void fit_float_weight_forest(const float* x, int n, int d, const Index* y, int classes,
                              const ForestParams& bp, double min_weight_fraction_leaf, const std::int32_t* seed_ptr,
                              int n_estimators, const double* cdf, const double* sw, int workers, int faithful, bool scaled,
-                             bool legacy_splitter, bool legacy_zero_tolerance, std::vector<BuiltTree>& out) {
+                             bool legacy_splitter, bool legacy_zero_tolerance, int weight_sum_buffer,
+                             std::vector<BuiltTree>& out) {
     // The specialized engines reject nonfinite coordinates; the caller routes
     // NaN to fit_forest_general on that error.
     const int row_tiles = (n + 255) / 256;
@@ -145,6 +185,7 @@ void fit_float_weight_forest(const float* x, int n, int d, const Index* y, int c
     gf.params.faithful = faithful;
     gf.params.legacy_splitter = legacy_splitter;
     gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
+    gf.weight_sum_buffer = weight_sum_buffer;
 
     std::vector<general::GenTree> trees;
     run_general_trees(ds, crit, wp, gf, seed_ptr, n_estimators, workers, trees);
@@ -351,13 +392,14 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     int bootstrap, n_samples_bootstrap, balanced_subsample, n_threads;
     int faithful = 0, draw_by_weight = 1, random_splitter = 0, legacy_zero_tolerance = 0;
 
-    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|ippp",
+    int weight_sum_buffer = 0;
+    if (!PyArg_ParseTuple(args, "OOiiiiiiddpiOOpi|ipppi",
                           &x_obj, &y_obj, &classes, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease,
                           &bootstrap, &n_samples_bootstrap,
                           &seeds_obj, &sw_obj, &balanced_subsample, &n_threads, &faithful, &draw_by_weight,
-                          &random_splitter, &legacy_zero_tolerance)) {
+                          &random_splitter, &legacy_zero_tolerance, &weight_sum_buffer)) {
         return nullptr;
     }
 
@@ -424,7 +466,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
             fit_float_weight_forest(x.data<const float>(), n, d, y_ptr, classes, base_params,
                                     min_weight_fraction_leaf, seed_ptr, n_estimators, weights.cdf_ptr(),
                                     sw_ptr, workers, faithful, weights.scaled, !draw_by_weight,
-                                    legacy_zero_tolerance, trees);
+                                    legacy_zero_tolerance, weight_sum_buffer, trees);
         } else {
             declined = !fit_dense_trees(x.data<const float>(), n, d, y_ptr, classes, base_params,
                                         weights, min_weight_fraction_leaf, seed_ptr, workers,
@@ -454,13 +496,14 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     int legacy_splitter = 0, scaled_f32 = 0;
     int faithful = 0, draw_by_weight = 1;
     int random_splitter = 0, legacy_zero_tolerance = 0, seed_is_splitter = 0;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pippppp", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    int weight_sum_buffer = 0;
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pipppppi", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
                           &n_threads, &legacy_splitter, &faithful, &draw_by_weight, &scaled_f32,
-                          &random_splitter, &legacy_zero_tolerance, &seed_is_splitter)) {
+                          &random_splitter, &legacy_zero_tolerance, &seed_is_splitter, &weight_sum_buffer)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -590,6 +633,7 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
         gf.params.faithful = faithful;
         gf.min_weight_fraction_leaf = min_weight_fraction_leaf;
         gf.seed_is_splitter = seed_is_splitter != 0;
+        gf.weight_sum_buffer = weight_sum_buffer;
         run_general_trees(ds, crit, wp, gf, seeds.data<const std::int32_t>(), n_estimators, workers, trees);
     } catch (...) {
         error = std::current_exception();

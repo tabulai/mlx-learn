@@ -71,8 +71,8 @@ The latest release benchmarks use MLX 0.32.4.
 | `linear_model.Lasso`, `linear_model.ElasticNet` | 0.1.9 | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
 | `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
-| `ensemble.RandomForestClassifier` | unreleased | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
-| `ensemble.ExtraTreesClassifier` | unreleased | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.RandomForestClassifier` | 0.1.11 | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesClassifier` | 0.1.11 | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at

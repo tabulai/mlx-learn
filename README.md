@@ -38,7 +38,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 ## Status
 
-**`0.1.10` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
+**`0.1.11` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
 
 | Estimator | Status |
 |---|---|
@@ -53,8 +53,8 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | 0.1.9, dense CPU and Metal fits with dual-gap checks |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
-| `mlxlearn.ensemble.RandomForestClassifier` | unreleased; exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
-| `mlxlearn.ensemble.ExtraTreesClassifier` | unreleased, randomized thresholds with multithreaded CPU and hybrid Metal training |
+| `mlxlearn.ensemble.RandomForestClassifier` | 0.1.11, exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
+| `mlxlearn.ensemble.ExtraTreesClassifier` | 0.1.11, randomized thresholds with multithreaded CPU and hybrid Metal training |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
@@ -626,7 +626,7 @@ CI tests only valid pairs — see [`docs/support_matrix.md`](docs/support_matrix
 pip install mlx-learn
 ```
 
-Version `0.1.10` provides Apple silicon wheels for Python 3.10–3.13 with Metal
+Version `0.1.11` provides Apple silicon wheels for Python 3.10–3.13 with Metal
 and C++ CPU extensions. Source builds can also include these optional extensions.
 The KNN CPU extension handles small workloads and is compiled at build time;
 fitting or querying never invokes the C++ compiler. A compatible wheel includes
