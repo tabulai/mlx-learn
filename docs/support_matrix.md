@@ -73,6 +73,8 @@ The latest release benchmarks use MLX 0.32.4.
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 | `ensemble.RandomForestClassifier` | 0.1.11 | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
 | `ensemble.ExtraTreesClassifier` | 0.1.11 | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.RandomForestRegressor` | unreleased | exact CART forests with `squared_error`; missing values; sparse input; multi-output targets; CPU training and prediction | other criteria, `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesRegressor` | unreleased | randomized splits with `squared_error`, same inputs as the random forest regressor | other criteria, `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -233,13 +235,57 @@ order, outputs, classes, sample count, bootstrap size and draw weights.
 A failed fit preserves the previous fitted model. Setting `n_jobs=0` raises
 `ValueError`.
 
+#### Forest regressors
+
+`RandomForestRegressor` and `ExtraTreesRegressor` are available directly from
+`mlxlearn.ensemble`. They train with `criterion="squared_error"` on dense input
+with NaN, finite SciPy sparse input and single- or multi-output float targets.
+Sample weights, bootstrap sampling with `max_samples`, sample and weight
+limits, `min_impurity_decrease`, `ccp_alpha`, `oob_score` (R² or a callable)
+and `warm_start` work as for the classifiers. `absolute_error`, `poisson`,
+`max_leaf_nodes` and `monotonic_cst` raise `UnsupportedParameterError`.
+scikit-learn 1.9 maps the deprecated `friedman_mse` to `squared_error`; on 1.7
+and 1.8, where it is a separate criterion, it is unsupported.
+
+Every tree matches the installed scikit-learn node for node: structure,
+thresholds, impurities, node weights and node means are equal bit for bit.
+A regression tree sums `sample_weight * y`, which rounds for almost every
+target, so scikit-learn's splits and leaf means depend on the order in which it
+visits samples. The native builder keeps that order, including scikit-learn's
+sort for tied feature values, its in-place partitions and its forward-or-backward
+update of the left child's sums, and reproduces the fused multiply-adds of its
+compiled criterion. As for the classifiers, fits with missing values follow the
+corrected partition from 1.8 and can differ from scikit-learn 1.7.
+
+| Regressor fit | Engine |
+|---|---|
+| Every supported input | Multithreaded native CPU splitter, one thread per tree. Explicit `device="gpu"` raises `UnsupportedInputError`. |
+
+`predict` returns the mean of the trees' leaf values, summed in tree order and
+then divided by the number of trees. This equals scikit-learn's result bit for
+bit when scikit-learn uses one job; with more jobs scikit-learn adds the trees
+in whatever order its threads finish. Queries run on the CPU for every device
+setting, with the same breadth-first and preorder plans as the classifiers.
+Out-of-bag predictions, `apply`, `decision_path`, `feature_importances_` and
+`estimators_samples_` are supported. So is `sklearn.inspection.partial_dependence`,
+including its recursion method, which scikit-learn offers for the random forest
+and for single trees but not for extra-trees forests. Member trees are
+`DecisionTreeRegressor` or `ExtraTreeRegressor` instances that share the
+forest's packed storage. Training needs the native CPU extension; a fitted
+forest still predicts without it.
+
+Two differences from scikit-learn remain, both shared with the classifiers.
+Sample weights that sum to zero raise `ValueError`, where scikit-learn before
+1.9 fits a degenerate forest. With more than one job, scikit-learn's own
+`predict` can differ from its one-job result in the last bits; mlx-learn
+always returns the one-job result.
+
 ### Not shipped, and why
 
 | | |
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
 | `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
-| `RandomForestRegressor`, `ExtraTreesRegressor` | Out of scope. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
 
 ## Array boundary

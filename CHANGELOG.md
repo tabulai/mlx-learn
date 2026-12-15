@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mlxlearn.ensemble.RandomForestRegressor` and
+  `mlxlearn.ensemble.ExtraTreesRegressor` train squared-error forests on dense
+  input with missing values, SciPy sparse input and single- or multi-output
+  targets. Sample weights, bootstrap options, out-of-bag scoring, pruning
+  and warm starts are shared with the classifiers. Every tree matches the
+  installed scikit-learn (1.7, 1.8 or 1.9) bit for bit, including impurities
+  and node means: the native builder keeps scikit-learn's sample order, so
+  each sum of `sample_weight * y` rounds the same way. Fits with missing
+  values follow the corrected partition from 1.8 and can differ from
+  scikit-learn 1.7, as for the classifiers. `predict` equals scikit-learn's
+  result at one job. Training and prediction run on the CPU.
+  Other criteria, `max_leaf_nodes` and `monotonic_cst` are unsupported.
+  With 100 trees on an M4 Max and 20,000 to 100,000 rows, the random forest
+  fit 1.02× to 2.28× as fast as scikit-learn 1.9.1 on all 16 cores and extra
+  trees 1.05× to 1.55×; both were about 7× as fast on the 342-row diabetes
+  data. Heavily tied and sparse features are the cases near 1×.
+  [Support matrix](docs/support_matrix.md#forest-regressors) ·
+  [benchmarks](README.md#forest-regression)
+
+### Changed
+
+- The forest classifiers and regressors share one base class for training,
+  warm starts, query plans and tree inspection. Classifier results are unchanged.
+- ExtraTrees fits that keep scikit-learn's sample order (fractional weights,
+  and every regression fit) partition each random candidate on a gathered copy
+  of the feature values instead of reading them through the row index again.
+
 ## [0.1.11] — 2026-12-14
 
 ### Added

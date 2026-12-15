@@ -1,0 +1,400 @@
+{
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.11"
+  },
+  "n_estimators": 100,
+  "seed": 42,
+  "repeats": 3,
+  "cases": [
+    {
+      "estimator": "random-forest",
+      "case": "continuous",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2528482,
+      "fit_ms": {
+        "mlx": 603.427584,
+        "sk-all": 1156.710667,
+        "sk-1": 10772.163104
+      },
+      "predict_ms": {
+        "mlx": 12.514792,
+        "sk-all": 26.398791
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "continuous-wide",
+      "train_shape": [
+        20000,
+        64
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2528484,
+      "fit_ms": {
+        "mlx": 2238.09875,
+        "sk-all": 4141.849708,
+        "sk-1": 41280.796916499996
+      },
+      "predict_ms": {
+        "mlx": 10.2105,
+        "sk-all": 23.150875
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "depth-8",
+      "train_shape": [
+        100000,
+        16
+      ],
+      "max_depth": 8,
+      "n_estimators": 100,
+      "nodes": 51100,
+      "fit_ms": {
+        "mlx": 1641.284584,
+        "sk-all": 3748.419208,
+        "sk-1": 42923.500875
+      },
+      "predict_ms": {
+        "mlx": 1.606541,
+        "sk-all": 13.85225
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "max_depth": 10,
+      "n_estimators": 100,
+      "nodes": 204696,
+      "fit_ms": {
+        "mlx": 3019.344666,
+        "sk-all": 3071.287041,
+        "sk-1": 36753.312458
+      },
+      "predict_ms": {
+        "mlx": 2.554,
+        "sk-all": 28.932209
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "integer-target",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2298686,
+      "fit_ms": {
+        "mlx": 534.778166,
+        "sk-all": 955.373375,
+        "sk-1": 10670.261312999999
+      },
+      "predict_ms": {
+        "mlx": 11.027875,
+        "sk-all": 27.224625
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "missing",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2528484,
+      "fit_ms": {
+        "mlx": 747.30175,
+        "sk-all": 1102.3505,
+        "sk-1": 11700.048541
+      },
+      "predict_ms": {
+        "mlx": 11.081042,
+        "sk-all": 15.7785
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "sparse",
+      "train_shape": [
+        20000,
+        500
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2528484,
+      "fit_ms": {
+        "mlx": 6501.066792,
+        "sk-all": 6817.274125,
+        "sk-1": 69801.62677100001
+      },
+      "predict_ms": {
+        "mlx": 10.797958,
+        "sk-all": 30.450917
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "multi-output",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 2528484,
+      "fit_ms": {
+        "mlx": 563.165875,
+        "sk-all": 968.662792,
+        "sk-1": 11193.5635415
+      },
+      "predict_ms": {
+        "mlx": 9.204416,
+        "sk-all": 28.746583
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "random-forest",
+      "case": "diabetes",
+      "train_shape": [
+        342,
+        10
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 41972,
+      "fit_ms": {
+        "mlx": 5.101625,
+        "sk-all": 37.717542,
+        "sk-1": 69.46924999999999
+      },
+      "predict_ms": {
+        "mlx": 0.5995,
+        "sk-all": 13.265167
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "continuous",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 286.63225,
+        "sk-all": 444.716125,
+        "sk-1": 4202.8614995
+      },
+      "predict_ms": {
+        "mlx": 12.473792,
+        "sk-all": 27.704208
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "continuous-wide",
+      "train_shape": [
+        20000,
+        64
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 1100.30825,
+        "sk-all": 1584.498625,
+        "sk-1": 15268.007542
+      },
+      "predict_ms": {
+        "mlx": 13.08575,
+        "sk-all": 25.135833
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "depth-8",
+      "train_shape": [
+        100000,
+        16
+      ],
+      "max_depth": 8,
+      "n_estimators": 100,
+      "nodes": 50986,
+      "fit_ms": {
+        "mlx": 480.080042,
+        "sk-all": 536.027125,
+        "sk-1": 6375.007729
+      },
+      "predict_ms": {
+        "mlx": 1.589,
+        "sk-all": 14.226709
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "max_depth": 10,
+      "n_estimators": 100,
+      "nodes": 202128,
+      "fit_ms": {
+        "mlx": 1292.006667,
+        "sk-all": 1382.014167,
+        "sk-1": 16091.554542
+      },
+      "predict_ms": {
+        "mlx": 2.630084,
+        "sk-all": 13.643792
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "integer-target",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3822034,
+      "fit_ms": {
+        "mlx": 287.210083,
+        "sk-all": 427.524167,
+        "sk-1": 4169.576499999999
+      },
+      "predict_ms": {
+        "mlx": 11.874292,
+        "sk-all": 28.387958
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "missing",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 303.008541,
+        "sk-all": 444.785458,
+        "sk-1": 4690.325375
+      },
+      "predict_ms": {
+        "mlx": 13.786917,
+        "sk-all": 27.671417
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "sparse",
+      "train_shape": [
+        20000,
+        500
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 10139.341167,
+        "sk-all": 10605.695542,
+        "sk-1": 102200.878896
+      },
+      "predict_ms": {
+        "mlx": 14.724958,
+        "sk-all": 32.568125
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "multi-output",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 328.784,
+        "sk-all": 407.078,
+        "sk-1": 4571.6358335
+      },
+      "predict_ms": {
+        "mlx": 13.629042,
+        "sk-all": 30.464584
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "diabetes",
+      "train_shape": [
+        342,
+        10
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 67638,
+      "fit_ms": {
+        "mlx": 3.289666,
+        "sk-all": 22.5575,
+        "sk-1": 47.602084
+      },
+      "predict_ms": {
+        "mlx": 0.6575,
+        "sk-all": 16.321375
+      },
+      "trees_identical": true
+    }
+  ]
+}

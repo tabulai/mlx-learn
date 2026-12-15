@@ -1,4 +1,8 @@
-"""Random forest and extremely randomized tree classification for Apple Silicon CPU and Metal."""
+"""Random forests and extremely randomized trees for Apple Silicon CPU and Metal.
+
+This module holds the shared forest base class and the classifiers. The
+regressors in ``_forest_regression`` build on the same base.
+"""
 
 from __future__ import annotations
 
@@ -299,6 +303,42 @@ class _ForestTree(Tree):
         value = self.value[self.apply(X)]
         return value[:, 0, :] if self.n_outputs == 1 else value
 
+    def compute_partial_dependence(self, X, target_features, out):
+        """Add this tree's partial dependence on the grid ``X`` to ``out``.
+
+        scikit-learn's "recursion" method for single-output regression trees: a
+        split on a target feature follows the grid value, and any other split
+        visits both children, weighted by their share of the training weight.
+        """
+        value = np.ascontiguousarray(self.value[:, 0, 0], dtype=np.float64)
+        weighted = np.ascontiguousarray(self.weighted_n_node_samples, dtype=np.float64)
+        grid = np.ascontiguousarray(X, dtype=np.float32)
+        targets = np.ascontiguousarray(target_features, dtype=np.int64)
+        if _cpu_native is not None:
+            _cpu_native.tree_partial_dependence(self._packed, value, weighted, grid, targets, out)
+            return
+        nodes = self.nodes
+        left, right = nodes["left"].tolist(), nodes["right"].tolist()
+        feature, threshold = nodes["feature"].tolist(), nodes["threshold"].tolist()
+        column = {int(f): i for i, f in reversed(list(enumerate(targets.tolist())))}
+        for row in range(grid.shape[0]):
+            stack = [(0, 1.0)]
+            total = 0.0
+            while stack:
+                node, weight = stack.pop()
+                if left[node] == -1:
+                    out[row] += weight * value[node]
+                    total += weight
+                elif feature[node] in column:
+                    goes_left = grid[row, column[feature[node]]] <= threshold[node]
+                    stack.append((left[node] if goes_left else right[node], weight))
+                else:
+                    fraction = weighted[left[node]] / weighted[node]
+                    stack.append((left[node], weight * fraction))
+                    stack.append((right[node], weight * (1 - fraction)))
+            if not 0.999 < total < 1.001:
+                raise ValueError(f"Total weight should be 1.0 but was {total:.9f}")
+
 
 def _validate_query(estimator, X):
     """Validate a query like sklearn's forests: dense float32 rows may hold NaN, CSR may not."""
@@ -359,17 +399,35 @@ def _query_buffers(trees, n_outputs):
     return packed, [_plan_values(t, width) for t in trees], width, None
 
 
-def _query_plan(trees, n_features, n_outputs, n_threads, sparse=False):
+def _query_plan(trees, n_features, n_outputs, n_threads, sparse=False, regression=False):
     """Build the CPU traversal plan.
 
     Sparse queries use preorder, with the busier child following its parent.
     For dense queries the builder chooses between preorder and breadth first.
+    A regression plan stores each leaf's mean for every output.
     """
     layout = _LAYOUT_PREORDER if sparse else _LAYOUT_AUTO
-    packed, values, width, f64_flags = _query_buffers(trees, n_outputs)
     missing = [t._missing_left for t in trees]
     if all(m is None for m in missing):
         missing = None
+    if regression:
+        values = [
+            np.ascontiguousarray(t.value, dtype=np.float64).reshape(t.node_count, n_outputs)
+            for t in trees
+        ]
+        return _cpu_native.prepare_query(
+            [t._packed for t in trees],
+            values,
+            n_features,
+            n_outputs,
+            False,
+            None,
+            n_threads,
+            missing,
+            layout,
+            True,
+        )
+    packed, values, width, f64_flags = _query_buffers(trees, n_outputs)
     return _cpu_native.prepare_query(
         packed,
         values,
@@ -395,6 +453,38 @@ def _plan_values(tree, width):
     if value.shape[1] < width:
         value = np.pad(value, ((0, 0), (0, width - value.shape[1])))
     return value
+
+
+def _member_leaves(member, X):
+    """Leaf of each query row in one member tree, on the forest's native traversal.
+
+    Handles missing values, sparse rows, multi-output trees and splits learned
+    on missing values. The compiled plans are cached on the member: in its
+    ``_plans`` holder when it has one, so that a query leaves ``__dict__``
+    unchanged, and otherwise under two private keys.
+    """
+    X = _validate_query(member, X)
+    if _cpu_native is None:
+        return member.tree_.apply(X)
+    sparse = is_sparse(X)
+    holder = member.__dict__.get("_plans")
+    if holder is not None:
+        slot = "cpu_sparse" if sparse else "cpu"
+        plan = getattr(holder, slot)
+    else:
+        key = "_member_sparse_plan" if sparse else "_member_plan"
+        plan = member.__dict__.get(key)
+    if plan is None:
+        plan = _query_plan([member.tree_], member.n_features_in_, member.n_outputs_, 1, sparse)
+        if holder is not None:
+            setattr(holder, slot, plan)
+        else:
+            member.__dict__[key] = plan
+    if sparse:
+        raw = _cpu_native.predict_forest_csr(plan, *_sparse_arrays(X), X.shape[0], _LEAVES, None, 1)
+    else:
+        raw = _cpu_native.predict_forest(plan, X, _LEAVES, None, False, False, 1)
+    return np.frombuffer(raw, dtype=np.intp)
 
 
 class _ForestEstimator(DecisionTreeClassifier):
@@ -454,22 +544,7 @@ class _ForestEstimator(DecisionTreeClassifier):
         return state
 
     def _general_leaves(self, X):
-        X = _validate_query(self, X)
-        if _cpu_native is None:
-            return self.tree_.apply(X)
-        sparse = is_sparse(X)
-        key = "_member_sparse_plan" if sparse else "_member_plan"
-        plan = self.__dict__.get(key)
-        if plan is None:
-            plan = _query_plan([self.tree_], self.n_features_in_, self.n_outputs_, 1, sparse)
-            self.__dict__[key] = plan
-        if sparse:
-            raw = _cpu_native.predict_forest_csr(
-                plan, *_sparse_arrays(X), X.shape[0], _LEAVES, None, 1
-            )
-        else:
-            raw = _cpu_native.predict_forest(plan, X, _LEAVES, None, False, False, 1)
-        return np.frombuffer(raw, dtype=np.intp)
+        return _member_leaves(self, X)
 
     def _traverse(self, X, check_input, operation, *, labels=False):
         if not hasattr(self, "tree_"):
@@ -524,16 +599,16 @@ def _wrap_tree(
     classes,
     feature_limit: int,
     tree_seed: int,
-    forest: _ForestClassifier,
+    forest: _BaseForest,
     backend: str,
     device: str,
     missing_left: bytes | None = None,
-) -> DecisionTreeClassifier:
-    """Wrap a native packed tree as a lightweight fitted DecisionTreeClassifier."""
-    multi = forest.n_outputs_ > 1
-    n_classes = forest.n_classes_
+):
+    """Wrap a native packed tree as a lightweight fitted member of ``forest``."""
     n_features = forest.n_features_in_
-    tree = _ForestTree(packed, raw_counts, is_f64, int(depth), n_features, n_classes, missing_left)
+    tree = _ForestTree(
+        packed, raw_counts, is_f64, int(depth), n_features, forest._tree_n_classes(), missing_left
+    )
     if forest.ccp_alpha > 0:
         tree.prune(forest.ccp_alpha)
 
@@ -549,13 +624,11 @@ def _wrap_tree(
     est.random_state = int(tree_seed)
     est.max_leaf_nodes = forest.max_leaf_nodes
     est.min_impurity_decrease = forest.min_impurity_decrease
-    est.class_weight = None
     est.ccp_alpha = forest.ccp_alpha
     est.monotonic_cst = forest.monotonic_cst
 
     est.tree_ = tree
-    est.classes_ = classes
-    est.n_classes_ = np.array(n_classes, dtype=np.intp) if multi else n_classes
+    forest._set_member_targets(est, classes)
     est.n_features_in_ = n_features
     est.n_outputs_ = forest.n_outputs_
     # sklearn exposes the requested integer even if it exceeds n_features.
@@ -721,11 +794,29 @@ class _FitResult:
     missing: list[bytes] | None = None
 
 
-class _ForestClassifier(BackendMixin):
-    """Shared forest training, fitted state and native query dispatch."""
+class _BaseForest(BackendMixin):
+    """Shared forest training, fitted state and native query dispatch.
+
+    Subclasses supply the target handling: ``_prepare_targets``,
+    ``_resolve_builder``, ``_needs_general_builder``, ``_native_targets``,
+    ``_same_targets``, the member hooks (``_new_member``, ``_member_classes``,
+    ``_tree_n_classes``, ``_set_member_targets``), ``_compute_oob`` and the
+    query hooks (``_fused_dense_queries``, ``_native_request``, ``_decode``,
+    ``_predict_portable``).
+    """
 
     _random_splitter: bool
+    _regression = False
+    _oob_attributes: tuple[str, ...] = ()
+    _warm_start_target_error = "warm_start requires the same outputs."
     _mlxlearn_supports_multi_output = True
+
+    def _check_criterion(self):
+        """Reject criteria the subclass cannot train."""
+
+    def _try_metal_query(self, X, mode, operation):
+        """Return ``(handled, result)``. Forests without Metal queries never handle one."""
+        return False, None
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -743,15 +834,8 @@ class _ForestClassifier(BackendMixin):
             getattr(self, "feature_names_in_", None), getattr(previous, "feature_names_in_", None)
         ):
             raise ValueError("warm_start requires the same features in the same order.")
-        if self.n_outputs_ != previous.n_outputs_ or not all(
-            np.array_equal(a, b)
-            for a, b in zip(
-                self.classes_ if self.n_outputs_ > 1 else [self.classes_],
-                previous.classes_ if previous.n_outputs_ > 1 else [previous.classes_],
-                strict=True,
-            )
-        ):
-            raise ValueError("warm_start requires the same outputs and classes.")
+        if self.n_outputs_ != previous.n_outputs_ or not self._same_targets(previous):
+            raise ValueError(self._warm_start_target_error)
         if (
             self._n_samples != previous._n_samples
             or self._n_samples_bootstrap != previous._n_samples_bootstrap
@@ -774,6 +858,7 @@ class _ForestClassifier(BackendMixin):
                     parameter=name,
                     value=value,
                 )
+        self._check_criterion()
 
         if is_sparse(y):
             raise ValueError("sparse multilabel-indicator for y is not supported.")
@@ -787,8 +872,7 @@ class _ForestClassifier(BackendMixin):
             raise ValueError("Out of bag estimation only available if bootstrap=True")
 
         sparse_X = is_sparse(X)
-        # Detached trees use the general builder's direct splitter seed.
-        general = self.criterion != "gini" or sparse_X or (single_tree and _cpu_native is not None)
+        general = self._needs_general_builder(sparse_X, single_tree)
         missing_seen = False
 
         # Native engine validates every coordinate of X during blocked transpose.
@@ -842,57 +926,6 @@ class _ForestClassifier(BackendMixin):
                     missing_seen = self._check_dense_features(X)
 
         return X, y, general, missing_seen
-
-    def _prepare_targets(self, X, y, sample_weight, *, single_tree):
-        """Encode labels and combine class weights with per-row weights."""
-        self.n_outputs_ = y.shape[1] if y.ndim == 2 else 1
-        # An explicit 1.0 selects weighted sampling in sklearn 1.9, unlike None.
-        # Preserve float32 until the draw count and probabilities are computed.
-        if sample_weight is not None:
-            sample_weight = np.asarray(sample_weight)
-        weight_dtype = (
-            np.float32
-            if sample_weight is not None and sample_weight.dtype == np.float32
-            else np.float64
-        )
-        weights = check_sample_weight(sample_weight, X, dtype=weight_dtype)
-        # Standalone trees balance by label frequency even on sklearn 1.9.
-        balance_weights = None if single_tree else weights
-        balanced_subsample = self.bootstrap and self.class_weight == "balanced_subsample"
-        expanded_cw = None
-
-        if self.n_outputs_ > 1:
-            codes, expanded_cw = _validate_multi_output_targets(self, y, balance_weights)
-            codes = np.ascontiguousarray(codes, dtype=np.int32)
-            self.classes_ = list(self.classes_)
-            self.n_classes_ = [len(c) for c in self.classes_]
-        else:
-            self.classes_, codes = _encode_labels(y)
-            self.n_classes_ = len(self.classes_)
-            if isinstance(self.class_weight, (dict, list)):
-                expanded_cw = compute_sample_weight(self.class_weight, y)
-            elif self.class_weight is not None:
-                if self.warm_start:
-                    warn(
-                        'class_weight presets "balanced" or "balanced_subsample" are '
-                        "not recommended for warm_start if the fitted data differs from "
-                        "the full dataset.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                if not balanced_subsample:
-                    class_weights = _compute_balanced_class_weight(
-                        self.classes_, y, balance_weights
-                    )
-                    expanded_cw = class_weights[codes]
-
-        if expanded_cw is not None:
-            combined_sw = expanded_cw if weights is None else weights * expanded_cw
-            combined_sw = check_sample_weight(combined_sw, X, dtype=np.float64)
-        else:
-            combined_sw = weights
-
-        return codes, self._resolve_weights(X.shape[0], combined_sw, balanced_subsample)
 
     def _resolve_weights(self, n, combined_sw, balanced_subsample):
         """Preserve the installed splitter's draw probabilities and rounding."""
@@ -951,6 +984,497 @@ class _ForestClassifier(BackendMixin):
             bootstrap_bound=boot_weight_bound,
             needs_rounding=needs_rounding,
         )
+
+    def _fit_general(self, X, targets, batch):
+        """Train with the native best or random splitter.
+
+        ``targets`` holds class codes for classifiers and float64 values for regressors.
+        """
+        n, d = X.shape
+        if is_sparse(X):
+            dense = None
+            data, indices, indptr = _sparse_arrays(X)
+        else:
+            dense, data, indices, indptr = X, None, None, None
+        packed, counts, depths, missing = _cpu_native.fit_forest_general(
+            dense,
+            data,
+            indices,
+            indptr,
+            n,
+            d,
+            *self._native_targets(targets),
+            *batch.native_args(self),
+            _LEGACY_SPLITTER,
+            _FAITHFUL_ORDER,
+            _WEIGHTED_BOOTSTRAP,
+            batch.weights.scaled_f32,
+            self._random_splitter,
+            _LEGACY_ZERO_TOLERANCE,
+            batch.single_tree,
+            batch.weight_sum_buffer,
+        )
+        return (packed, counts, depths, [True] * len(packed)), missing
+
+    def _train_batch(self, X, targets, batch, *, device, general, missing_seen) -> _FitResult:
+        """Train on the selected engine and retain learned NaN directions if needed."""
+        if not general:
+            try:
+                # Only classifiers have dense engines; regressors always train on the general one.
+                dense = self._fit_dense(X, targets, batch, device)
+            except ValueError:
+                if _cpu_native is None and device != "gpu":
+                    raise
+                # Dense engines validate during conversion. Only NaN allows
+                # retrying on the general splitter. Infinity remains an error.
+                if not self._check_dense_features(X):
+                    raise
+                if device == "gpu":
+                    raise UnsupportedInputError(
+                        "Metal forest training does not support missing values."
+                    ) from None
+                missing_seen = True
+            else:
+                if dense is not None:
+                    return dense
+                missing_seen = bool(np.isnan(X).any())
+
+        raw, missing = self._fit_general(X, targets, batch)
+        # With no missing training values, prediction follows the larger
+        # child, which the tree structure already encodes.
+        solver = "random-native" if self._random_splitter else "exact-native"
+        reason = "unsupported-on-metal" if device == "auto" else "selected"
+        return _FitResult(raw, "cpu", solver, reason, missing if missing_seen else None)
+
+    def _append_trees(self, batch, result, device):
+        """Wrap the new trees as member estimators and drop the old query plans."""
+        classes = self._member_classes()
+        packed, counts, depths, f64_flags = result.trees
+        trees = [
+            _wrap_tree(
+                packed[i],
+                counts[i],
+                depths[i],
+                bool(f64_flags[i]),
+                classes,
+                batch.max_features,
+                int(seed),
+                self,
+                result.backend,
+                device,
+                result.missing[i] if result.missing is not None else None,
+            )
+            for i, seed in enumerate(batch.seeds)
+        ]
+        self.estimators_.extend(trees)
+        self._total_nodes = sum(e.tree_.node_count for e in self.estimators_)
+        # Metal traversal does not handle learned missing-value directions.
+        self._missing_splits = any(e.tree_._missing_left is not None for e in self.estimators_)
+        self._plan_cache = _QueryPlanCache()
+
+    def fit(self, X, y, sample_weight=None):
+        """Build a forest of trees from the training set.
+
+        ``X`` may be dense (missing values encoded as NaN are supported) or a
+        SciPy sparse matrix, and ``y`` may hold several outputs.
+        """
+        # Validation and OOB scoring can both fail. Publish the new fitted state
+        # only once all trees, metadata and diagnostics are ready.
+        previous = self if self.warm_start and self.__sklearn_is_fitted__() else None
+        candidate = copy(self)
+        candidate.estimators_ = list(previous.estimators_) if previous is not None else []
+        if previous is None or not self.oob_score:
+            for name in self._oob_attributes:
+                candidate.__dict__.pop(name, None)
+        candidate._fit(X, y, sample_weight, previous)
+        self.__dict__ = candidate.__dict__
+        return self
+
+    def _fit(self, X, y, sample_weight, previous, *, single_tree=False):
+        self._validate_params()
+        device = get_config().device
+
+        X, y, general, missing_seen = self._validate_fit_data(X, y, device, single_tree)
+        n, d = X.shape
+        feature_limit = _resolve_max_features(self.max_features, d)
+        targets, weights = self._prepare_targets(X, y, sample_weight, single_tree=single_tree)
+        n_existing = len(self.estimators_)
+        n_more = self.n_estimators - n_existing
+        if n_more < 0:
+            raise ValueError(
+                f"n_estimators={self.n_estimators} must be larger or equal to "
+                f"len(estimators_)={n_existing} when warm_start==True"
+            )
+
+        min_leaf = _sample_limit(self.min_samples_leaf, n)
+        general, missing_seen = self._resolve_builder(
+            X,
+            weights,
+            general=general,
+            missing_seen=missing_seen,
+            device=device,
+            n_more=n_more,
+            min_leaf=min_leaf,
+            single_tree=single_tree,
+        )
+
+        self._n_samples = n
+        self._n_samples_bootstrap = weights.n_bootstrap if self.bootstrap else None
+        self._sample_weight = weights.sample_weight
+        self.estimator_ = self._new_member()
+        if previous is not None:
+            self._check_warm_start(previous)
+
+        min_split = max(2, _sample_limit(self.min_samples_split, n), 2 * min_leaf)
+        depth = n if self.max_depth is None else min(self.max_depth, n)
+        n_threads = _resolve_threads(self.n_jobs)
+
+        seed_source = resolve_seed(None) if self.random_state is None else self.random_state
+        rng = check_random_state(seed_source)
+
+        if n_more == 0:
+            backend = getattr(self, "_execution_backend_", "cpu")
+            solver = "warm-start-noop"
+            reason = "selected"
+            warn(
+                "Warm-start fitting without increasing n_estimators does not fit new trees.",
+                UserWarning,
+                stacklevel=2,
+            )
+            if not general and (_cpu_native is not None or device == "gpu"):
+                assert_all_finite(
+                    X, allow_nan=True, input_name="X", estimator_name=type(self).__name__
+                )
+        else:
+            if self.warm_start and n_existing > 0:
+                rng.randint(_MAX_INT, size=n_existing)
+            tree_seeds = np.ascontiguousarray(rng.randint(_MAX_INT, size=n_more), dtype=np.int32)
+            weight_sum_buffer = 0
+            if (
+                _BUFFERED_WEIGHT_SUM and self.min_weight_fraction_leaf
+                and (weights.sample_weight is not None or weights.balanced_subsample)
+            ):
+                weight_sum_buffer = np.getbufsize()
+            batch = _TreeBatch(
+                seeds=tree_seeds,
+                max_depth=depth,
+                min_split=min_split,
+                min_leaf=min_leaf,
+                max_features=feature_limit,
+                weights=weights,
+                n_threads=n_threads,
+                single_tree=single_tree,
+                weight_sum_buffer=weight_sum_buffer,
+            )
+            result = self._train_batch(
+                X, targets, batch, device=device, general=general, missing_seen=missing_seen
+            )
+            self._append_trees(batch, result, device)
+            backend, solver, reason = result.backend, result.solver, result.reason
+
+        self._forest_device = device
+        if self.oob_score and (n_more or not hasattr(self, "oob_score_")):
+            self._compute_oob(X, targets, n_threads)
+
+        self._set_backend(backend)
+        record_event(
+            type(self).__name__,
+            "fit",
+            backend,
+            reason=reason,
+            shape=X.shape,
+            solver=solver,
+            n_estimators=len(self.estimators_),
+        )
+
+        return self
+
+    def _ensure_cpu_plan(self, sparse=False):
+        cache = self._plan_cache
+        slot = "cpu_sparse" if sparse else "cpu"
+        if getattr(cache, slot) is None and _cpu_native is not None:
+            setattr(
+                cache,
+                slot,
+                _query_plan(
+                    [e.tree_ for e in self.estimators_],
+                    self.n_features_in_,
+                    self.n_outputs_,
+                    _resolve_threads(self.n_jobs),
+                    sparse,
+                    self._regression,
+                ),
+            )
+        return getattr(cache, slot)
+
+    def _draw_weight(self):
+        """Weights the bootstrap draws rows by: sklearn >= 1.9 only, else uniform."""
+        return self._sample_weight if _WEIGHTED_BOOTSTRAP else None
+
+    def _bootstrap_indices(self, est):
+        n_boot = int(self._n_samples_bootstrap)
+        if _cpu_native is not None:
+            return np.frombuffer(
+                _cpu_native.bootstrap_indices(
+                    int(est.random_state), self._n_samples, n_boot, self._draw_weight()
+                ),
+                dtype=np.int32,
+            )
+        return _generate_sample_indices_py(
+            est.random_state, self._n_samples, n_boot, self._draw_weight()
+        )
+
+    def _query(self, X, mode: int, operation: str):
+        if not hasattr(self, "estimators_"):
+            check_is_fitted(self)
+        if self._fused_dense_queries() and not is_sparse(X):
+            result = self._query_dense(X, mode, operation)
+            if result is not None:
+                return result
+        return self._query_general(X, mode, operation)
+
+    def _query_dense(self, X, mode: int, operation: str):
+        """Fused validation and traversal for finite dense queries.
+
+        Returns ``None`` when the query needs the general path (missing values,
+        containers that need sklearn's validation, or no native extension).
+        """
+        handled, result = self._try_metal_query(X, mode, operation)
+        if handled:
+            return result
+
+        if not (
+            _cpu_native is not None
+            and type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] > 0
+            and X.shape[1] == self.n_features_in_
+            and X.dtype.kind in "buif"
+            and not hasattr(self, "feature_names_in_")
+        ):
+            return None
+        if X.dtype not in (np.float32, np.float64) or not (
+            X.flags.c_contiguous and X.flags.aligned
+        ):
+            X = np.require(X, dtype=np.float32, requirements=["C", "A"])
+        plan = self._ensure_cpu_plan()
+        native_mode, payload = self._native_request(mode)
+        n_threads = _resolve_threads(self.n_jobs)
+        raw = _cpu_native.predict_forest(
+            plan, X, native_mode, payload, True, X.dtype == np.float64, n_threads
+        )
+        if raw is None:
+            return None  # Nonfinite coordinate: validate and traverse with NaN support.
+        self._note_query(operation, X.shape)
+        return self._decode(raw, len(X), mode, native_mode, payload)
+
+    def _note_query(self, operation, shape):
+        reason = "sticky" if self.execution_backend_ == "cpu" else "auto-query"
+        record_event(
+            type(self).__name__,
+            operation,
+            "cpu",
+            reason=reason,
+            shape=shape,
+            solver="cpu-forest-traversal",
+        )
+
+    def _query_general(self, X, mode: int, operation: str):
+        """Validated traversal with missing values, sparse rows and multi-output trees."""
+        X = _validate_query(self, X)
+        result = self._predict_validated(X, mode)
+        self._note_query(operation, X.shape)
+        return result
+
+    def _predict_validated(self, X, mode):
+        """CPU traversal shared by general queries and close Metal decisions."""
+        n = X.shape[0]
+        if _cpu_native is None:
+            return self._predict_portable(X, mode)
+
+        plan = self._ensure_cpu_plan(is_sparse(X))
+        n_threads = _resolve_threads(self.n_jobs)
+        native_mode, payload = self._native_request(mode)
+        if is_sparse(X):
+            raw = _cpu_native.predict_forest_csr(
+                plan, *_sparse_arrays(X), n, native_mode, payload, n_threads
+            )
+        else:
+            raw = _cpu_native.predict_forest(plan, X, native_mode, payload, False, False, n_threads)
+        return self._decode(raw, n, mode, native_mode, payload)
+
+    def apply(self, X):
+        """Apply all trees in the forest to X and return leaf indices."""
+        return self._query(X, _LEAVES, "apply")
+
+    def decision_path(self, X):
+        """Return a CSR node indicator matrix and per-tree column pointers."""
+        leaves = self._query(X, _LEAVES, "decision_path")
+        indicators = [
+            est.tree_.decision_path_from_leaves(leaves[:, i])
+            for i, est in enumerate(self.estimators_)
+        ]
+        n_nodes = [0]
+        n_nodes.extend(ind.shape[1] for ind in indicators)
+        n_nodes_ptr = np.array(n_nodes, dtype=np.intp).cumsum()
+        return sparse_hstack(indicators).tocsr(), n_nodes_ptr
+
+    @property
+    def feature_importances_(self):
+        """Impurity-based feature importances averaged across non-trivial trees."""
+        check_is_fitted(self)
+        all_imp = [
+            est.tree_.compute_feature_importances(normalize=True)
+            for est in self.estimators_
+            if est.tree_.node_count > 1
+        ]
+        if not all_imp:
+            return np.zeros(self.n_features_in_, dtype=np.float64)
+        mean_imp = np.mean(all_imp, axis=0, dtype=np.float64)
+        total = float(np.sum(mean_imp))
+        return mean_imp / total if total > 0.0 else mean_imp
+
+    @property
+    def estimators_samples_(self):
+        """In-bag sample indices drawn for each base estimator."""
+        check_is_fitted(self)
+        if self._n_samples_bootstrap is None:
+            return [np.arange(self._n_samples, dtype=np.int32) for _ in self.estimators_]
+        return [self._bootstrap_indices(est).copy() for est in self.estimators_]
+
+
+class _ForestClassifier(_BaseForest):
+    """Label encoding, class weights, the dense Gini engines and class probabilities."""
+
+    _oob_attributes = ("oob_score_", "oob_decision_function_")
+    _warm_start_target_error = "warm_start requires the same outputs and classes."
+
+    def _same_targets(self, previous):
+        return all(
+            np.array_equal(a, b)
+            for a, b in zip(
+                self.classes_ if self.n_outputs_ > 1 else [self.classes_],
+                previous.classes_ if previous.n_outputs_ > 1 else [previous.classes_],
+                strict=True,
+            )
+        )
+
+    def _needs_general_builder(self, sparse_X, single_tree):
+        # Detached trees use the general builder's direct splitter seed.
+        return self.criterion != "gini" or sparse_X or (single_tree and _cpu_native is not None)
+
+    def _native_targets(self, codes):
+        return (
+            np.ascontiguousarray(codes.reshape(self._n_samples, -1), dtype=np.int32),
+            np.asarray(self.n_classes_, dtype=np.int32).reshape(-1),
+            _CRITERIA[self.criterion],
+        )
+
+    def _new_member(self):
+        return _ForestExtraTree() if self._random_splitter else _ForestEstimator()
+
+    def _member_classes(self):
+        """Members predict encoded classes. Only the forest owns the original labels."""
+        if self.n_outputs_ == 1:
+            return np.arange(self.n_classes_, dtype=np.float64)
+        return [np.arange(k, dtype=np.float64) for k in self.n_classes_]
+
+    def _tree_n_classes(self):
+        return self.n_classes_
+
+    def _set_member_targets(self, est, classes):
+        est.class_weight = None
+        est.classes_ = classes
+        multi = self.n_outputs_ > 1
+        est.n_classes_ = np.array(self.n_classes_, dtype=np.intp) if multi else self.n_classes_
+
+    def _fused_dense_queries(self):
+        return self.n_outputs_ == 1
+
+    def _native_request(self, mode):
+        """Native query mode and label payload for a public query mode."""
+        native_mode = _PROBA if (mode == _LABELS and self.n_outputs_ > 1) else mode
+        payload = self._class_payload if native_mode == _LABELS else None
+        return native_mode, payload
+
+    def _try_metal_query(self, X, mode, operation):
+        """Run the query on Metal when the fitted policy selects it."""
+        forest_device = getattr(self, "_forest_device", "cpu")
+        if forest_device == "gpu" and not self._missing_splits:
+            return True, self._query_metal(X, mode, operation)
+        if (
+            forest_device == "auto"
+            and not getattr(self, "_missing_splits", False)
+            and type(X) is np.ndarray
+            and X.ndim == 2
+            and _metal_query_eligible(getattr(self, "_total_nodes", 0), X.shape[0], mode)
+            and not self._cpu_queries_faster()
+        ):
+            metal = _metal_module(False)
+            if metal is not None:
+                if metal.ready():
+                    result = self._query_metal(X, mode, operation)
+                    if result is not None:
+                        return True, result
+                else:
+                    metal.prepare()
+        return False, None
+
+    def _prepare_targets(self, X, y, sample_weight, *, single_tree):
+        """Encode labels and combine class weights with per-row weights."""
+        self.n_outputs_ = y.shape[1] if y.ndim == 2 else 1
+        # An explicit 1.0 selects weighted sampling in sklearn 1.9, unlike None.
+        # Preserve float32 until the draw count and probabilities are computed.
+        if sample_weight is not None:
+            sample_weight = np.asarray(sample_weight)
+        weight_dtype = (
+            np.float32
+            if sample_weight is not None and sample_weight.dtype == np.float32
+            else np.float64
+        )
+        weights = check_sample_weight(sample_weight, X, dtype=weight_dtype)
+        # Standalone trees balance by label frequency even on sklearn 1.9.
+        balance_weights = None if single_tree else weights
+        balanced_subsample = self.bootstrap and self.class_weight == "balanced_subsample"
+        expanded_cw = None
+
+        if self.n_outputs_ > 1:
+            codes, expanded_cw = _validate_multi_output_targets(self, y, balance_weights)
+            codes = np.ascontiguousarray(codes, dtype=np.int32)
+            self.classes_ = list(self.classes_)
+            self.n_classes_ = [len(c) for c in self.classes_]
+        else:
+            self.classes_, codes = _encode_labels(y)
+            self.n_classes_ = len(self.classes_)
+            if isinstance(self.class_weight, (dict, list)):
+                expanded_cw = compute_sample_weight(self.class_weight, y)
+            elif self.class_weight is not None:
+                if self.warm_start:
+                    warn(
+                        'class_weight presets "balanced" or "balanced_subsample" are '
+                        "not recommended for warm_start if the fitted data differs from "
+                        "the full dataset.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                if not balanced_subsample:
+                    class_weights = _compute_balanced_class_weight(
+                        self.classes_, y, balance_weights
+                    )
+                    expanded_cw = class_weights[codes]
+
+        if expanded_cw is not None:
+            combined_sw = expanded_cw if weights is None else weights * expanded_cw
+            combined_sw = check_sample_weight(combined_sw, X, dtype=np.float64)
+        else:
+            combined_sw = weights
+
+        self._class_payload = (
+            self.classes_.tobytes()
+            if self.n_outputs_ == 1 and self.classes_.dtype.kind in "biufSU"
+            else None
+        )
+        return codes, self._resolve_weights(X.shape[0], combined_sw, balanced_subsample)
 
     def _resolve_builder(
         self, X, weights, *, general, missing_seen, device, n_more, min_leaf, single_tree
@@ -1092,36 +1616,6 @@ class _ForestClassifier(BackendMixin):
             results.append((packed, raw_counts, max_d, True))
         return tuple(zip(*results, strict=True))
 
-    def _fit_general(self, X, codes, batch):
-        """Train with the native best or random splitter."""
-        n, d = X.shape
-        if is_sparse(X):
-            dense = None
-            data, indices, indptr = _sparse_arrays(X)
-        else:
-            dense, data, indices, indptr = X, None, None, None
-        packed, counts, depths, missing = _cpu_native.fit_forest_general(
-            dense,
-            data,
-            indices,
-            indptr,
-            n,
-            d,
-            np.ascontiguousarray(codes.reshape(n, -1), dtype=np.int32),
-            np.asarray(self.n_classes_, dtype=np.int32).reshape(-1),
-            _CRITERIA[self.criterion],
-            *batch.native_args(self),
-            _LEGACY_SPLITTER,
-            _FAITHFUL_ORDER,
-            _WEIGHTED_BOOTSTRAP,
-            batch.weights.scaled_f32,
-            self._random_splitter,
-            _LEGACY_ZERO_TOLERANCE,
-            batch.single_tree,
-            batch.weight_sum_buffer,
-        )
-        return (packed, counts, depths, [True] * len(packed)), missing
-
     def _fit_dense(self, X, codes, batch, device) -> _FitResult | None:
         """Try the dense engines in order. A declined fit reuses the same seeds."""
         metal, reason = self._select_metal(device, batch)
@@ -1156,203 +1650,6 @@ class _ForestClassifier(BackendMixin):
         if device == "auto" and reason == "selected":
             reason = "below-crossover"
         return _FitResult(result, "cpu", solver, reason)
-
-    def _train_batch(self, X, codes, batch, *, device, general, missing_seen) -> _FitResult:
-        """Train on the selected engine and retain learned NaN directions if needed."""
-        if not general:
-            try:
-                dense = self._fit_dense(X, codes, batch, device)
-            except ValueError:
-                if _cpu_native is None and device != "gpu":
-                    raise
-                # Dense engines validate during conversion. Only NaN allows
-                # retrying on the general splitter. Infinity remains an error.
-                if not self._check_dense_features(X):
-                    raise
-                if device == "gpu":
-                    raise UnsupportedInputError(
-                        "Metal forest training does not support missing values."
-                    ) from None
-                missing_seen = True
-            else:
-                if dense is not None:
-                    return dense
-                missing_seen = bool(np.isnan(X).any())
-
-        raw, missing = self._fit_general(X, codes, batch)
-        # With no missing training values, prediction follows the larger
-        # child, which the tree structure already encodes.
-        solver = "random-native" if self._random_splitter else "exact-native"
-        reason = "unsupported-on-metal" if device == "auto" else "selected"
-        return _FitResult(raw, "cpu", solver, reason, missing if missing_seen else None)
-
-    def _append_trees(self, batch, result, device):
-        """Members predict encoded classes. Only the forest owns the original labels."""
-        if self.n_outputs_ == 1:
-            classes = np.arange(self.n_classes_, dtype=np.float64)
-        else:
-            classes = [np.arange(k, dtype=np.float64) for k in self.n_classes_]
-        packed, counts, depths, f64_flags = result.trees
-        trees = [
-            _wrap_tree(
-                packed[i],
-                counts[i],
-                depths[i],
-                bool(f64_flags[i]),
-                classes,
-                batch.max_features,
-                int(seed),
-                self,
-                result.backend,
-                device,
-                result.missing[i] if result.missing is not None else None,
-            )
-            for i, seed in enumerate(batch.seeds)
-        ]
-        self.estimators_.extend(trees)
-        self._total_nodes = sum(e.tree_.node_count for e in self.estimators_)
-        # Metal traversal does not handle learned missing-value directions.
-        self._missing_splits = any(e.tree_._missing_left is not None for e in self.estimators_)
-        self._plan_cache = _QueryPlanCache()
-
-    def fit(self, X, y, sample_weight=None):
-        """Build a forest of classification trees.
-
-        ``X`` may be dense (missing values encoded as NaN are supported) or a
-        SciPy sparse matrix, and ``y`` may hold several outputs.
-        """
-        # Validation and OOB scoring can both fail. Publish the new fitted state
-        # only once all trees, metadata and diagnostics are ready.
-        previous = self if self.warm_start and self.__sklearn_is_fitted__() else None
-        candidate = copy(self)
-        candidate.estimators_ = list(previous.estimators_) if previous is not None else []
-        if previous is None or not self.oob_score:
-            candidate.__dict__.pop("oob_score_", None)
-            candidate.__dict__.pop("oob_decision_function_", None)
-        candidate._fit(X, y, sample_weight, previous)
-        self.__dict__ = candidate.__dict__
-        return self
-
-    def _fit(self, X, y, sample_weight, previous, *, single_tree=False):
-        self._validate_params()
-        device = get_config().device
-
-        X, y, general, missing_seen = self._validate_fit_data(X, y, device, single_tree)
-        n, d = X.shape
-        feature_limit = _resolve_max_features(self.max_features, d)
-        codes, weights = self._prepare_targets(X, y, sample_weight, single_tree=single_tree)
-        n_existing = len(self.estimators_)
-        n_more = self.n_estimators - n_existing
-        if n_more < 0:
-            raise ValueError(
-                f"n_estimators={self.n_estimators} must be larger or equal to "
-                f"len(estimators_)={n_existing} when warm_start==True"
-            )
-
-        min_leaf = _sample_limit(self.min_samples_leaf, n)
-        general, missing_seen = self._resolve_builder(
-            X,
-            weights,
-            general=general,
-            missing_seen=missing_seen,
-            device=device,
-            n_more=n_more,
-            min_leaf=min_leaf,
-            single_tree=single_tree,
-        )
-
-        self._n_samples = n
-        self._n_samples_bootstrap = weights.n_bootstrap if self.bootstrap else None
-        self._sample_weight = weights.sample_weight
-        self.estimator_ = _ForestExtraTree() if self._random_splitter else _ForestEstimator()
-        if previous is not None:
-            self._check_warm_start(previous)
-        self._class_payload = (
-            self.classes_.tobytes()
-            if self.n_outputs_ == 1 and self.classes_.dtype.kind in "biufSU"
-            else None
-        )
-
-        min_split = max(2, _sample_limit(self.min_samples_split, n), 2 * min_leaf)
-        depth = n if self.max_depth is None else min(self.max_depth, n)
-        n_threads = _resolve_threads(self.n_jobs)
-
-        seed_source = resolve_seed(None) if self.random_state is None else self.random_state
-        rng = check_random_state(seed_source)
-
-        if n_more == 0:
-            backend = getattr(self, "_execution_backend_", "cpu")
-            solver = "warm-start-noop"
-            reason = "selected"
-            warn(
-                "Warm-start fitting without increasing n_estimators does not fit new trees.",
-                UserWarning,
-                stacklevel=2,
-            )
-            if not general and (_cpu_native is not None or device == "gpu"):
-                assert_all_finite(
-                    X, allow_nan=True, input_name="X", estimator_name=type(self).__name__
-                )
-        else:
-            if self.warm_start and n_existing > 0:
-                rng.randint(_MAX_INT, size=n_existing)
-            tree_seeds = np.ascontiguousarray(rng.randint(_MAX_INT, size=n_more), dtype=np.int32)
-            weight_sum_buffer = 0
-            if (
-                _BUFFERED_WEIGHT_SUM and self.min_weight_fraction_leaf
-                and (weights.sample_weight is not None or weights.balanced_subsample)
-            ):
-                weight_sum_buffer = np.getbufsize()
-            batch = _TreeBatch(
-                seeds=tree_seeds,
-                max_depth=depth,
-                min_split=min_split,
-                min_leaf=min_leaf,
-                max_features=feature_limit,
-                weights=weights,
-                n_threads=n_threads,
-                single_tree=single_tree,
-                weight_sum_buffer=weight_sum_buffer,
-            )
-            result = self._train_batch(
-                X, codes, batch, device=device, general=general, missing_seen=missing_seen
-            )
-            self._append_trees(batch, result, device)
-            backend, solver, reason = result.backend, result.solver, result.reason
-
-        self._forest_device = device
-        if self.oob_score and (n_more or not hasattr(self, "oob_score_")):
-            self._compute_oob(X, codes, n_threads)
-
-        self._set_backend(backend)
-        record_event(
-            type(self).__name__,
-            "fit",
-            backend,
-            reason=reason,
-            shape=X.shape,
-            solver=solver,
-            n_estimators=len(self.estimators_),
-        )
-
-        return self
-
-    def _ensure_cpu_plan(self, sparse=False):
-        cache = self._plan_cache
-        slot = "cpu_sparse" if sparse else "cpu"
-        if getattr(cache, slot) is None and _cpu_native is not None:
-            setattr(
-                cache,
-                slot,
-                _query_plan(
-                    [e.tree_ for e in self.estimators_],
-                    self.n_features_in_,
-                    self.n_outputs_,
-                    _resolve_threads(self.n_jobs),
-                    sparse,
-                ),
-            )
-        return getattr(cache, slot)
 
     def _cpu_queries_faster(self):
         """Whether dense queries run faster on the CPU preorder plan than on Metal."""
@@ -1465,23 +1762,6 @@ class _ForestClassifier(BackendMixin):
         y_true = codes.reshape(n, -1).astype(np.float64)
         self.oob_score_ = scoring_fn(y_true, np.argmax(oob_pred, axis=1))
 
-    def _draw_weight(self):
-        """Weights the bootstrap draws rows by: sklearn >= 1.9 only, else uniform."""
-        return self._sample_weight if _WEIGHTED_BOOTSTRAP else None
-
-    def _bootstrap_indices(self, est):
-        n_boot = int(self._n_samples_bootstrap)
-        if _cpu_native is not None:
-            return np.frombuffer(
-                _cpu_native.bootstrap_indices(
-                    int(est.random_state), self._n_samples, n_boot, self._draw_weight()
-                ),
-                dtype=np.int32,
-            )
-        return _generate_sample_indices_py(
-            est.random_state, self._n_samples, n_boot, self._draw_weight()
-        )
-
     def _query_metal(self, X, mode: int, operation: str):
         if not (
             type(X) is np.ndarray
@@ -1543,77 +1823,6 @@ class _ForestClassifier(BackendMixin):
         )
         return result
 
-    def _query(self, X, mode: int, operation: str):
-        if not hasattr(self, "estimators_"):
-            check_is_fitted(self)
-        if self.n_outputs_ == 1 and not is_sparse(X):
-            result = self._query_dense(X, mode, operation)
-            if result is not None:
-                return result
-        return self._query_general(X, mode, operation)
-
-    def _query_dense(self, X, mode: int, operation: str):
-        """Fused validation and traversal for finite dense single-output queries.
-
-        Returns ``None`` when the query needs the general path (missing values,
-        containers that need sklearn's validation, or no native extension).
-        """
-        forest_device = getattr(self, "_forest_device", "cpu")
-        if forest_device == "gpu" and not self._missing_splits:
-            return self._query_metal(X, mode, operation)
-        if (
-            forest_device == "auto"
-            and not getattr(self, "_missing_splits", False)
-            and type(X) is np.ndarray
-            and X.ndim == 2
-            and _metal_query_eligible(getattr(self, "_total_nodes", 0), X.shape[0], mode)
-            and not self._cpu_queries_faster()
-        ):
-            metal = _metal_module(False)
-            if metal is not None:
-                if metal.ready():
-                    result = self._query_metal(X, mode, operation)
-                    if result is not None:
-                        return result
-                else:
-                    metal.prepare()
-
-        if not (
-            _cpu_native is not None
-            and type(X) is np.ndarray
-            and X.ndim == 2
-            and X.shape[0] > 0
-            and X.shape[1] == self.n_features_in_
-            and X.dtype.kind in "buif"
-            and not hasattr(self, "feature_names_in_")
-        ):
-            return None
-        if X.dtype not in (np.float32, np.float64) or not (
-            X.flags.c_contiguous and X.flags.aligned
-        ):
-            X = np.require(X, dtype=np.float32, requirements=["C", "A"])
-        plan = self._ensure_cpu_plan()
-        payload = self._class_payload if mode == _LABELS else None
-        n_threads = _resolve_threads(self.n_jobs)
-        raw = _cpu_native.predict_forest(
-            plan, X, mode, payload, True, X.dtype == np.float64, n_threads
-        )
-        if raw is None:
-            return None  # Nonfinite coordinate: validate and traverse with NaN support.
-        self._note_query(operation, X.shape)
-        return self._decode(raw, len(X), mode, mode, payload)
-
-    def _note_query(self, operation, shape):
-        reason = "sticky" if self.execution_backend_ == "cpu" else "auto-query"
-        record_event(
-            type(self).__name__,
-            operation,
-            "cpu",
-            reason=reason,
-            shape=shape,
-            solver="cpu-forest-traversal",
-        )
-
     def _decode(self, raw, n, mode, native_mode, payload):
         if native_mode == _LEAVES:
             return np.frombuffer(raw, dtype=np.intp).reshape(n, len(self.estimators_))
@@ -1630,44 +1839,24 @@ class _ForestClassifier(BackendMixin):
             return np.frombuffer(raw, dtype=self.classes_.dtype)
         return self.classes_.take(np.frombuffer(raw, dtype=np.intp), axis=0)
 
-    def _query_general(self, X, mode: int, operation: str):
-        """Validated traversal with missing values, sparse rows and multi-output trees."""
-        X = _validate_query(self, X)
-        result = self._predict_validated(X, mode)
-        self._note_query(operation, X.shape)
-        return result
-
-    def _predict_validated(self, X, mode):
-        """CPU traversal shared by general queries and close Metal decisions."""
+    def _predict_portable(self, X, mode):
+        """NumPy traversal for installations without the native extension."""
         n = X.shape[0]
-        if _cpu_native is None:
-            # Keep only the current tree's leaves unless the caller requests all.
-            if mode == _LEAVES:
-                leaves = np.empty((n, len(self.estimators_)), dtype=np.intp)
-                for t, est in enumerate(self.estimators_):
-                    leaves[:, t] = est.tree_.apply(X)
-                return leaves
-            total = np.zeros((n, self.n_outputs_, self.estimators_[0].tree_.max_n_classes))
-            for est in self.estimators_:
-                total += est.tree_.value[est.tree_.apply(X)]
-            total /= len(self.estimators_)
-            if self.n_outputs_ > 1:
-                proba = [total[:, k, :n_k] for k, n_k in enumerate(self.n_classes_)]
-                return proba if mode == _PROBA else _multi_output_labels(self.classes_, proba)
-            proba = total[:, 0, :]
-            return proba if mode == _PROBA else self.classes_.take(np.argmax(proba, axis=1), axis=0)
-
-        plan = self._ensure_cpu_plan(is_sparse(X))
-        n_threads = _resolve_threads(self.n_jobs)
-        native_mode = _PROBA if (mode == _LABELS and self.n_outputs_ > 1) else mode
-        payload = self._class_payload if native_mode == _LABELS else None
-        if is_sparse(X):
-            raw = _cpu_native.predict_forest_csr(
-                plan, *_sparse_arrays(X), n, native_mode, payload, n_threads
-            )
-        else:
-            raw = _cpu_native.predict_forest(plan, X, native_mode, payload, False, False, n_threads)
-        return self._decode(raw, n, mode, native_mode, payload)
+        # Keep only the current tree's leaves unless the caller requests all.
+        if mode == _LEAVES:
+            leaves = np.empty((n, len(self.estimators_)), dtype=np.intp)
+            for t, est in enumerate(self.estimators_):
+                leaves[:, t] = est.tree_.apply(X)
+            return leaves
+        total = np.zeros((n, self.n_outputs_, self.estimators_[0].tree_.max_n_classes))
+        for est in self.estimators_:
+            total += est.tree_.value[est.tree_.apply(X)]
+        total /= len(self.estimators_)
+        if self.n_outputs_ > 1:
+            proba = [total[:, k, :n_k] for k, n_k in enumerate(self.n_classes_)]
+            return proba if mode == _PROBA else _multi_output_labels(self.classes_, proba)
+        proba = total[:, 0, :]
+        return proba if mode == _PROBA else self.classes_.take(np.argmax(proba, axis=1), axis=0)
 
     def predict(self, X):
         """Predict class labels for X by averaging tree class probabilities."""
@@ -1686,45 +1875,6 @@ class _ForestClassifier(BackendMixin):
         if isinstance(proba, list):
             return [np.log(p) for p in proba]
         return np.log(proba)
-
-    def apply(self, X):
-        """Apply all trees in the forest to X and return leaf indices."""
-        return self._query(X, _LEAVES, "apply")
-
-    def decision_path(self, X):
-        """Return a CSR node indicator matrix and per-tree column pointers."""
-        leaves = self._query(X, _LEAVES, "decision_path")
-        indicators = [
-            est.tree_.decision_path_from_leaves(leaves[:, i])
-            for i, est in enumerate(self.estimators_)
-        ]
-        n_nodes = [0]
-        n_nodes.extend(ind.shape[1] for ind in indicators)
-        n_nodes_ptr = np.array(n_nodes, dtype=np.intp).cumsum()
-        return sparse_hstack(indicators).tocsr(), n_nodes_ptr
-
-    @property
-    def feature_importances_(self):
-        """Impurity-based feature importances averaged across non-trivial trees."""
-        check_is_fitted(self)
-        all_imp = [
-            est.tree_.compute_feature_importances(normalize=True)
-            for est in self.estimators_
-            if est.tree_.node_count > 1
-        ]
-        if not all_imp:
-            return np.zeros(self.n_features_in_, dtype=np.float64)
-        mean_imp = np.mean(all_imp, axis=0, dtype=np.float64)
-        total = float(np.sum(mean_imp))
-        return mean_imp / total if total > 0.0 else mean_imp
-
-    @property
-    def estimators_samples_(self):
-        """In-bag sample indices drawn for each base estimator."""
-        check_is_fitted(self)
-        if self._n_samples_bootstrap is None:
-            return [np.arange(self._n_samples, dtype=np.int32) for _ in self.estimators_]
-        return [self._bootstrap_indices(est).copy() for est in self.estimators_]
 
 
 class RandomForestClassifier(_ForestClassifier, SklearnRandomForestClassifier):

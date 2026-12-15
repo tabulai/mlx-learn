@@ -1,6 +1,6 @@
 // Exact CART forest training for the cases the specialized Gini engines do not
 // cover: random thresholds, the entropy (log_loss) criterion, missing values,
-// sparse CSC features and multi-output targets.
+// sparse CSC features, multi-output targets and squared-error regression.
 //
 // Adapted from scikit-learn's splitter, partitioners, criterion and sorting.
 // Authors: The scikit-learn developers
@@ -23,6 +23,9 @@
 // switch to a faithful-order mode that keeps scikit-learn's own `samples` array:
 // the same in-place introsort, missing-value swaps and final partition, and the
 // criterion's forward-or-reverse update rule (see `evaluate_faithful`).
+// Regression always runs in that mode: sums of w * y round for almost every
+// target, so scikit-learn's splits, impurities and leaf means all depend on
+// the order in which it visits samples.
 //
 // Speed comes from multithreading across trees, column-major features,
 // per-node histograms for features with at most 256 distinct values, LSD radix
@@ -35,7 +38,7 @@
 namespace mlx_forest {
 namespace general {
 
-enum : int { kGini = 0, kEntropy = 1 };
+enum : int { kGini = 0, kEntropy = 1, kMSE = 2 };
 constexpr std::uint8_t kNanCode = 255u;
 constexpr std::size_t kNotCoded = ~std::size_t(0);
 
@@ -61,6 +64,11 @@ struct Dataset {
     std::vector<int> k_of;
     std::vector<int> k_off;
     std::vector<std::int32_t> lab;  // n * outputs flat class indices (k_off[o] + code)
+    // Regression: borrowed n * outputs float64 targets in row order. Each
+    // output then counts as one "class" (kt == outputs, max_k == 1), and the
+    // per-node sums hold its total of w * y.
+    const double* target = nullptr;
+    bool regression() const noexcept { return criterion >= kMSE; }
 
     bool sparse = false;
     // Dense: column-major copy of X.
@@ -175,7 +183,9 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
         }
     });
     for (int f = 0; f < d; ++f) ds.any_nan = ds.any_nan || ds.has_nan[std::size_t(f)] != 0;
-    if (ds.random_splitter) return;
+    // Regression keeps the distinct-value counts as a hint for sorting, but its
+    // order-preserving search never reads the byte codes.
+    if (ds.random_splitter || ds.regression()) return;
     std::size_t total = 0;
     for (int f = 0; f < d; ++f) {
         if (ds.n_codes[std::size_t(f)] > 0) {
@@ -348,6 +358,46 @@ struct Criterion {
         double il, ir;
         children(l, t, wl, wr, il, ir);
         return std::fma(-wr, ir, -(wl * il));
+    }
+
+    // scikit-learn's MSE criterion. `t` and `l` hold each output's sum of
+    // w * y over the node and its left child; `sq` is the node's sum of
+    // w * y * y over every output. The contractions below are the ones in
+    // scikit-learn's compiled criterion: products that feed a running sum in
+    // the same statement are fused, and squared means are not.
+    double mse_node_impurity(const double* __restrict t, double sq, double w) const noexcept {
+        double impurity = sq / w;
+        for (int o = 0; o < outputs; ++o) {
+            const double mean = t[o] / w;
+            impurity -= mean * mean;
+        }
+        return impurity / double(outputs);
+    }
+
+    void mse_children(const double* __restrict l, const double* __restrict t, double sq_left, double sq,
+                      double wl, double wr, double& il, double& ir) const noexcept {
+        const double sq_right = sq - sq_left;
+        il = sq_left / wl;
+        ir = sq_right / wr;
+        for (int o = 0; o < outputs; ++o) {
+            const double ml = l[o] / wl;
+            const double mr = (t[o] - l[o]) / wr;
+            il -= ml * ml;
+            ir -= mr * mr;
+        }
+        il /= double(outputs);
+        ir /= double(outputs);
+    }
+
+    inline double mse_proxy(const double* __restrict l, const double* __restrict t, double wl, double wr) const noexcept {
+        double pl = 0., pr = 0.;
+        for (int o = 0; o < outputs; ++o) {
+            const double sl = l[o];
+            const double sr = t[o] - sl;
+            pl = std::fma(sl, sl, pl);
+            pr = std::fma(sr, sr, pr);
+        }
+        return pl / wl + pr / wr;
     }
 };
 
@@ -662,6 +712,7 @@ public:
     void build(const double* __restrict weights, unsigned seed, GenTree& out) {
         const int n = ds_.n, d = ds_.d, kt = ds_.kt;
         seed_ = seed;
+        reg_ = ds_.regression();
         const bool grouped = !ds_.grouped_rows.empty();
         if (grouped) {
             for (auto& rows : ws_.rows) rows.resize(std::size_t(n));
@@ -693,7 +744,7 @@ public:
         bool integral = true;
         if (!grouped) {
             Sample* root = ws_.bank[0].data();
-            const bool single = ds_.outputs == 1;
+            const bool single = ds_.outputs == 1 && !reg_;  // regression rows carry no class
             for (int r = 0; r < n; ++r) {
                 const double w = weights[r];
                 total_w_ += w;
@@ -710,13 +761,14 @@ public:
                   (crit_.criterion == kGini || (xlogx_ && total_w_ < double(xlogx_size_)));
         // Fractional weights round, so sums must follow scikit-learn's sample
         // order, including the version-specific handling of missing values.
-        faithful_ = p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15);
+        // Sums of w * y round whatever the weights are.
+        faithful_ = reg_ || (p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15));
         if (ds_.random_splitter) {
             // The sparse extractor swaps rows in place. The legacy dense NaN
             // range scan also depends on the order left by previous candidates.
             faithful_ = faithful_ || ds_.sparse || (ds_.any_nan && p_.legacy_splitter);
             if (ds_.bins.qcol) ws_.byte_vals.resize(std::size_t(n));
-            else if (!ds_.sparse && !faithful_) ws_.vals.resize(std::size_t(n));
+            else if (!ds_.sparse) ws_.vals.resize(std::size_t(n));
             screen_ = false;
         }
         if (faithful_) screen_ = false;
@@ -725,14 +777,16 @@ public:
         out.counts.clear();
         out.missing_left.clear();
         out.depth = 0;
-        const bool store_weight = !integral || total_w_ >= 9.0e15;
+        // A regression node stores its sums and its weight; their quotient is
+        // the node's mean, as scikit-learn computes it.
+        const bool store_weight = reg_ || !integral || total_w_ >= 9.0e15;
         const std::size_t value_stride = std::size_t(ds_.outputs) * std::size_t(ds_.max_k) + store_weight;
         ws_.stack.clear();
         ws_.stack.push_back({0, size, 0, -1, 0, false, std::numeric_limits<double>::infinity(), false});
         bool first = true;
         // With integer weights every class sum is exact, so a child's totals
         // follow from its parent's and its sibling's without another pass.
-        const bool carry = integral && total_w_ < 9.0e15;
+        const bool carry = !reg_ && integral && total_w_ < 9.0e15;
         const std::size_t stride = std::size_t(kt) + 1u;
 
         while (!ws_.stack.empty()) {
@@ -764,6 +818,8 @@ public:
             } else if (grouped) {
                 std::copy(ds_.root_counts.begin(), ds_.root_counts.end(), t);
                 wt = n;
+            } else if (reg_) {
+                wt = node_totals(src, m, t);
             } else {
                 std::fill(ws_.t.begin(), ws_.t.end(), 0.);
                 for (int i = 0; i < m; ++i) {
@@ -778,7 +834,10 @@ public:
                         wt < 2. * p_.min_weight_leaf;
             double impurity = fr.impurity;
             if (first) {
-                impurity = m > 0 ? crit_.node_impurity(t, wt) : 0.;
+                // A regression tree whose rows all weigh zero keeps the 0/0
+                // impurity scikit-learn stores for it.
+                if (reg_) impurity = crit_.mse_node_impurity(t, sq_total_, wt);
+                else impurity = m > 0 ? crit_.node_impurity(t, wt) : 0.;
                 first = false;
             }
             leaf = leaf || impurity <= eps;
@@ -797,12 +856,13 @@ public:
                 } else {
                     // Children impurities as sklearn recomputes them after partitioning.
                     double wl = 0.;
+                    double sq_left = 0.;  // regression: the left child's sum of w * y * y
                     if (!grouped) std::fill(ws_.child.begin(), ws_.child.end(), 0.);
                     double* __restrict cl = ws_.child.data();
                     if (grouped) {
                         wl = best.n_left;
                     } else if (faithful_ && p_.legacy_splitter && best.n_missing) {
-                        wl = partition_legacy_missing(src, m, best, wt, cl);
+                        wl = partition_legacy_missing(src, m, best, wt, cl, sq_left);
                     } else {
                         const Sample* part = src;
                         if (!faithful_) {
@@ -817,10 +877,12 @@ public:
                         }
                         int pos = 0;
                         update_faithful(part, m, pos, best.n_left, cl, wl, wt);
+                        if (reg_) sq_left = sum_squares(part, 0, best.n_left, sq_left);
                     }
                     const double wr = wt - wl;
                     child_w_ = wl;
-                    crit_.children(cl, t, wl, wr, il, ir);
+                    if (reg_) crit_.mse_children(cl, t, sq_left, sq_total_, wl, wr, il, ir);
+                    else crit_.children(cl, t, wl, wr, il, ir);
                     double gain = std::fma(-(wr / wt), ir, impurity);
                     gain = std::fma(-(wl / wt), il, gain);
                     gain *= wt / total_w_;
@@ -889,6 +951,10 @@ private:
     // c * ln c over the children's class weights.
     bool screen_ = false;
     bool faithful_ = false;
+    // Regression: targets are real values, and the current node's sum of
+    // w * y * y is kept for its children's impurities.
+    bool reg_ = false;
+    double sq_total_ = 0.;
     double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
     double child_w_ = 0.;  // left child's weight after the last partition
     float best_cut_ = 0.f;  // inclusive float or byte cut for partitioning grouped rows
@@ -1156,7 +1222,7 @@ private:
     void score_random(int f, double threshold, int m, int nl, int nm, bool ml,
                       double wl, double wt, Best& best) {
         if (wl < p_.min_weight_leaf || wt - wl < p_.min_weight_leaf) return;
-        const double score = crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wt - wl);
+        const double score = candidate_proxy(wl, wt - wl);
         if (score > best.proxy) best = {score, f, threshold, nm ? ml : nl > m - nl, nl, nm};
     }
 
@@ -1167,6 +1233,7 @@ private:
         if (ds_.bins.qcol) return evaluate_random_bins(f, s, m, wt, best);
         float lo = std::numeric_limits<float>::infinity(), hi = -lo;
         int nm = 0, neg = 0, pos = 0;
+        bool gathered = false;  // ws_.vals holds the node's values in sample order
         if (ds_.sparse) {
             std::tie(neg, pos) = extract_sparse_ordered(f, s, m, begin);
             if (neg < pos) lo = hi = 0.f;  // implicit zeros
@@ -1195,10 +1262,11 @@ private:
                 }
                 nm = m - i;
             } else {
-                float* values = faithful_ ? nullptr : ws_.vals.data();
+                float* __restrict values = ws_.vals.data();
+                gathered = true;
                 for (int i = 0; i < m; ++i) {
                     const float v = col[s[i].row];
-                    if (values) values[i] = v;
+                    values[i] = v;
                     nm += std::isnan(v);
                     lo = std::min(lo, v);
                     hi = std::max(hi, v);
@@ -1228,6 +1296,8 @@ private:
             }
         } else if (ds_.sparse) {
             nl = partition_sparse_range(s, m, begin, neg, pos, threshold);
+        } else if (gathered) {
+            nl = partition_gathered(s, ws_.vals.data(), m, threshold, ml);
         } else {
             Best candidate;
             candidate.feature = f;
@@ -1247,10 +1317,16 @@ private:
         return true;
     }
 
+    // Proxy of the candidate whose left child currently holds ws_.l.
+    inline double candidate_proxy(double wl, double wr) const noexcept {
+        return reg_ ? crit_.mse_proxy(ws_.l.data(), ws_.t.data(), wl, wr)
+                    : crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wr);
+    }
+
     inline void consider(int f, double v0, double v1, bool inf_threshold, bool pass_left, int nl, int nm,
                          int m, double wl, double wt, Best& best) {
         const double wr = wt - wl;
-        const double sc = crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wr);
+        const double sc = candidate_proxy(wl, wr);
         if (sc > best.proxy) {
             best.proxy = sc;
             best.feature = f;
@@ -1603,14 +1679,66 @@ private:
         wl -= s.w;
     }
 
-    // ClassificationCriterion.update(new_pos): move samples [pos, new_pos) to the
-    // left child, adding from pos forward when that is the shorter walk, or else
+    // RegressionCriterion.init: the node's sums of w * y per output, in sample
+    // order, and its weight. Each product is rounded before it joins the sum;
+    // the sum of w * y * y (kept in sq_total_) takes it fused.
+    double node_totals(const Sample* s, int m, double* __restrict t) noexcept {
+        const int outs = ds_.outputs;
+        const double* __restrict y = ds_.target;
+        std::fill_n(t, outs, 0.);
+        double sq = 0., wt = 0.;
+        for (int i = 0; i < m; ++i) {
+            const double w = s[i].w;
+            const double* __restrict yr = y + std::size_t(s[i].row) * std::size_t(outs);
+            for (int o = 0; o < outs; ++o) {
+                const double wy = w * yr[o];
+                t[o] += wy;
+                sq = std::fma(wy, yr[o], sq);
+            }
+            wt += w;
+        }
+        sq_total_ = sq;
+        return wt;
+    }
+
+    // MSE.children_impurity: add w * y * y of samples [a, b), in order, to `sq`.
+    double sum_squares(const Sample* s, int a, int b, double sq) const noexcept {
+        const int outs = ds_.outputs;
+        const double* __restrict y = ds_.target;
+        for (int i = a; i < b; ++i) {
+            const double w = s[i].w;
+            const double* __restrict yr = y + std::size_t(s[i].row) * std::size_t(outs);
+            for (int o = 0; o < outs; ++o) sq = std::fma(w * yr[o], yr[o], sq);
+        }
+        return sq;
+    }
+
+    // RegressionCriterion.update moves one sample with a fused w * y.
+    inline void add_target(const Sample& s, double* __restrict l, double& wl) const noexcept {
+        const double* __restrict yr = ds_.target + std::size_t(s.row) * std::size_t(ds_.outputs);
+        for (int o = 0; o < ds_.outputs; ++o) l[o] = std::fma(s.w, yr[o], l[o]);
+        wl += s.w;
+    }
+
+    inline void sub_target(const Sample& s, double* __restrict l, double& wl) const noexcept {
+        const double* __restrict yr = ds_.target + std::size_t(s.row) * std::size_t(ds_.outputs);
+        for (int o = 0; o < ds_.outputs; ++o) l[o] = std::fma(-s.w, yr[o], l[o]);
+        wl -= s.w;
+    }
+
+    // Criterion.update(new_pos): move samples [pos, new_pos) to the left child,
+    // adding from pos forward when that is the shorter walk, or else
     // restarting from the node totals (reverse_reset) and subtracting
-    // [new_pos, end) from the end backward.
+    // [new_pos, end) from the end backward. Classification and regression
+    // share the rule.
     inline void update_faithful(const Sample* s, int m, int& pos, int new_pos, double* __restrict l,
                                 double& wl, double wt, const double* missing_weight = nullptr) const noexcept {
         if (new_pos - pos <= m - new_pos) {
-            for (int p = pos; p < new_pos; ++p) add_sample(s[p], l, wl);
+            if (reg_) {
+                for (int p = pos; p < new_pos; ++p) add_target(s[p], l, wl);
+            } else {
+                for (int p = pos; p < new_pos; ++p) add_sample(s[p], l, wl);
+            }
         } else {
             if (missing_weight) {
                 for (int k = 0; k < ds_.kt; ++k) l[k] = ws_.t[k] - ws_.m[k];
@@ -1619,7 +1747,11 @@ private:
                 std::copy(ws_.t.begin(), ws_.t.end(), l);
                 wl = wt;
             }
-            for (int p = m - 1; p >= new_pos; --p) sub_sample(s[p], l, wl);
+            if (reg_) {
+                for (int p = m - 1; p >= new_pos; --p) sub_target(s[p], l, wl);
+            } else {
+                for (int p = m - 1; p >= new_pos; --p) sub_sample(s[p], l, wl);
+            }
         }
         pos = new_pos;
     }
@@ -1757,6 +1889,18 @@ private:
     double sum_missing(const Sample* s, int nn, int m) {
         double wm = 0.;
         std::fill(ws_.m.begin(), ws_.m.end(), 0.);
+        if (reg_) {
+            // RegressionCriterion.init_missing rounds each product first.
+            const int outs = ds_.outputs;
+            double* __restrict sm = ws_.m.data();
+            for (int i = nn; i < m; ++i) {
+                const double w = s[i].w;
+                const double* __restrict yr = ds_.target + std::size_t(s[i].row) * std::size_t(outs);
+                for (int o = 0; o < outs; ++o) sm[o] += w * yr[o];
+                wm += w;
+            }
+            return wm;
+        }
         for (int i = nn; i < m; ++i) add_sample(s[i], ws_.m.data(), wm);
         return wm;
     }
@@ -1795,7 +1939,10 @@ private:
 
     // Recompute impurity with the missing rows still at the end, then move
     // them into the left child if needed. These swaps set the child row order.
-    double partition_legacy_missing(Sample* s, int m, const Best& best, double wt, double* cl) {
+    // For regression, `sq_left` receives the left child's sum of w * y * y:
+    // its non-missing samples first, then the missing block if it goes left.
+    double partition_legacy_missing(Sample* s, int m, const Best& best, double wt, double* cl,
+                                    double& sq_left) {
         const float* col = ds_.col(best.feature);
         const int nn = m - best.n_missing;
         int end = m - 1, right = nn - 1, i = 0;
@@ -1810,6 +1957,10 @@ private:
         }
         if (i != split) throw std::runtime_error("random forest split partition mismatch");
         const double wl = legacy_left_weight(s, nn, m, split, best.missing_left, wt, cl);
+        if (reg_) {
+            sq_left = sum_squares(s, 0, split, 0.);
+            if (best.missing_left) sq_left = sum_squares(s, nn, m, sq_left);
+        }
         if (best.missing_left) {
             for (int j = 0; j < best.n_missing; ++j) std::swap(s[split + j], s[m - 1 - j]);
         }
@@ -1899,6 +2050,26 @@ private:
             }
         }
         return true;
+    }
+
+    // partition_inplace for a random candidate whose values were gathered in
+    // sample order: the same swaps, applied to the samples and their values
+    // together, as scikit-learn's partition_samples does.
+    static int partition_gathered(Sample* __restrict s, float* __restrict values, int m, double thr,
+                                  bool missing_left) noexcept {
+        int ps = 0, pe = m;
+        while (ps < pe) {
+            const float v = values[ps];
+            const bool left = (v != v) ? missing_left : (double(v) <= thr);
+            if (left) {
+                ++ps;
+            } else {
+                --pe;
+                std::swap(s[ps], s[pe]);
+                values[ps] = values[pe];  // positions from pe on are settled
+            }
+        }
+        return ps;
     }
 
     // partition_samples_final: in-place swaps from both ends of the node.
