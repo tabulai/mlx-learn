@@ -27,7 +27,12 @@ from sklearn import __version__ as sklearn_version
 from sklearn.utils.estimator_checks import check_estimator
 
 from mlxlearn.decomposition import PCA
-from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from mlxlearn.ensemble import (
+    ExtraTreesClassifier,
+    ExtraTreesRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
 from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
@@ -62,6 +67,10 @@ INHERITED_FAILURES: dict[str, set[str]] = {
         "check_sample_weight_equivalence_on_dense_data",
         "check_sample_weight_equivalence_on_sparse_data",
     },
+    "RandomForestRegressor": {
+        "check_sample_weight_equivalence_on_dense_data",
+        "check_sample_weight_equivalence_on_sparse_data",
+    },
 }
 # scikit-learn 1.9's weighted bootstrap added this expected failure.
 if tuple(int(part) for part in sklearn_version.split(".")[:2]) >= (1, 9):
@@ -90,6 +99,8 @@ LAYER1 = [
     DecisionTreeClassifier,
     RandomForestClassifier,
     ExtraTreesClassifier,
+    RandomForestRegressor,
+    ExtraTreesRegressor,
 ]
 LAYER2 = [
     patched.NearestNeighbors,
@@ -170,6 +181,8 @@ def test_inherited_failures_match_what_sklearn_declares():
         (sklearn.linear_model.Ridge, "Ridge"),
         (sklearn.ensemble.RandomForestClassifier, "RandomForestClassifier"),
         (sklearn.ensemble.ExtraTreesClassifier, "ExtraTreesClassifier"),
+        (sklearn.ensemble.RandomForestRegressor, "RandomForestRegressor"),
+        (sklearn.ensemble.ExtraTreesRegressor, "ExtraTreesRegressor"),
     ):
         declared = set(get_expected(base()))
         assert INHERITED_FAILURES.get(name, set()) == declared, (

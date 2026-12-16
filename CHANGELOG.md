@@ -6,6 +6,63 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mlxlearn.ensemble.RandomForestRegressor` and
+  `mlxlearn.ensemble.ExtraTreesRegressor` train squared-error forests on dense
+  input with missing values, SciPy sparse input and single- or multi-output
+  targets. Sample weights, bootstrap options, out-of-bag scoring, pruning
+  and warm starts are shared with the classifiers. Every tree matches the
+  installed scikit-learn (1.7, 1.8 or 1.9) bit for bit, including impurities
+  and node means: the native builder keeps scikit-learn's sample order, so
+  each sum of `sample_weight * y` rounds the same way. Fits with missing
+  values follow the corrected partition from 1.8 and can differ from
+  scikit-learn 1.7, as for the classifiers. `predict` equals scikit-learn's
+  result at one job. Training and prediction run on the CPU.
+  Other criteria, `max_leaf_nodes` and `monotonic_cst` are unsupported.
+  Keeping the order does not mean repeating scikit-learn's work: random
+  forests read a node's order from feature lists sorted once per fit wherever
+  values are distinct, fits whose sums are exact (integer targets with integer
+  weights) skip the order, and exact replicas of scikit-learn's introsort and
+  partition handle the rest. With 100 trees on an M4 Max and 20,000 to 100,000
+  rows, the random forest fit 2.65× to 8.31× as fast as scikit-learn 1.9.1 on
+  all 16 cores (6.1× to 8.3× on continuous, integer and multi-output targets)
+  and extra trees 2.06× to 3.87×; on the 342-row diabetes data they were 14.9×
+  and 8.2× as fast. Random forests on features with few distinct values and
+  extra trees on float targets gain the least.
+  [Support matrix](docs/support_matrix.md#forest-regressors) ·
+  [benchmarks](README.md#forest-regression)
+- `exact_parity`, a configuration option (default `True`). Inside
+  `mlxlearn.config_context(exact_parity=False)`, or after
+  `mlxlearn.set_config(exact_parity=False)`, `RandomForestRegressor` and
+  `ExtraTreesRegressor` trade their bit-identical trees for speed on float
+  targets: the builder adds `sample_weight * y` in any order and uses
+  order-free searches, namely histograms for features with few distinct
+  values, presorted lists without replays of scikit-learn's sort, and extra-trees
+  thresholds scored with comparison masks instead of a replay of its
+  partition. Trees then match scikit-learn's statistically: a split can differ
+  where candidates tie within rounding, every split is still the best of its
+  candidates up to rounding, and held-out R² stays within scikit-learn's
+  seed-to-seed spread.
+  Integer targets with integer weights, and sparse input, still give
+  scikit-learn's trees. The setting is per thread and read when a fit starts;
+  classifiers are unaffected. With 100 trees on an M4 Max against
+  scikit-learn 1.9.1 on all 16 cores, random forests on 16-level integer
+  features fit 7.32× as fast (2.62× with exact parity) and extra trees on
+  float targets 2.66× to 4.96× (1.97× to 3.33×).
+  [Support matrix](docs/support_matrix.md#forest-regressors) ·
+  [benchmarks](README.md#faster-trees-for-float-targets)
+
+### Changed
+
+- The forest classifiers and regressors share one base class for training,
+  warm starts, query plans and tree inspection. Classifier results are unchanged.
+- Forest fits that keep scikit-learn's sample order (classifiers with
+  fractional weights, and the regressors) sort tied feature values with a
+  faster exact replica of scikit-learn's introsort, and partition samples with
+  a closed form of scikit-learn's two-pointer loop that places them from NEON
+  comparison masks. The trees are unchanged.
+
 ## [0.1.11] — 2026-12-14
 
 ### Added

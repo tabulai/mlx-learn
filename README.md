@@ -55,13 +55,13 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
 | `mlxlearn.ensemble.RandomForestClassifier` | 0.1.11, exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
 | `mlxlearn.ensemble.ExtraTreesClassifier` | 0.1.11, randomized thresholds with multithreaded CPU and hybrid Metal training |
+| `mlxlearn.ensemble.RandomForestRegressor`, `mlxlearn.ensemble.ExtraTreesRegressor` | unreleased, [squared-error forests](#forest-regression) identical to scikit-learn's node for node, with missing values, sparse inputs and multi-output targets; [faster with `exact_parity=False`](#faster-trees-for-float-targets) |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
 | `mlxlearn.cluster.OMeans` | 0.1.5; Metal GPU, e-means with a two-level centroid search |
 | `DBSCAN`, `TSNE` | planned, 0.2.x |
 | `SVR`, `NuSVR`, `NuSVC` | deferred — will not ship until they implement the true objective |
-| `RandomForestRegressor`, `ExtraTreesRegressor` | out of scope |
 
 ## Decision tree classification
 
@@ -447,6 +447,132 @@ and [byte conversion for both forests](benchmarks/results/forest-byte-training-m
 python -m benchmarks.random_forest_mnist --estimator extra-trees --include-gpu --skip-sk1 --repeats 5 --predict-repeats 9
 ```
 
+## Forest regression
+
+```python
+from mlxlearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
+
+forest = RandomForestRegressor(n_estimators=100, random_state=42)
+forest.fit(X_train, y_train)          # dense with NaN, SciPy sparse, or multi-output y
+predictions = forest.predict(X_test)  # the mean of the trees' leaf values
+```
+
+Both regressors train with `criterion="squared_error"` and build the same
+trees as the installed scikit-learn, node for node: structure, thresholds,
+impurities, node weights and node means are equal bit for bit. A regression
+tree sums `sample_weight * y`, which rounds, so scikit-learn's splits and leaf
+means depend on the order in which it visits samples. The native builder keeps
+that order, unless every sum is exact, and the fused multiply-adds of
+scikit-learn's compiled criterion.
+`predict` equals scikit-learn's result bit for bit when scikit-learn runs one
+job. Training and prediction run on the CPU, with one thread per tree. See the
+[support matrix](docs/support_matrix.md#forest-regressors) for options, version
+differences and what is unsupported.
+
+**100 trees on an idle Apple M4 Max** (16 CPU cores; scikit-learn 1.9.1; median
+of three rounds, with the two libraries timed in turn; `predict` on 10,000 rows,
+20,000 for the 100,000-row cases and 100 for diabetes, including compiling the
+mlx-learn query plan). Every tree matched scikit-learn's in every case.
+All-core ratios vary by about 10% from run to run.
+
+| RandomForestRegressor (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict` mlx-learn / sklearn (ms) |
+|---|---:|---:|---:|
+| Continuous features (`20,000 × 16`) | 140.5 / 1,097.0 / 10,741.3 | **7.81×** / 76.4× | 12.1 / 29.4 |
+| Continuous features (`20,000 × 64`) | 546.5 / 4,413.4 / 41,354.7 | **8.08×** / 75.7× | 10.3 / 16.7 |
+| Depth 8 (`100,000 × 16`) | 683.0 / 4,184.8 / 43,225.8 | **6.13×** / 63.3× | 1.7 / 15.8 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 1,213.1 / 3,210.2 / 36,938.0 | **2.65×** / 30.4× | 2.6 / 27.8 |
+| Integer targets (`20,000 × 16`) | 114.3 / 948.9 / 10,656.2 | **8.31×** / 93.3× | 10.0 / 24.3 |
+| 10% missing (`20,000 × 16`) | 272.2 / 1,131.0 / 11,692.3 | **4.15×** / 43.0× | 11.2 / 25.0 |
+| Sparse CSR at 2% density (`20,000 × 500`) | 2,328.3 / 7,269.2 / 70,307.6 | **3.12×** / 30.2× | 11.1 / 28.1 |
+| Three outputs (`20,000 × 16`) | 156.5 / 959.8 / 11,177.4 | **6.13×** / 71.4× | 10.1 / 16.6 |
+| Diabetes (`342 × 10`) | 2.3 / 35.1 / 69.7 | **14.93×** / 29.7× | 0.8 / 12.8 |
+
+| ExtraTreesRegressor (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict` mlx-learn / sklearn (ms) |
+|---|---:|---:|---:|
+| Continuous features (`20,000 × 16`) | 194.0 / 429.1 / 4,226.9 | **2.21×** / 21.8× | 13.9 / 28.6 |
+| Continuous features (`20,000 × 64`) | 687.0 / 1,814.3 / 15,174.3 | **2.64×** / 22.1× | 13.8 / 31.6 |
+| Depth 8 (`100,000 × 16`) | 177.8 / 571.0 / 6,238.3 | **3.21×** / 35.1× | 1.7 / 16.8 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 456.9 / 1,499.8 / 15,961.5 | **3.28×** / 34.9× | 3.0 / 14.3 |
+| Integer targets (`20,000 × 16`) | 144.7 / 455.1 / 4,146.8 | **3.14×** / 28.7× | 12.2 / 31.6 |
+| 10% missing (`20,000 × 16`) | 203.1 / 502.2 / 4,720.5 | **2.47×** / 23.2× | 13.7 / 32.1 |
+| Sparse CSR at 2% density (`20,000 × 500`) | 3,110.3 / 12,032.6 / 102,393.4 | **3.87×** / 32.9× | 15.3 / 36.8 |
+| Three outputs (`20,000 × 16`) | 208.1 / 427.9 / 4,569.0 | **2.06×** / 22.0× | 14.6 / 28.1 |
+| Diabetes (`342 × 10`) | 2.5 / 20.8 / 47.3 | **8.20×** / 18.6× | 0.6 / 16.3 |
+
+Keeping scikit-learn's order does not mean repeating its work. A feature whose
+values in a node are all distinct has only one ascending order, so random
+forests read it from lists sorted once per fit. Integer targets with integer
+weights sum exactly in any order, so those fits skip the order and use
+histograms. Where the order does matter, exact replicas of scikit-learn's
+introsort (for tied values) and of its partition (for extra trees) run faster
+than the originals. Extra trees on float targets, which replay scikit-learn's
+partition for every candidate split, and random forests on features with few
+distinct values, which replay its sort at every node, gain the least.
+
+Reproduce with `python -m benchmarks.forest_regression --repeats 3 --output results.json`.
+[Raw M4 Max JSON](benchmarks/results/forest-regression-m4-max-2026-12-15.json).
+
+### Faster trees for float targets
+
+Those two cases can trade the bit-identical trees for speed. With
+`exact_parity=False` the builder adds `sample_weight * y` in any order, as it
+adds class counts for the classifiers:
+
+```python
+import mlxlearn
+from mlxlearn.ensemble import ExtraTreesRegressor
+
+with mlxlearn.config_context(exact_parity=False):
+    forest = ExtraTreesRegressor(n_estimators=100).fit(X_train, y_train)
+```
+
+Random forests then use histograms for features with few distinct values and
+read presorted lists without replaying scikit-learn's sort of tied values.
+Extra trees score each random threshold with comparison masks instead of
+replaying scikit-learn's partition. The trees match scikit-learn's
+statistically rather than bit for bit: where two candidate splits score the
+same to within rounding, either may win, and the random draws in the rest of
+the tree follow from that choice. Every split is still the best of its
+candidates up to rounding, and held-out R² stays within scikit-learn's own
+seed-to-seed spread.
+Integer targets with integer weights still give scikit-learn's trees, because
+their sums never round, and so does sparse input, which keeps the ordered
+search in both modes. The setting is read when a fit starts and, like every
+mlx-learn setting, belongs to the current thread: fits that joblib runs in
+other threads or processes use the default. `patch_sklearn()` does not replace
+scikit-learn's forests, so the setting applies to the classes imported from
+`mlxlearn.ensemble`.
+
+**100 trees on the same M4 Max, both modes.** Each case ran in its own process
+after 45 seconds idle; within a case the exact mode, `exact_parity=False` and
+scikit-learn 1.9.1 on all 16 cores were timed in turn (median of three rounds).
+R² is on the held-out query rows.
+
+| RandomForestRegressor (train rows × features) | Fit exact / order-free / sklearn all cores (ms) | Speedup over sklearn, exact → order-free | Held-out R² order-free / sklearn |
+|---|---:|---:|---:|
+| Continuous features (`20,000 × 16`) | 132.7 / 116.2 / 970.4 | 7.31× → **8.35×** | 0.9215 / 0.9215 |
+| Continuous features (`20,000 × 64`) | 455.7 / 379.2 / 3,819.9 | 8.38× → **10.07×** | 0.9038 / 0.9038 |
+| Depth 8 (`100,000 × 16`) | 597.3 / 280.7 / 3,742.7 | 6.27× → **13.34×** | 0.8591 / 0.8591 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 1,218.8 / 436.9 / 3,197.8 | 2.62× → **7.32×** | 0.9181 / 0.9181 |
+| 10% missing (`20,000 × 16`) | 275.9 / 224.9 / 1,231.0 | 4.46× → **5.47×** | 0.8097 / 0.8094 |
+| Three outputs (`20,000 × 16`) | 168.0 / 143.3 / 985.8 | 5.87× → **6.88×** | 0.6294 / 0.6294 |
+
+| ExtraTreesRegressor (train rows × features) | Fit exact / order-free / sklearn all cores (ms) | Speedup over sklearn, exact → order-free | Held-out R² order-free / sklearn |
+|---|---:|---:|---:|
+| Continuous features (`20,000 × 16`) | 175.2 / 124.2 / 413.8 | 2.36× → **3.33×** | 0.9302 / 0.9302 |
+| Continuous features (`20,000 × 64`) | 652.2 / 438.3 / 1,683.4 | 2.58× → **3.84×** | 0.9167 / 0.9167 |
+| Depth 8 (`100,000 × 16`) | 167.3 / 110.4 / 527.5 | 3.15× → **4.78×** | 0.8482 / 0.8482 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 414.6 / 278.4 / 1,381.9 | 3.33× → **4.96×** | 0.9213 / 0.9213 |
+| 10% missing (`20,000 × 16`) | 221.1 / 189.1 / 504.6 | 2.28× → **2.67×** | 0.8082 / 0.8082 |
+| Three outputs (`20,000 × 16`) | 229.9 / 170.7 / 453.6 | 1.97× → **2.66×** | 0.5957 / 0.5957 |
+
+The integer-target, sparse and diabetes cases (diabetes targets are integers)
+built scikit-learn's trees in both modes, in about the same time. The
+benchmark reports both modes; reproduce one case with
+`python -m benchmarks.forest_regression --estimator extra-trees --case continuous --repeats 3 --skip-sk1`.
+(Run back to back, the later cases slowed down as the laptop warmed up, hence
+one process per case.) [Raw JSON](benchmarks/results/forest-regression-order-free-m4-max-2026-12-15.json).
+
 ## Recent benchmark highlights
 
 - **Dense regression (0.1.9).** On an M4 Max, cold `LinearRegression` fits ran
@@ -705,6 +831,7 @@ mlxlearn.set_config(
     fallback_policy="warn",     # "warn" | "raise" | "silent"
     output_type="numpy",        # 0.1.0: NumPy in, NumPy out
     deterministic=True,
+    exact_parity=True,          # False: faster forest regressors, statistically equal to scikit-learn
     random_state=0,
     diagnostics=True,
 )

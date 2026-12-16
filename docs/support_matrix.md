@@ -73,6 +73,8 @@ The latest release benchmarks use MLX 0.32.4.
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 | `ensemble.RandomForestClassifier` | 0.1.11 | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
 | `ensemble.ExtraTreesClassifier` | 0.1.11 | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.RandomForestRegressor` | unreleased | exact CART forests with `squared_error`; missing values; sparse input; multi-output targets; CPU training and prediction | other criteria, `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesRegressor` | unreleased | randomized splits with `squared_error`, same inputs as the random forest regressor | other criteria, `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -233,13 +235,140 @@ order, outputs, classes, sample count, bootstrap size and draw weights.
 A failed fit preserves the previous fitted model. Setting `n_jobs=0` raises
 `ValueError`.
 
+#### Forest regressors
+
+`RandomForestRegressor` and `ExtraTreesRegressor` are available directly from
+`mlxlearn.ensemble`. They train with `criterion="squared_error"` on dense input
+with NaN, finite SciPy sparse input and single- or multi-output float targets.
+Sample weights, bootstrap sampling with `max_samples`, sample and weight
+limits, `min_impurity_decrease`, `ccp_alpha`, `oob_score` (R² or a callable)
+and `warm_start` work as for the classifiers. `absolute_error`, `poisson`,
+`max_leaf_nodes` and `monotonic_cst` raise `UnsupportedParameterError`.
+scikit-learn 1.9 maps the deprecated `friedman_mse` to `squared_error`; on 1.7
+and 1.8, where it is a separate criterion, it is unsupported.
+
+Every tree matches the installed scikit-learn node for node: structure,
+thresholds, impurities, node weights and node means are equal bit for bit.
+A regression tree sums `sample_weight * y`, which rounds for almost every
+target, so scikit-learn's splits and leaf means depend on the order in which it
+visits samples. The native builder keeps that order, including scikit-learn's
+sort for tied feature values, its in-place partitions and its forward-or-backward
+update of the left child's sums, and reproduces the fused multiply-adds of its
+compiled criterion. As for the classifiers, fits with missing values follow the
+corrected partition from 1.8 and can differ from scikit-learn 1.7.
+
+Keeping that order does not require scikit-learn's work at every node:
+
+- **Presorted rows.** Dense random forests sort every feature's rows once and
+  split those lists into each node's children. scikit-learn sorts a node's rows
+  again for every feature it tries, with an unstable sort, but a feature whose
+  values in the node are all distinct has only one ascending order, which the
+  list already holds. Only features with tied values replay scikit-learn's sort,
+  and they use the list as the sorted reference, so only the runs that contain
+  ties are partitioned. Features with at most 256 distinct values tie in every
+  large node and always replay the sort. When values are missing, only
+  scikit-learn's swaps that move them to the end are replayed. Every split
+  partitions the lists of all features, while they save the sorts of only the
+  `max_features` drawn ones, so the lists are kept only when there are at most
+  3 features per drawn feature (6 when the order does not matter, below);
+  otherwise each node sorts as scikit-learn does.
+- **scikit-learn's sort, faster.** The replay of scikit-learn's introsort
+  (median-of-three pivots, three-way partitions, heapsort past the depth
+  budget, and insertion sort for short runs in 1.9) leaves exactly the same
+  order of tied values. It replaces the item-by-item partition loop by
+  branch-free passes, sorts runs of up to 64 items with sorting networks and
+  runs the introsort only where two values tie.
+- **Exact sums.** When every `sample_weight * y` and `sample_weight * y * y` sum
+  is exactly representable (for example integer targets with integer weights,
+  below about 2**52), no addition rounds and any order gives scikit-learn's
+  bits. These fits skip the order entirely and use histograms for features with
+  few distinct values.
+- **Sparse input.** A node's nonzero entries are gathered row by row, in the
+  ascending row order in which scikit-learn's extraction visits them, so a
+  feature without nonzeros in the node costs one lookup.
+- **Extra trees** replay scikit-learn's partition for every drawn feature, the
+  one part of its random splitter that depends on the order. Its result has a
+  closed form (rows that stay left keep their place, the j-th right-going row
+  near the front trades places with the j-th left-going row counted from the
+  back, and the other right-going rows shift by one), so rows are placed from
+  NEON comparison masks instead of swapped one at a time. Random forests use
+  the same kernel for their final partition of each node. With up to 8 outputs
+  the left child's sums accumulate in local variables (registers for up to 3
+  outputs), and a node of two samples takes a shortcut through the same
+  draws, swaps and sums.
+
+The presorted lists cost 8 bytes per value for the dataset and for each worker
+thread; fits whose lists would exceed 4 GiB in total sort per node instead.
+
+**Trading exact parity for speed.** Fitting inside
+`mlxlearn.config_context(exact_parity=False)`, or after
+`mlxlearn.set_config(exact_parity=False)`, lets the builder add
+`sample_weight * y` in any order, as the classifiers do with class counts.
+Fits then use order-free searches across both dense and sparse inputs:
+
+- random forests read every feature's presorted list without replaying
+  scikit-learn's sort of tied values, with lists kept when there are at most 6
+  features per drawn feature, and switch small nodes (`≤ 128` rows) to an
+  L1-resident mini-presort builder;
+- features with at most 256 distinct values use histograms (with sibling
+  histogram subtraction across child nodes) in every node of at least
+  `values × (outputs + 2) / 4` rows, and get lists only when the trees can
+  split smaller nodes;
+- extra trees evaluate drawn thresholds in vertical 4-feature SIMD blocks
+  (with unbiased randomized tie-breaking) and fused small-subtree recursion
+  without replaying scikit-learn's per-feature partition;
+- sparse inputs build per-node active CSR feature lists and use sparse nonzero
+  histogram subtraction on low-cardinality features;
+- single-tree (or few-tree) fits parallelize across top-level frontier subtrees
+  across all CPU workers.
+
+The trees then match scikit-learn's statistically rather than bit for bit.
+Where two candidate splits score the same to within rounding, either may win,
+and the random draws in the rest of the tree follow from that choice, so a
+single tree can differ from scikit-learn's as much as a tree grown from another
+seed. Every split is still the best of its candidates up to rounding (all
+thresholds for random forests, the drawn ones for extra trees), every node
+value is the weighted mean of its rows, and held-out R² matches scikit-learn's
+within its own seed-to-seed spread across dense, integer-target, sparse,
+missing, multi-output, and weighted inputs. Fits stay deterministic. For
+bit-for-bit parity with scikit-learn (including integer targets and sparse
+inputs), keep the default `exact_parity=True`.
+
+The setting is read when a fit starts, and like every mlx-learn setting it
+belongs to the current thread: fits that joblib runs in other threads or
+processes use the default. `patch_sklearn()` does not replace scikit-learn's
+forests, so the setting applies to the classes imported from
+`mlxlearn.ensemble`. The fit's diagnostic solver name ends in `-order-free`.
+
+| Regressor fit | Engine |
+|---|---|
+| Every supported input | Multithreaded native CPU splitter, one thread per tree. Explicit `device="gpu"` raises `UnsupportedInputError`. |
+
+`predict` returns the mean of the trees' leaf values, summed in tree order and
+then divided by the number of trees. This equals scikit-learn's result bit for
+bit when scikit-learn uses one job; with more jobs scikit-learn adds the trees
+in whatever order its threads finish. Queries run on the CPU for every device
+setting, with the same breadth-first and preorder plans as the classifiers.
+Out-of-bag predictions, `apply`, `decision_path`, `feature_importances_` and
+`estimators_samples_` are supported. So is `sklearn.inspection.partial_dependence`,
+including its recursion method, which scikit-learn offers for the random forest
+and for single trees but not for extra-trees forests. Member trees are
+`DecisionTreeRegressor` or `ExtraTreeRegressor` instances that share the
+forest's packed storage. Training needs the native CPU extension; a fitted
+forest still predicts without it.
+
+Two differences from scikit-learn remain, both shared with the classifiers.
+Sample weights that sum to zero raise `ValueError`, where scikit-learn before
+1.9 fits a degenerate forest. With more than one job, scikit-learn's own
+`predict` can differ from its one-job result in the last bits; mlx-learn
+always returns the one-job result.
+
 ### Not shipped, and why
 
 | | |
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
 | `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
-| `RandomForestRegressor`, `ExtraTreesRegressor` | Out of scope. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
 
 ## Array boundary
