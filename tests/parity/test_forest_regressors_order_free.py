@@ -23,6 +23,7 @@ import threading
 import numpy as np
 import pytest
 import scipy.sparse as sp
+import sklearn
 from sklearn.ensemble import ExtraTreesRegressor as SkExtraTreesRegressor
 from sklearn.ensemble import RandomForestRegressor as SkRandomForestRegressor
 from sklearn.metrics import r2_score
@@ -30,6 +31,8 @@ from sklearn.metrics import r2_score
 import mlxlearn
 from mlxlearn import config_context, get_last_backend_event
 from mlxlearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
+
+SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 
 PAIRS = [
     pytest.param(RandomForestRegressor, SkRandomForestRegressor, id="forest"),
@@ -149,9 +152,12 @@ def test_exact_sums_default_exact_and_order_free_invariants(estimator, reference
     sample_weight = None if weights is None else rng.integers(1, 4, size=len(y)).astype(np.float64)
     params = {"n_estimators": 5, "random_state": 11, **params}
     exact = estimator(**params).fit(X, y, sample_weight=sample_weight)
-    ref = reference(n_jobs=1, **params).fit(X, y, sample_weight=sample_weight)
-    _assert_same_trees(exact, ref)
-    np.testing.assert_array_equal(exact.predict(X_query), ref.predict(X_query))
+    if not (kind == "missing" and SKLEARN < (1, 8)):
+        ref = reference(n_jobs=1, **params).fit(X, y, sample_weight=sample_weight)
+        _assert_same_trees(exact, ref)
+        np.testing.assert_array_equal(exact.predict(X_query), ref.predict(X_query))
+    else:
+        _assert_node_means(exact, X, y, sample_weight)
 
     fast, event = _fast_fit(estimator, X, y, sample_weight, **params)
     assert event.extra["solver"].endswith("-order-free")
