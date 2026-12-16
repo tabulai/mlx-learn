@@ -304,17 +304,23 @@ thread; fits whose lists would exceed 4 GiB in total sort per node instead.
 `mlxlearn.config_context(exact_parity=False)`, or after
 `mlxlearn.set_config(exact_parity=False)`, lets the builder add
 `sample_weight * y` in any order, as the classifiers do with class counts.
-Dense fits then use order-free searches:
+Fits then use order-free searches across both dense and sparse inputs:
 
 - random forests read every feature's presorted list without replaying
   scikit-learn's sort of tied values, with lists kept when there are at most 6
-  features per drawn feature;
-- features with at most 256 distinct values use histograms in every node of
-  at least `values × (outputs + 2) / 4` rows, and get lists only when the trees
-  can split smaller nodes;
-- a node stores its `sample_weight * y` contiguously once, and extra trees
-  score each random threshold with comparison masks over it instead of
-  replaying scikit-learn's partition.
+  features per drawn feature, and switch small nodes (`≤ 128` rows) to an
+  L1-resident mini-presort builder;
+- features with at most 256 distinct values use histograms (with sibling
+  histogram subtraction across child nodes) in every node of at least
+  `values × (outputs + 2) / 4` rows, and get lists only when the trees can
+  split smaller nodes;
+- extra trees evaluate drawn thresholds in vertical 4-feature SIMD blocks
+  (with unbiased randomized tie-breaking) and fused small-subtree recursion
+  without replaying scikit-learn's per-feature partition;
+- sparse inputs build per-node active CSR feature lists and use sparse nonzero
+  histogram subtraction on low-cardinality features;
+- single-tree (or few-tree) fits parallelize across top-level frontier subtrees
+  across all CPU workers.
 
 The trees then match scikit-learn's statistically rather than bit for bit.
 Where two candidate splits score the same to within rounding, either may win,
@@ -322,11 +328,11 @@ and the random draws in the rest of the tree follow from that choice, so a
 single tree can differ from scikit-learn's as much as a tree grown from another
 seed. Every split is still the best of its candidates up to rounding (all
 thresholds for random forests, the drawn ones for extra trees), every node
-value is the weighted mean of its rows, and held-out R² matches scikit-learn's within its
-own seed-to-seed spread. Fits stay deterministic. Integer targets with integer
-weights, whose sums never round, still give scikit-learn's trees, and so does
-sparse input: its ordered search measured faster than the order-free one on
-regression targets, so it is used in both modes.
+value is the weighted mean of its rows, and held-out R² matches scikit-learn's
+within its own seed-to-seed spread across dense, integer-target, sparse,
+missing, multi-output, and weighted inputs. Fits stay deterministic. For
+bit-for-bit parity with scikit-learn (including integer targets and sparse
+inputs), keep the default `exact_parity=True`.
 
 The setting is read when a fit starts, and like every mlx-learn setting it
 belongs to the current thread: fits that joblib runs in other threads or

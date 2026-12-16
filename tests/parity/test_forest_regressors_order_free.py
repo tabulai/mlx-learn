@@ -1,18 +1,23 @@
 """The forest regressors under ``exact_parity=False``.
 
-The builder then adds ``sample_weight * y`` in any order, so where candidate
-splits tie within rounding it can choose another split than scikit-learn, and
+The builder then adds ``sample_weight * y`` in any order and uses order-free
+dense, histogram, sparse, vertical-SIMD and parallel-subtree searches, so where
+candidate splits tie within rounding (or extra trees draw random thresholds in
+a different feature order) it can choose another split than scikit-learn, and
 the random draws of the rest of the tree follow from that choice. These tests
-check what the mode still promises: scikit-learn's trees wherever the sums are
-exact (and on sparse input, which keeps the ordered search), the best split at
-every node up to rounding, node values that are the means of their rows,
-held-out accuracy equal to scikit-learn's within its own run-to-run spread,
-and deterministic fits. The bit-for-bit tests of the default mode are in
-``test_forest_regressors.py``.
+check what the mode promises: the default ``exact_parity=True`` still produces
+scikit-learn's trees bit for bit (including integer targets and sparse inputs),
+while ``exact_parity=False`` guarantees the best split at every node up to
+rounding for random forests, node values that are the weighted means of their
+rows, held-out accuracy equal to scikit-learn's within its own run-to-run
+spread across dense, integer-target, sparse, missing, multi-output and weighted
+inputs, and deterministic fits. The bit-for-bit tests of the default mode are
+in ``test_forest_regressors.py``.
 """
 
 from __future__ import annotations
 
+import pickle
 import threading
 
 import numpy as np
@@ -61,6 +66,11 @@ def _data(kind, seed, n=900, n_query=1500, d=8):
     """Training rows, targets, query rows and query targets of one kind."""
     rng = np.random.default_rng(seed)
     total = n + n_query
+    if kind == "sparse":
+        X = sp.random(total, 30, density=0.1, format="csr", random_state=seed, dtype=np.float32)
+        X.data = np.round(X.data * 4).astype(np.float32)
+        y = X @ rng.normal(size=30) + rng.normal(0.0, 0.3, total)
+        return X[:n], y[:n], X[n:], y[n:]
     if kind == "tied":
         X = rng.integers(0, 6, size=(total, d)).astype(np.float32)
         y = 1.3 * X[:, 0] - 0.9 * X[:, 1] + 0.1 * X[:, 2] * X[:, 3] + rng.normal(0.0, 1.5, total)
@@ -74,7 +84,33 @@ def _data(kind, seed, n=900, n_query=1500, d=8):
         if kind == "multi-output":
             second = np.sin(6 * X[:, 5]) + rng.normal(0.0, 0.2, total)
             y = np.column_stack([y, second, X[:, 6] * X[:, 7]])
+        if kind == "integer":
+            y = np.round(y * 4)
     return X[:n], y[:n], X[n:], y[n:]
+
+
+def _assert_node_means(model, X, y, sample_weight=None):
+    """Every node's sample count, weight and value match the rows reaching it."""
+    y2 = y.reshape(len(y), -1)
+    bootstrap = model.bootstrap
+    for member, drawn in zip(model.estimators_, model.estimators_samples_, strict=True):
+        if bootstrap:
+            counts = np.bincount(drawn, minlength=len(y)).astype(np.float64)
+            weight = counts if sample_weight is None else counts * sample_weight
+        else:
+            weight = np.ones(len(y), dtype=np.float64) if sample_weight is None else sample_weight
+        tree = member.tree_
+        reached = _node_rows(member, X) & (weight > 0)[:, None]
+        node_weight = weight @ reached
+        np.testing.assert_allclose(tree.weighted_n_node_samples, node_weight, rtol=1e-12)
+        np.testing.assert_array_equal(tree.n_node_samples, reached.sum(axis=0))
+        means = (weight[:, None] * y2).T @ reached / node_weight
+        np.testing.assert_allclose(tree.value[:, :, 0], means.T, rtol=1e-9, atol=1e-9)
+        inner = np.flatnonzero(tree.children_left != -1)
+        np.testing.assert_allclose(
+            node_weight[tree.children_left[inner]] + node_weight[tree.children_right[inner]],
+            node_weight[inner], rtol=1e-12,
+        )
 
 
 def test_exact_parity_is_the_default_and_leaves_the_parameters_alone():
@@ -105,33 +141,47 @@ def test_exact_parity_is_the_default_and_leaves_the_parameters_alone():
     ids=["default", "integer-weights", "bootstrap"],
 )
 @pytest.mark.parametrize("estimator, reference", PAIRS)
-def test_exact_sums_still_give_scikit_learns_trees(estimator, reference, params, weights, kind):
-    """Integer targets with integer weights sum exactly in any order."""
+def test_exact_sums_default_exact_and_order_free_invariants(estimator, reference, params, weights, kind):
+    """Integer targets + weights stay bit-exact by default and valid/deterministic under order-free."""
     X, y, X_query, _ = _data(kind, 3, n=600, n_query=200)
     y = np.round(y * 4)
     rng = np.random.default_rng(4)
     sample_weight = None if weights is None else rng.integers(1, 4, size=len(y)).astype(np.float64)
     params = {"n_estimators": 5, "random_state": 11, **params}
-    model, _ = _fast_fit(estimator, X, y, sample_weight, **params)
+    exact = estimator(**params).fit(X, y, sample_weight=sample_weight)
     ref = reference(n_jobs=1, **params).fit(X, y, sample_weight=sample_weight)
-    _assert_same_trees(model, ref)
-    np.testing.assert_array_equal(model.predict(X_query), ref.predict(X_query))
+    _assert_same_trees(exact, ref)
+    np.testing.assert_array_equal(exact.predict(X_query), ref.predict(X_query))
+
+    fast, event = _fast_fit(estimator, X, y, sample_weight, **params)
+    assert event.extra["solver"].endswith("-order-free")
+    _assert_node_means(fast, X, y, sample_weight)
+    again, _ = _fast_fit(estimator, X, y, sample_weight, n_jobs=1, **params)
+    _assert_same_trees(fast, again)
 
 
 @pytest.mark.parametrize("outputs", [1, 2])
 @pytest.mark.parametrize("estimator, reference", PAIRS)
-def test_sparse_input_keeps_scikit_learns_trees(estimator, reference, outputs):
+def test_sparse_input_default_exact_and_order_free_invariants(estimator, reference, outputs):
+    """Sparse input stays bit-exact by default and accelerates cleanly under exact_parity=False."""
     rng = np.random.default_rng(21)
     X = sp.random(500, 30, density=0.1, format="csr", random_state=21, dtype=np.float32)
     X.data = np.round(X.data * 4).astype(np.float32)
     y = X @ rng.normal(size=(30, outputs)) + rng.normal(0.0, 0.3, (500, outputs))
     y = y[:, 0] if outputs == 1 else y
-    model, _ = _fast_fit(estimator, X, y, n_estimators=4, random_state=2)
+    exact = estimator(n_estimators=4, random_state=2).fit(X, y)
     ref = reference(n_estimators=4, random_state=2, n_jobs=1).fit(X, y)
-    _assert_same_trees(model, ref)
+    _assert_same_trees(exact, ref)
+    np.testing.assert_array_equal(exact.predict(X), ref.predict(X))
+
+    fast, event = _fast_fit(estimator, X, y, n_estimators=4, random_state=2)
+    assert event.extra["solver"].endswith("-order-free")
+    _assert_node_means(fast, X, y)
+    again, _ = _fast_fit(estimator, X, y, n_estimators=4, random_state=2, n_jobs=1)
+    _assert_same_trees(fast, again)
 
 
-@pytest.mark.parametrize("kind", ["continuous", "tied", "missing", "multi-output", "weighted"])
+@pytest.mark.parametrize("kind", ["continuous", "tied", "missing", "multi-output", "weighted", "integer", "sparse"])
 @pytest.mark.parametrize("estimator, reference", PAIRS)
 def test_held_out_accuracy_matches_scikit_learn(estimator, reference, kind):
     """Averaged over seeds, R² equals scikit-learn's within its run-to-run spread.
@@ -272,3 +322,32 @@ def test_the_setting_is_per_thread():
         worker.start()
         worker.join()
     _assert_same_trees(fitted["model"], SkRandomForestRegressor(n_jobs=1, **params).fit(X, y))
+
+
+@pytest.mark.parametrize("estimator", [RandomForestRegressor, ExtraTreesRegressor])
+def test_single_tree_parallel_subtrees_and_lazy_values(estimator):
+    """Single-tree order-free fits exercise parallel subtrees, lazy values, pruning, and pickling."""
+    X, y, X_query, _ = _data("continuous", 19, n=1000, n_query=200)
+    params = {"n_estimators": 1, "bootstrap": False, "random_state": 5}
+    first, _ = _fast_fit(estimator, X, y, **params)
+    pred_before = first.predict(X_query)
+    leaves_before = first.apply(X_query)
+    restored_lazy = pickle.loads(pickle.dumps(first))
+    np.testing.assert_array_equal(restored_lazy.predict(X_query), pred_before)
+
+    # Materializing tree_.value / weighted_n_node_samples must not alter predictions or leaves.
+    _assert_node_means(first, X, y)
+    np.testing.assert_array_equal(first.predict(X_query), pred_before)
+    np.testing.assert_array_equal(first.apply(X_query), leaves_before)
+    restored_mat = pickle.loads(pickle.dumps(first))
+    np.testing.assert_array_equal(restored_mat.predict(X_query), pred_before)
+
+    # Repeated multi-threaded single-tree fits are deterministic.
+    again, _ = _fast_fit(estimator, X, y, **params)
+    _assert_same_trees(first, again)
+
+    # Cost-complexity pruning compacts lazy regression nodes cleanly.
+    pruned, _ = _fast_fit(estimator, X, y, ccp_alpha=0.25, **params)
+    assert pruned.estimators_[0].tree_.node_count < first.estimators_[0].tree_.node_count
+    _assert_node_means(pruned, X, y)
+    assert np.isfinite(pruned.predict(X_query)).all()

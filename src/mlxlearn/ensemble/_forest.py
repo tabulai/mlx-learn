@@ -220,27 +220,33 @@ class _ForestTree(Tree):
         self.max_n_classes = int(self.n_classes.max())
         self._weighted_cache = None
         self._value_cache = None
-        # The general builder includes an extra column for fractional weights.
-        # Summing class totals here would round differently from summing samples
-        # in the splitter, affecting probabilities, pruning and importances.
+        # The general builder includes an extra column for fractional weights and
+        # regression targets. Keep raw bytes lazily so fit() avoids eager NumPy
+        # materialization; prepare_query() normalizes regression leaves in C++,
+        # while classifiers and tree inspection materialize on first access.
         width = self.n_outputs * self.max_n_classes
-        if self._is_f64 and len(raw_counts) == self.node_count * (width + 1) * 8:
-            rows = np.frombuffer(raw_counts, dtype=np.float64).reshape(-1, width + 1)
-            self._weighted_cache = rows[:, -1].copy()
-            self._value_cache = (rows[:, :-1] / rows[:, -1:]).reshape(
-                self.node_count, self.n_outputs, self.max_n_classes
-            )
-            # Query compilers must use these values, not renormalize counts.
-            self._raw_counts = None
+        self._has_sep_weight = bool(
+            self._is_f64 and len(raw_counts) == self.node_count * (width + 1) * 8
+        )
 
     def _materialize(self):
         if self._value_cache is None:
-            counts = np.frombuffer(
-                self._raw_counts, dtype=np.float64 if self._is_f64 else np.int32
-            ).reshape(-1, self.n_outputs, self.max_n_classes)
-            weighted = np.sum(counts[:, 0, :], axis=1, dtype=np.float64)
-            self._weighted_cache = weighted
-            self._value_cache = counts / weighted[:, None, None]
+            width = self.n_outputs * self.max_n_classes
+            if getattr(self, "_has_sep_weight", False):
+                rows = np.frombuffer(self._raw_counts, dtype=np.float64).reshape(-1, width + 1)
+                self._weighted_cache = rows[:, -1].copy()
+                self._value_cache = (rows[:, :-1] / rows[:, -1:]).reshape(
+                    self.node_count, self.n_outputs, self.max_n_classes
+                )
+                self._raw_counts = None
+                self._has_sep_weight = False
+            else:
+                counts = np.frombuffer(
+                    self._raw_counts, dtype=np.float64 if self._is_f64 else np.int32
+                ).reshape(-1, self.n_outputs, self.max_n_classes)
+                weighted = np.sum(counts[:, 0, :], axis=1, dtype=np.float64)
+                self._weighted_cache = weighted
+                self._value_cache = counts / weighted[:, None, None]
 
     @property
     def weighted_n_node_samples(self):
@@ -249,8 +255,11 @@ class _ForestTree(Tree):
 
     @weighted_n_node_samples.setter
     def weighted_n_node_samples(self, arr):
+        if self._raw_counts is not None:
+            self._materialize()
         self._weighted_cache = arr
         self._raw_counts = None
+        self._has_sep_weight = False
 
     @property
     def value(self):
@@ -259,8 +268,11 @@ class _ForestTree(Tree):
 
     @value.setter
     def value(self, arr):
+        if self._raw_counts is not None:
+            self._materialize()
         self._value_cache = arr
         self._raw_counts = None
+        self._has_sep_weight = False
 
     @property
     def missing_go_to_left(self):
@@ -391,7 +403,10 @@ def _query_buffers(trees, n_outputs):
     """Share packed counts across CPU and Metal without materializing tree values."""
     packed = [t._packed for t in trees]
     width = _plan_width(trees[0], n_outputs)
-    if n_outputs == 1 and all(getattr(t, "_raw_counts", None) is not None for t in trees):
+    if n_outputs == 1 and all(
+        getattr(t, "_raw_counts", None) is not None and not getattr(t, "_has_sep_weight", False)
+        for t in trees
+    ):
         counts = [t._raw_counts for t in trees]
         f64_flags = [bool(t._is_f64) for t in trees]
         return packed, counts, width, f64_flags
@@ -411,6 +426,22 @@ def _query_plan(trees, n_features, n_outputs, n_threads, sparse=False, regressio
     if all(m is None for m in missing):
         missing = None
     if regression:
+        if all(
+            getattr(t, "_has_sep_weight", False) and getattr(t, "_raw_counts", None) is not None
+            for t in trees
+        ):
+            return _cpu_native.prepare_query(
+                [t._packed for t in trees],
+                [t._raw_counts for t in trees],
+                n_features,
+                n_outputs,
+                True,
+                [True] * len(trees),
+                n_threads,
+                missing,
+                layout,
+                True,
+            )
         values = [
             np.ascontiguousarray(t.value, dtype=np.float64).reshape(t.node_count, n_outputs)
             for t in trees
@@ -475,7 +506,17 @@ def _member_leaves(member, X):
         key = "_member_sparse_plan" if sparse else "_member_plan"
         plan = member.__dict__.get(key)
     if plan is None:
-        plan = _query_plan([member.tree_], member.n_features_in_, member.n_outputs_, 1, sparse)
+        is_reg_tree = bool(
+            getattr(member.tree_, "_has_sep_weight", False) and member.tree_.max_n_classes == 1
+        )
+        plan = _query_plan(
+            [member.tree_],
+            member.n_features_in_,
+            member.n_outputs_,
+            1,
+            sparse,
+            regression=is_reg_tree,
+        )
         if holder is not None:
             setattr(holder, slot, plan)
         else:
@@ -1027,6 +1068,7 @@ class _BaseForest(BackendMixin):
             batch.single_tree,
             batch.weight_sum_buffer,
             self._order_free(targets, batch),
+            bool(batch.exact_parity),
         )
         return (packed, counts, depths, [True] * len(packed)), missing
 
