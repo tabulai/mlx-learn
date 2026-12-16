@@ -7697,8 +7697,11 @@ private:
             if (res >= 0) return res;
         }
         // Pack exact Extra Trees decisions in draw order, 32 thresholds per pass.
+        // On wide inputs with a byte code for every entry, scanning those
+        // codes costs less than gathering the full float rows twice.
         if (ds_.random_splitter && faithful_ && packed_reg_ && !ds_.sparse && ds_.rowx != nullptr &&
             !p_.legacy_splitter && !ds_.any_nan && ds_.outputs == 1 && m > 256 && ds_.d <= 64 &&
+            (ds_.d <= 24 || ds_.codes.size() < std::size_t(ds_.n) * ds_.d) &&
             p_.max_features * 2 >= ds_.d) {
             int res = ds_.d <= 24 ? split_node_et_exact_bitpar<24>(src, m, wt, n_known, best)
                                   : split_node_et_exact_bitpar<64>(src, m, wt, n_known, best);

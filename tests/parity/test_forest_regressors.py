@@ -884,6 +884,22 @@ def test_extra_trees_exact_candidate_blocks(width):
     _assert_same_queries(model, ref, rng.normal(size=(41, width)).astype(np.float32))
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_extra_trees_exact_wide_codes(mixed):
+    # A single continuous column switches large nodes from byte codes to
+    # packed float comparisons. Small descendants use the same packed tile.
+    rng = np.random.default_rng(583)
+    X = rng.integers(0, 16, size=(1301, 32)).astype(np.float32)
+    if mixed:
+        X[:, -1] = rng.normal(size=len(X))
+    y = rng.normal(size=len(X))
+    model, ref = _fit_pair(
+        ExtraTreesRegressor, SkExtraTreesRegressor, X, y, n_estimators=2, max_depth=10
+    )
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, X[::5])
+
+
 @pytest.mark.parametrize("outputs", [1, 2, 3])
 def test_extra_trees_exact_row_ids(outputs):
     # Zero weights leave gaps in the global row IDs. Constant columns and
