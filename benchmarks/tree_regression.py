@@ -7,6 +7,7 @@ Use --prior-src for a third build, for example a branch before a rebase.
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -166,6 +167,19 @@ def worker():
         del est
 
 
+def round_order(builds, index):
+    """Balance build order within each mode over two or six measured rounds."""
+    orders = list(itertools.permutations(builds))
+    order = orders[index % len(orders)]
+    exact = [key + "_exact" for key in order]
+    fast = [key + "_fast" for key in reversed(order)]
+    # Keep comparable fits adjacent. Rotate the three groups so each gets
+    # the same number of first, middle and last positions over six rounds.
+    groups = [exact, fast, ["sklearn"]]
+    start = index % len(groups)
+    return list(itertools.chain.from_iterable(groups[start:] + groups[:start]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-src", type=Path, required=True)
@@ -173,7 +187,7 @@ def main():
     parser.add_argument("--src", type=Path, default=Path("src"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trees", type=int, default=100)
-    parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--cases", nargs="+", default=["make_regression"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--single-only", action="store_true")
@@ -186,6 +200,7 @@ def main():
         "seed": args.seed,
         "trees": args.trees,
         "warmups": 1,
+        "verification": "warmup",
         "results": [],
     }
     try:
@@ -212,27 +227,18 @@ def main():
             )
             workers[key] = p
             report["environment"] = json.loads(p.stdout.readline())
-        labels = [
-            "sklearn",
-            "main_exact",
-            "combined_fast",
-            "prior_exact",
-            "main_fast",
-            "combined_exact",
-            "prior_fast",
-        ]
-        labels = [label for label in labels if label.partition("_")[0] in workers]
+        builds = [key for key in workers if key != "sklearn"]
+        labels = round_order(builds, 0)
         for case in args.cases:
             for i, est in enumerate(NAMES[:2] if args.single_only else NAMES):
                 samples = {k: [] for k in labels}
                 checks = {}
                 for rnd in range(args.repeats + 1):
-                    for j in range(len(labels)):
-                        k = labels[(j + rnd * 2 + i) % len(labels)]
+                    for k in round_order(builds, rnd - 1 + i):
                         key, _, mode = k.partition("_")
                         p = workers[key]
                         print(
-                            json.dumps([case, i, mode, args.seed, args.trees, rnd == args.repeats]),
+                            json.dumps([case, i, mode, args.seed, args.trees, rnd == 0]),
                             file=p.stdin,
                             flush=True,
                         )
@@ -244,8 +250,10 @@ def main():
                             samples[k].append(
                                 {f: res.pop(f) for f in ("fit_ms", "first_ms", "warm_ms")}
                             )
-                            if rnd == args.repeats:
-                                checks[k] = res
+                        else:
+                            # Hash a complete warm-up fit. Expanding all the tree
+                            # arrays between timed fits would perturb the next build.
+                            checks[k] = res
                 med = {
                     k: {m: statistics.median(v[m] for v in group) for m in group[0]}
                     for k, group in samples.items()
