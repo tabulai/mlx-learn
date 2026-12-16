@@ -682,8 +682,10 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
 #if defined(__aarch64__)
             // Exact sums may use either order. For continuous dense data,
             // prefer the ordered vector scans and packed small subtrees.
-            // Keep the histogram paths for low-cardinality features.
-            if (ds.exact_parity && ds.order_free && regression && outputs == 1 &&
+            // Keep histogram paths for low-cardinality features. For one
+            // tree, repeated targets can invalidate the predicted subtree
+            // sizes and force a second, serial build on the ordered path.
+            if (n_estimators > 1 && ds.exact_parity && ds.order_free && regression && outputs == 1 &&
                 !legacy_splitter && !ds.any_nan && n_features <= 2. * max_features &&
                 (ds.presort || (ds.random_splitter && n_features <= 64)) &&
                 std::none_of(ds.n_codes.begin(), ds.n_codes.end(), [](int u) { return u != 0; }))

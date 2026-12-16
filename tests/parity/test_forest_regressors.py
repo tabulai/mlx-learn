@@ -913,14 +913,15 @@ def test_extra_trees_exact_row_ids(outputs):
 
 @pytest.mark.parametrize("estimator, reference", PAIRS)
 @pytest.mark.parametrize("bootstrap", [False, True])
-def test_exact_integer_targets_and_signed_zero(estimator, reference, bootstrap):
+@pytest.mark.parametrize("trees", [1, 4])
+def test_exact_integer_targets_and_signed_zero(estimator, reference, bootstrap, trees):
     # Integer-valued targets can use the ordered splitter. A singleton
     # containing -0.0 must still add its weighted target to +0.0.
     rng = np.random.default_rng(105)
     X = rng.normal(size=(1301, 13)).astype(np.float32)
     y = rng.permutation(len(X)).astype(np.float64)
     y[::17] = -0.0
-    model, ref = _fit_pair(estimator, reference, X, y, n_estimators=4, bootstrap=bootstrap)
+    model, ref = _fit_pair(estimator, reference, X, y, n_estimators=trees, bootstrap=bootstrap)
     _assert_same_trees(model, ref)
     for a, b in zip(model.estimators_, ref.estimators_, strict=True):
         np.testing.assert_array_equal(np.signbit(a.tree_.value), np.signbit(b.tree_.value))
