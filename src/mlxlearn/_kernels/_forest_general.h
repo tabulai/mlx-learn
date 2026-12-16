@@ -6894,7 +6894,11 @@ private:
         for (int j = n_known; j < d; ++j) {
             const int f = features[j];
             const std::size_t fs = std::size_t(f);
-            if (ds_.constant[fs] && ds_.order_free) continue;
+            if (ds_.constant[fs]) {
+                // A near-constant feature can still reorder the sample sums.
+                if (!ds_.order_free && ds_.col_lo[fs] != ds_.col_hi[fs]) return -1;
+                continue;
+            }
             if (!ds_.listed[fs]) return -1;
             const int u = ds_.n_codes[fs];
             if (ds_.order_free && !(all_listed_ && ds_.approx_order() && !p_.legacy_splitter && ds_.outputs <= 8) &&
@@ -6988,7 +6992,12 @@ private:
         for (int j = n_known; j < d; ++j) {
             const int f = features[j];
             const std::size_t fs = std::size_t(f);
-            if (ds_.constant[fs]) continue;
+            if (ds_.constant[fs]) {
+                // The exact splitter still sorts a column that varies within the
+                // tolerance. Skipping it can change the order of the child sums.
+                if (!ds_.order_free && ds_.col_lo[fs] != ds_.col_hi[fs]) return -1;
+                continue;
+            }
             if (!list_order(f)) return -1;
         }
         const double tot0 = ws_.t[0];
@@ -8464,8 +8473,10 @@ private:
         std::uint64_t* right_ties = ws_.frame_ties.data() + frame_at * tie_words_;
         std::uint64_t* left_ties = right_ties + tie_words_;
         std::fill(right_ties, right_ties + 2u * tie_words_, 0u);
+        // Prepare lists whenever the child can be visited. A NaN impurity
+        // from overflow does not meet sklearn's leaf test (impurity <= eps).
         auto can_split = [&](int size, double impurity) {
-            return child_depth < p_.max_depth && size >= p_.min_split && size / 2 >= p_.min_leaf && impurity > eps;
+            return child_depth < p_.max_depth && size >= p_.min_split && size / 2 >= p_.min_leaf && !(impurity <= eps);
         };
         const bool l_can = can_split(nl, left_impurity);
         const bool r_can = can_split(m - nl, right_impurity);
@@ -10475,7 +10486,7 @@ private:
                         const int cdepth = fr.depth + 1;
                         auto can_split = [&](int sz, double imp, double cw) {
                             return cdepth < p_.max_depth && sz >= min_split && sz / 2 >= min_leaf &&
-                                   cw >= 2. * mwl && imp > eps;
+                                   cw >= 2. * mwl && !(imp <= eps);
                         };
                         if (can_split(nl, il, wl_best) || can_split(nr, ir, wr_sum)) {
                             for (int j = known; j < d; ++j) {
@@ -11291,8 +11302,15 @@ private:
                             continue;
                         }
                         const unsigned dr = forest_draw(seed_);
-                        // For finite lo < hi, random_threshold guarantees lo <= thr < hi, so
-                        // min(a0, a1) ALWAYS goes left and max(a0, a1) ALWAYS goes right (exact!).
+                        // At the inclusive RNG endpoint, cancellation can put the
+                        // computed threshold above hi. Reject the empty right child
+                        // without changing the draw count or feature permutation.
+                        if (__builtin_expect(dr == 2147483647u, 0) &&
+                            forest_random_threshold(lo, hi, dr) >= double(hi)) {
+                            --f_i;
+                            std::swap(features[f_i], features[f_j]);
+                            continue;
+                        }
                         const bool a0_left = (a0 < a1);
                         const double sc = a0_left ? sc0 : sc1;
                         if (sc > best_proxy) {
@@ -11320,7 +11338,8 @@ private:
                         double gain = std::fma(-(wr / wt), ir, impurity);
                         gain = std::fma(-(wl / wt), il, gain);
                         gain *= wt / total_w_;
-                        if (gain + eps >= p_.min_decrease) {
+                        // Match the rejection test even when finite targets overflow the sum of squares.
+                        if (!(gain + eps < p_.min_decrease)) {
                             const double best_thr = forest_random_threshold(best_lo, best_hi, best_draw);
                             const int nid = int(out.nodes.size());
                             if (fr.parent >= 0)
@@ -11411,6 +11430,15 @@ private:
                             continue;
                         }
                         const unsigned dr = forest_draw(seed_);
+                        // At the inclusive RNG endpoint, cancellation can put the
+                        // computed threshold above hi. Reject the empty right child
+                        // without changing the draw count or feature permutation.
+                        if (__builtin_expect(dr == 2147483647u, 0) &&
+                            forest_random_threshold(lo, hi, dr) >= double(hi)) {
+                            --f_i;
+                            std::swap(features[f_i], features[f_j]);
+                            continue;
+                        }
                         const float v_mid = (hi01 < v2) ? hi01 : (lo01 > v2 ? lo01 : v2);
                         bool mid_left;
                         if (v_mid == lo) {
@@ -12008,7 +12036,7 @@ private:
                     double gain = std::fma(-(wr / wt), ir, impurity);
                     gain = std::fma(-(wl / wt), il, gain);
                     gain *= wt / total_w_;
-                    if (gain + eps >= p_.min_decrease) {
+                    if (!(gain + eps < p_.min_decrease)) {
                         const int nid = int(out.nodes.size());
                         if (fr.parent >= 0)
                             (fr.left ? out.nodes[std::size_t(fr.parent)].left : out.nodes[std::size_t(fr.parent)].right) = nid;
@@ -12501,7 +12529,7 @@ private:
                     double gain = std::fma(-(wr / wt), ir, impurity);
                     gain = std::fma(-(wl / wt), il, gain);
                     gain *= wt / total_w_;
-                    if (gain + eps >= p_.min_decrease) {
+                    if (!(gain + eps < p_.min_decrease)) {
                         const float* __restrict xf = l_x + std::size_t(best_slot) * stride;
                         const double best_thr = double(xf[best_lid]) / 2. + double(xf[best_rid]) / 2.;
                         const int nid = int(out.nodes.size());
@@ -12695,8 +12723,8 @@ private:
                 }
 
                 const int cdepth = fr.depth + 1;
-                const bool l_can = (nl == 2) && cdepth < p_.max_depth && 2 >= min_split && il > eps;
-                const bool r_can = (nr == 2) && cdepth < p_.max_depth && 2 >= min_split && ir > eps;
+                const bool l_can = (nl == 2) && cdepth < p_.max_depth && 2 >= min_split && !(il <= eps);
+                const bool r_can = (nr == 2) && cdepth < p_.max_depth && 2 >= min_split && !(ir <= eps);
                 if (l_can || r_can) {
                     std::uint8_t* __restrict nxt_mid = mid_bank[cdepth & 1];
                     const int dst_off = l_can ? 0 : 1;
@@ -13221,8 +13249,8 @@ private:
 
             // Single-write 1-byte ping-pong partition (8x smaller than VItem, ZERO memcpy!).
             const int cdepth = fr.depth + 1;
-            const bool l_can = cdepth < p_.max_depth && nl >= min_split && nl / 2 >= min_leaf && il > eps;
-            const bool r_can = cdepth < p_.max_depth && nr >= min_split && nr / 2 >= min_leaf && ir > eps;
+            const bool l_can = cdepth < p_.max_depth && nl >= min_split && nl / 2 >= min_leaf && !(il <= eps);
+            const bool r_can = cdepth < p_.max_depth && nr >= min_split && nr / 2 >= min_leaf && !(ir <= eps);
             if (l_can || r_can) {
                 std::uint8_t* __restrict nxt_mid = mid_bank[cdepth & 1];
                 for (int j = n_total; j < d; ++j) {
@@ -14016,7 +14044,7 @@ private:
             const int cdepth = fr.depth + 1;
             auto can_split = [&](int sz, double imp, double cw) {
                 return cdepth < p_.max_depth && sz >= min_split && sz / 2 >= min_leaf &&
-                       cw >= 2. * mwl && imp > eps;
+                       cw >= 2. * mwl && !(imp <= eps);
             };
             const bool l_can = can_split(nl, il, wl_best);
             const bool r_can = can_split(nr, ir, wr_sum);

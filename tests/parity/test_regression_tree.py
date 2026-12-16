@@ -81,3 +81,63 @@ def test_multi_output_split_score_rounding(estimator, reference, outputs):
     expected = reference(random_state=13).fit(X, y).tree_
     for name in ("feature", "threshold", "value", "impurity"):
         np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+
+
+@pytest.mark.parametrize("n", [601, 5001])
+def test_near_constant_last_draw_preserves_sample_order(n):
+    # Sorting the last feature still affects child sums when its entire
+    # range is below the split tolerance.
+    rng = np.random.default_rng(33)
+    X = rng.normal(size=(n, 8)).astype(np.float32)
+    X[:, 1] = rng.uniform(0, 1e-8, len(X))
+    y = rng.normal(size=len(X))
+    model = _ForestRegressionTree(random_state=42, max_depth=1).fit(X, y)
+    ref = DecisionTreeRegressor(random_state=42, max_depth=1).fit(X, y)
+    np.testing.assert_array_equal(model.tree_.value, ref.tree_.value)
+    np.testing.assert_array_equal(model.tree_.impurity, ref.tree_.impurity)
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_extra_tree_rejects_empty_child_at_rng_endpoint(n):
+    def endpoint_rng():
+        # Seed the splitter so its second draw hits RAND_R_MAX.
+        rng = np.random.RandomState(0)
+        state = list(rng.get_state())
+        state[1][0] = 2136116525
+        state[2] = 0
+        rng.set_state(tuple(state))
+        return rng
+
+    # Cancellation rounds the threshold to zero, above every sample.
+    X = np.array([[-1.0], [-1e-20], [-0.7]][:n], dtype=np.float32)
+    y = np.array([0.1, 0.7, 0.3][:n])
+    model = _ForestExtraRegressionTree(random_state=endpoint_rng()).fit(X, y)
+    ref = ExtraTreeRegressor(random_state=endpoint_rng()).fit(X, y)
+    assert model.tree_.node_count == ref.tree_.node_count
+    np.testing.assert_array_equal(model.predict(X), ref.predict(X))
+
+
+def test_extra_tree_overflowing_sum_of_squares():
+    # Each square is finite, but their sum overflows and the gain becomes NaN.
+    X = np.array([[0.0], [1.0]], dtype=np.float32)
+    y = np.array([-1e154, 1e154])
+    with np.errstate(over="ignore", invalid="ignore"):
+        model = _ForestExtraRegressionTree(random_state=0).fit(X, y)
+        ref = ExtraTreeRegressor(random_state=0).fit(X, y)
+    assert model.tree_.node_count == ref.tree_.node_count
+    np.testing.assert_array_equal(model.predict(X), ref.predict(X))
+
+
+def test_presort_keeps_child_order_after_overflow():
+    # A single very large target leaves the right child with NaN impurity
+    # (inf - inf). It still splits, so its lists must omit the left child.
+    rng = np.random.default_rng(33)
+    X = rng.normal(size=(601, 8)).astype(np.float32)
+    X[0, 0] = -10
+    y = rng.normal(size=len(X))
+    y[0] = 1.5e154
+    with np.errstate(over="ignore", invalid="ignore"):
+        model = _ForestRegressionTree(random_state=42, max_depth=2).fit(X, y)
+        ref = DecisionTreeRegressor(random_state=42, max_depth=2).fit(X, y)
+    for field in ("feature", "threshold", "n_node_samples", "value", "impurity"):
+        np.testing.assert_array_equal(getattr(model.tree_, field), getattr(ref.tree_, field))
