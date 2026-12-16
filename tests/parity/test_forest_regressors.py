@@ -853,7 +853,7 @@ def test_exact_single_tree_parallel_and_mini_paths(estimator, reference, bootstr
 
 @pytest.mark.parametrize("estimator, reference", PAIRS)
 def test_exact_speculation_fallback_and_edge_shapes(estimator, reference):
-    # Speculation fallback (repeated targets + constant column), negative zero, and d > 24 fallback.
+    # Speculation fallback (repeated targets + constant column), negative zero, and a second block of candidate draws.
     rng = np.random.default_rng(113)
     X = rng.standard_normal((1500, 16)).astype(np.float32)
     X[:, 4] = 0.0
@@ -870,3 +870,92 @@ def test_exact_speculation_fallback_and_edge_shapes(estimator, reference):
     model_w = estimator(n_estimators=4, random_state=3, n_jobs=-1).fit(X_wide, y_wide)
     ref_w = reference(n_estimators=4, random_state=3, n_jobs=1).fit(X_wide, y_wide)
     _assert_same_trees(model_w, ref_w)
+
+
+@pytest.mark.parametrize("width", [24, 25, 32, 33, 48, 49, 64, 65])
+def test_extra_trees_exact_candidate_blocks(width):
+    # Large nodes pack 32 thresholds, and small nodes pack 24. The last
+    # candidate in a block determines the sample order for the next block.
+    rng = np.random.default_rng(458)
+    X = rng.normal(size=(561, width)).astype(np.float32)
+    y = rng.normal(size=len(X))
+    model, ref = _fit_pair(ExtraTreesRegressor, SkExtraTreesRegressor, X, y, n_estimators=2)
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, rng.normal(size=(41, width)).astype(np.float32))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_extra_trees_exact_wide_codes(mixed):
+    # A single continuous column switches large nodes from byte codes to
+    # packed float comparisons. Small descendants use the same packed tile.
+    rng = np.random.default_rng(583)
+    X = rng.integers(0, 16, size=(1301, 32)).astype(np.float32)
+    if mixed:
+        X[:, -1] = rng.normal(size=len(X))
+    y = rng.normal(size=len(X))
+    model, ref = _fit_pair(
+        ExtraTreesRegressor, SkExtraTreesRegressor, X, y, n_estimators=2, max_depth=10
+    )
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, X[::5])
+
+
+@pytest.mark.parametrize("outputs", [1, 2, 3])
+def test_extra_trees_exact_row_ids(outputs):
+    # Zero weights leave gaps in the global row IDs. Constant columns and
+    # a partial feature draw also decouple draw order from column number.
+    rng = np.random.default_rng(88)
+    width = 64 if outputs == 1 else 17
+    X = rng.normal(size=(679, width)).astype(np.float32)
+    X[:, ::11] = 0
+    y = rng.normal(size=(len(X), outputs)).squeeze()
+    weights = np.ones(len(X))
+    weights[::5] = 0
+    if outputs == 1:
+        weights[1::5] = 2
+    model, ref = _fit_pair(
+        ExtraTreesRegressor,
+        SkExtraTreesRegressor,
+        X,
+        y,
+        weights,
+        n_estimators=2,
+        max_features=0.85,
+        min_samples_leaf=2,
+    )
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, X[::7])
+
+
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+@pytest.mark.parametrize("bootstrap", [False, True])
+@pytest.mark.parametrize("trees", [1, 4])
+def test_exact_integer_targets_and_signed_zero(estimator, reference, bootstrap, trees):
+    # Integer-valued targets can use the ordered splitter. A singleton
+    # containing -0.0 must still add its weighted target to +0.0.
+    rng = np.random.default_rng(105)
+    X = rng.normal(size=(1301, 13)).astype(np.float32)
+    y = rng.permutation(len(X)).astype(np.float64)
+    y[::17] = -0.0
+    model, ref = _fit_pair(estimator, reference, X, y, n_estimators=trees, bootstrap=bootstrap)
+    _assert_same_trees(model, ref)
+    for a, b in zip(model.estimators_, ref.estimators_, strict=True):
+        np.testing.assert_array_equal(np.signbit(a.tree_.value), np.signbit(b.tree_.value))
+    _assert_same_queries(model, ref, X[::5])
+
+
+@needs_fixed_missing
+def test_presorted_missing_prefix_and_tail():
+    # Mix missing rows already in the tail with rows exchanged from the
+    # prefix. Fractional weights make their summation order observable.
+    rng = np.random.default_rng(861)
+    X, y, q = _continuous(seed=861, n=1101, d=8)
+    X[::9, 0::2] = np.nan
+    X[-50:, 2:5] = np.nan
+    X[1::3, 1::2] = np.nan
+    w = rng.uniform(0.25, 1.5, len(X))
+    model, ref = _fit_pair(
+        RandomForestRegressor, SkRandomForestRegressor, X, y, w, n_estimators=2, bootstrap=False
+    )
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, _with_missing(rng, q))

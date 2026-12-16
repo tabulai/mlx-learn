@@ -27,6 +27,7 @@ from .._common.base import BackendMixin
 from .._common.diagnostics import record_event
 from .._common.validation import check_sample_weight, is_sparse
 from ..exceptions import UnsupportedInputError, UnsupportedParameterError
+from ..tree._structure import native_predict
 from . import _forest
 from ._forest import _LEAVES, _BaseForest, _canonical_sparse, _member_leaves, _QueryPlanCache
 
@@ -132,32 +133,64 @@ class _ForestRegressionTree(BackendMixin, SklearnDecisionTreeRegressor):
             self.feature_names_in_ = forest.feature_names_in_
         return self
 
-    def _leaves(self, X, operation):
+    def _query(self, X, operation):
         if not hasattr(self, "tree_"):
             check_is_fitted(self)
-        leaves = _member_leaves(self, X)
+        tree = self.tree_
+        predict = operation == "predict"
+        raw = payload = None
+        if (
+            native_predict is not None
+            and type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] > 0
+            and X.shape[1] == self.n_features_in_
+            and X.dtype in (np.float32, np.float64)
+            and X.flags.c_contiguous
+            and X.flags.aligned
+            and not hasattr(self, "feature_names_in_")
+        ):
+            # Walk the packed tree directly. A nonfinite coordinate returns
+            # None so the forest path can validate and use learned NaN routes.
+            if predict and getattr(tree, "_has_sep_weight", False):
+                payload = tree._raw_counts
+            raw = native_predict(X, tree._packed, payload, True, X.dtype == np.float64)
+        if raw is not None and payload is not None:
+            # The last column is the leaf weight. Normalize just the queried
+            # rows, leaving the full tree's values lazy.
+            rows = np.frombuffer(raw, dtype=np.float64).reshape(-1, self.n_outputs_ + 1)
+            result = rows[:, :-1] / rows[:, -1:]
+            if self.n_outputs_ == 1:
+                result = result[:, 0]
+        else:
+            if raw is None:
+                leaves = _member_leaves(self, X, n_threads=_forest._resolve_threads(None))
+            else:
+                leaves = np.frombuffer(raw, dtype=np.intp)
+            result = leaves
+            if predict:
+                value = tree.value[leaves]
+                result = value[:, 0, 0] if self.n_outputs_ == 1 else value[:, :, 0]
         record_event(
             type(self).__name__,
             operation,
             "cpu",
-            shape=(len(leaves), self.n_features_in_),
+            shape=(len(result), self.n_features_in_),
             solver="cpu-forest-traversal",
         )
-        return leaves
+        return result
 
     def predict(self, X, check_input=True):
         """Return the mean target of the leaf reached by each row."""
-        leaves = self._leaves(X, "predict")
-        value = self.tree_.value[leaves]
-        return value[:, 0, 0] if self.n_outputs_ == 1 else value[:, :, 0]
+        return self._query(X, "predict")
 
     def apply(self, X, check_input=True):
         """Return the leaf node index for each query row."""
-        return self._leaves(X, "apply")
+        return self._query(X, "apply")
 
     def decision_path(self, X, check_input=True):
         """Return a CSR indicator matrix of the nodes visited by each row."""
-        leaves = self._leaves(X, "decision_path")
+        leaves = self._query(X, "decision_path")
         return self.tree_.decision_path_from_leaves(leaves)
 
     def cost_complexity_pruning_path(self, X, y, sample_weight=None):

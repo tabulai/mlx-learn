@@ -486,7 +486,7 @@ def _plan_values(tree, width):
     return value
 
 
-def _member_leaves(member, X):
+def _member_leaves(member, X, *, n_threads=1):
     """Leaf of each query row in one member tree, on the forest's native traversal.
 
     Handles missing values, sparse rows, multi-output trees and splits learned
@@ -524,7 +524,7 @@ def _member_leaves(member, X):
     if sparse:
         raw = _cpu_native.predict_forest_csr(plan, *_sparse_arrays(X), X.shape[0], _LEAVES, None, 1)
     else:
-        raw = _cpu_native.predict_forest(plan, X, _LEAVES, None, False, False, 1)
+        raw = _cpu_native.predict_forest(plan, X, _LEAVES, None, False, False, n_threads)
     return np.frombuffer(raw, dtype=np.intp)
 
 

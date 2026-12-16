@@ -357,3 +357,52 @@ def test_single_tree_parallel_subtrees_and_lazy_values(estimator):
     assert pruned.estimators_[0].tree_.node_count < first.estimators_[0].tree_.node_count
     _assert_node_means(pruned, X, y)
     assert np.isfinite(pruned.predict(X_query)).all()
+
+
+@pytest.mark.parametrize("n_jobs", [1, -1])
+def test_presorted_zero_weights_and_leaf_constraints(n_jobs):
+    """Every feature ends with excluded rows, even after its last retained entry."""
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(2311, 9)).astype(np.float32)
+    X[::5] = X[0]
+    y = rng.normal(size=len(X))
+    w = rng.uniform(0.1, 2, len(X))
+    w[::7] = 0
+    w[np.argmax(X, axis=0)] = 0
+    keep = w > 0
+    params = {
+        "n_estimators": 1, "bootstrap": False, "random_state": 42, "n_jobs": n_jobs,
+        "min_samples_leaf": 7, "min_weight_fraction_leaf": 0.005,
+    }
+    model, _ = _fast_fit(RandomForestRegressor, X, y, w, **params)
+    filtered, _ = _fast_fit(RandomForestRegressor, X[keep], y[keep], w[keep], **params)
+    _assert_same_trees(model, filtered)
+    tree = model.estimators_[0].tree_
+    assert tree.node_count > 1
+    assert tree.n_node_samples.min() >= 7
+    assert tree.weighted_n_node_samples.min() >= 0.005 * w.sum()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_extra_tree_padded_features_and_missing_routes(missing):
+    """Check partial SIMD groups, constant columns and missing-value routing."""
+    X, y, _, _ = _data("continuous", 29, n=601, n_query=0, d=13)
+    X[:, 4:8] = 0
+    if missing:
+        X[::5, ::2] = np.nan
+    model, _ = _fast_fit(
+        ExtraTreesRegressor, X, y, n_estimators=3, min_samples_leaf=3, random_state=11,
+    )
+    _assert_node_means(model, X, y)
+    for member in model.estimators_:
+        tree = member.tree_
+        inner = np.flatnonzero(tree.children_left != -1)
+        assert inner.size > 0
+        reached = _node_rows(member, X)
+        for node in inner:
+            f = tree.feature[node]
+            assert 0 <= f < X.shape[1]
+            if not np.isnan(X[reached[:, node], f]).any():
+                left = tree.n_node_samples[tree.children_left[node]]
+                right = tree.n_node_samples[tree.children_right[node]]
+                assert tree.missing_go_to_left[node] == (left > right)
