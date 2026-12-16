@@ -16,18 +16,21 @@ from mlxlearn._common.config import (
 )
 
 
-def test_public_surface_is_exactly_six_options():
+def test_public_surface_is_exactly_seven_options():
     """The plan fixes this list. It is asserted so it cannot grow by accident.
 
     The ancestor exposed roughly fifty environment variables as tuning surface.
     Promoting tuning knobs to public options freezes today's implementation into
     the API, so crossover thresholds and block sizes stay private.
+    ``exact_parity`` was added deliberately: it is a contract (bit-for-bit
+    scikit-learn results or not), not a tuning knob.
     """
     assert set(PUBLIC_CONFIG_FIELDS) == {
         "device",
         "fallback_policy",
         "output_type",
         "deterministic",
+        "exact_parity",
         "random_state",
         "diagnostics",
     }
@@ -39,6 +42,7 @@ def test_defaults():
     assert config.fallback_policy == "warn"
     assert config.output_type == "numpy"
     assert config.deterministic is True
+    assert config.exact_parity is True
     assert config.diagnostics is True
 
 
@@ -49,6 +53,7 @@ def test_defaults():
         ({"device": "cuda"}, "device must be one of"),
         ({"fallback_policy": "ignore"}, "fallback_policy must be one of"),
         ({"deterministic": "yes"}, "deterministic must be a bool"),
+        ({"exact_parity": 0}, "exact_parity must be a bool"),
         ({"random_state": 1.5}, "random_state must be an int"),
     ],
 )

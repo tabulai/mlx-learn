@@ -23,9 +23,9 @@
 // switch to a faithful-order mode that keeps scikit-learn's own `samples` array:
 // the same in-place introsort, missing-value swaps and final partition, and the
 // criterion's forward-or-reverse update rule (see `evaluate_faithful`).
-// Regression always runs in that mode: sums of w * y round for almost every
-// target, so scikit-learn's splits, impurities and leaf means all depend on
-// the order in which it visits samples.
+// Regression runs in that mode by default: sums of w * y round for almost
+// every target, so scikit-learn's splits, impurities and leaf means all depend
+// on the order in which it visits samples. Dataset::order_free lifts it.
 //
 // Speed comes from multithreading across trees, column-major features,
 // per-node histograms for features with at most 256 distinct values, LSD radix
@@ -74,11 +74,16 @@ struct Dataset {
     // per-node sums hold its total of w * y.
     const double* target = nullptr;
     bool regression() const noexcept { return criterion >= kMSE; }
-    // Regression whose every sum of w * y and w * y * y is exact (checked by the
-    // caller): any summation order then gives scikit-learn's results, so trees
-    // can use the order-free searches (radix sorts without tie replays,
-    // histograms, scoring candidates without partitioning) instead of keeping
-    // scikit-learn's sample order.
+    // Regression that may ignore scikit-learn's sample order and use the
+    // order-free searches (radix sorts without tie replays, histograms,
+    // scoring candidates without partitioning). The caller sets it when every
+    // sum of w * y and w * y * y is exact, so that any order gives
+    // scikit-learn's results, or when the user opted out of exact parity
+    // (mlxlearn's exact_parity=False). Rounded sums then depend on the order
+    // of this builder instead, which can pick another split where candidates
+    // tie within rounding. None of these searches needs exact sums: none
+    // compares sums for equality, and every node adds up its own totals
+    // instead of deriving them from its parent's.
     bool order_free = false;
     bool keeps_order() const noexcept { return regression() && !order_free; }
     // Order-keeping dense regression with the best splitter: every feature's
@@ -239,13 +244,21 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
 
 // Sort every dense feature's rows once by value for the presorted lists:
 // ascending float order with -0.0 equal to 0.0, ties by row, missing values last.
-inline bool build_presorted(Dataset& ds, int workers) {
+// `smallest_node` estimates the smallest node the trees split (see the caller).
+inline bool build_presorted(Dataset& ds, int workers, double smallest_node) {
     const int n = ds.n, d = ds.d;
     ds.listed.assign(std::size_t(d), 0u);
     int listed = 0;
     for (int f = 0; f < d; ++f) {
-        // Exact sums make tie order irrelevant, so every feature can use a list.
-        if ((ds.order_free || ds.n_codes[std::size_t(f)] == 0) && !ds.constant[std::size_t(f)]) {
+        // Without scikit-learn's order, tied values need no replay, so a
+        // feature with few distinct values can use a list too. Order-free
+        // searches use histograms for it in every node of at least
+        // u * (kt + 2) / 4 rows (see Builder::evaluate), so it gets a list
+        // only if the trees split smaller nodes: there reading a list beats
+        // sorting, while the lists of shallow trees would only be partitioned.
+        const double u = double(ds.n_codes[std::size_t(f)]);
+        const bool coded_list = ds.order_free && u * double(ds.kt + 2) > 4. * smallest_node;
+        if ((u == 0. || coded_list) && !ds.constant[std::size_t(f)]) {
             ds.listed[std::size_t(f)] = 1u;
             ++listed;
         }
@@ -560,6 +573,9 @@ struct Workspace {
     std::vector<double> l, t, m, z, hist, hist_w, child;
     std::vector<std::int32_t> hist_n, boot, ties;
     std::vector<double> weights;
+    // Order-free regression: the node's w * y per output (output-major, m per
+    // output) and w, in the order of its samples (see Builder::node_totals_stored).
+    RawVector<double> node_wy, node_w;
     std::vector<std::int32_t> miss, sorted_rows;
     struct Frame {
         int begin, size, depth, parent, known;
@@ -1873,6 +1889,7 @@ public:
         int size = grouped ? n : 0;
         total_w_ = size;
         bool integral = true;
+        unit_w_ = true;
         if (!grouped) {
             Sample* root = ws_.bank[0].data();
             const bool single = ds_.outputs == 1 && !reg_;  // regression rows carry no class
@@ -1880,6 +1897,7 @@ public:
                 const double w = weights[r];
                 total_w_ += w;
                 integral = integral && w == std::floor(w);
+                unit_w_ = unit_w_ && (w == 0. || w == 1.);
                 if (w != 0.) {
                     if (ds_.sparse) ws_.slot[std::size_t(r)] = size;
                     root[size++] = {r, single ? ds_.lab[std::size_t(r)] : 0, w};
@@ -1892,9 +1910,14 @@ public:
                   (crit_.criterion == kGini || (xlogx_ && total_w_ < double(xlogx_size_)));
         // Fractional weights round, so sums must follow scikit-learn's sample
         // order, including the version-specific handling of missing values.
-        // Regression sums of w * y round as well unless the caller has checked
-        // that every one is exact (ds_.order_free).
-        if (reg_) faithful_ = !ds_.order_free || ds_.presort || p_.faithful > 0;
+        // Regression sums of w * y round as well, unless the caller has checked
+        // that every one is exact or the user gave up exact parity
+        // (ds_.order_free). Presorted lists keep this mode's in-place samples
+        // array but read the node's order from the lists. Sparse regression
+        // keeps this mode in any case: on the sparse regression benchmark its
+        // ordered search measured faster than the order-free search over
+        // value-sorted columns that sparse classifiers use.
+        if (reg_) faithful_ = !ds_.order_free || ds_.presort || ds_.sparse || p_.faithful > 0;
         else faithful_ = p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15);
         if (ds_.random_splitter) {
             // The sparse extractor swaps rows in place. The legacy dense NaN
@@ -1905,6 +1928,7 @@ public:
             screen_ = false;
         }
         if (faithful_) screen_ = false;
+        node_sums_ = !faithful_ && reg_;
         presort_ = faithful_ && reg_ && ds_.presort && !grouped && size > 0;
         if (presort_) init_lists(weights, size);
 
@@ -1960,7 +1984,7 @@ public:
                 std::copy(ds_.root_counts.begin(), ds_.root_counts.end(), t);
                 wt = n;
             } else if (reg_) {
-                wt = node_totals(src, m, t);
+                wt = node_sums_ ? node_totals_stored(src, m, t) : node_totals(src, m, t);
             } else {
                 std::fill(ws_.t.begin(), ws_.t.end(), 0.);
                 for (int i = 0; i < m; ++i) {
@@ -2099,6 +2123,14 @@ private:
     // w * y * y is kept for its children's impurities.
     bool reg_ = false;
     double sq_total_ = 0.;
+    // Order-free regression outside the faithful mode: each node stores its
+    // w * y and w contiguously while it sums its totals (ws_.node_wy,
+    // ws_.node_w, in the order of its samples, which nothing permutes until
+    // the partition), so candidates read them instead of gathering targets
+    // row by row.
+    bool node_sums_ = false;
+    bool unit_w_ = false;  // every row of the tree weighs 0 or 1
+    int node_m_ = 0;       // samples of the node whose sums are stored
     // Presorted lists (order-keeping dense regression, best splitter).
     bool presort_ = false;
     int list_n_ = 0;            // rows of the tree, the length of every feature's segment
@@ -2168,7 +2200,7 @@ private:
     }
 
     inline void add_left(const Sample& s, double* __restrict l, double& wl) noexcept {
-        if (reg_) {  // order-free regression: exact sums of w * y per output
+        if (reg_) {  // order-free regression: sums of w * y per output
             add_target(s, l, wl);
             return;
         }
@@ -2453,6 +2485,23 @@ private:
                 return true;
             }
         }
+        if (m == 2 && node_sums_) {
+            // The order-free counterpart, with the same draws: the threshold
+            // falls in [lo, hi), so the smaller value goes left.
+            if (ds_.constant[f]) return false;
+            const float* col = ds_.col(f);
+            const float v0 = col[s[0].row], v1 = col[s[1].row];
+            if (v0 == v0 && v1 == v1) {
+                const float lo = v1 < v0 ? v1 : v0, hi = v1 > v0 ? v1 : v0;
+                if (hi <= lo + ds_.tolerance()) return false;
+                const double threshold = random_threshold(lo, hi);
+                if (1 < p_.min_leaf) return true;
+                const int left = v1 < v0 ? 1 : 0;
+                for (int o = 0; o < ds_.outputs; ++o) ws_.l[std::size_t(o)] = ws_.node_wy[std::size_t(2 * o + left)];
+                score_random(f, threshold, 2, 1, 0, false, ws_.node_w[std::size_t(left)], wt, best);
+                return true;
+            }
+        }
         float lo = std::numeric_limits<float>::infinity(), hi = -lo;
         int nm = 0, neg = 0, pos = 0;
         bool gathered = false;  // ws_.vals holds the node's values in sample order
@@ -2498,10 +2547,9 @@ private:
         double* l = ws_.l.data();
         double wl = 0.;
         int nl = 0;
-        if (!faithful_ && reg_ && ds_.outputs == 1) {
-            // Order-free regression: every sum is exact, so add the left
-            // samples branch-free into independent accumulators.
-            nl = score_left_exact(s, ws_.vals.data(), m, threshold, ml, l[0], wl);
+        if (node_sums_) {
+            // Order-free regression: masked sums over the node's stored w * y.
+            nl = node_left(ws_.vals.data(), m, threshold, ml, l, wl);
         } else if (!faithful_) {
             // With exact integer sums, score the candidate directly from the
             // gathered values. Only the winner needs to partition samples.
@@ -2674,38 +2722,192 @@ private:
                     : crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wr);
     }
 
-    // Sum w * y and w over the samples a random threshold sends left, for
-    // single-output regression whose sums are exact (any order gives the same
-    // bits). Returns the number of left samples.
-    int score_left_exact(const Sample* __restrict s, const float* __restrict values, int m, double thr,
-                         bool missing_left, double& sum, double& weight) const noexcept {
+    // node_totals (the same sums, bit for bit) that also stores the node's
+    // w * y per output and w in the order of its samples, for node_sums_.
+    double node_totals_stored(const Sample* __restrict s, int m, double* __restrict t) {
+        const int outs = ds_.outputs;
+        const std::size_t size = std::size_t(m) * std::size_t(outs);
+        if (ws_.node_wy.size() < size) ws_.node_wy.resize(size);
+        if (ws_.node_w.size() < std::size_t(m)) ws_.node_w.resize(std::size_t(m));
+        double* __restrict wy = ws_.node_wy.data();
+        double* __restrict w = ws_.node_w.data();
         const double* __restrict y = ds_.target;
-        double a0 = 0., a1 = 0., w0 = 0., w1 = 0.;
-        int n0 = 0, n1 = 0;
-        int i = 0;
-        for (; i + 1 < m; i += 2) {
-            const float v0 = values[i], v1 = values[i + 1];
-            const bool l0 = (v0 != v0) ? missing_left : (double(v0) <= thr);
-            const bool l1 = (v1 != v1) ? missing_left : (double(v1) <= thr);
-            const double sw0 = s[i].w, sw1 = s[i + 1].w;
-            const double p0 = sw0 * y[s[i].row], p1 = sw1 * y[s[i + 1].row];
-            a0 += l0 ? p0 : 0.;
-            a1 += l1 ? p1 : 0.;
-            w0 += l0 ? sw0 : 0.;
-            w1 += l1 ? sw1 : 0.;
-            n0 += l0;
-            n1 += l1;
+        std::fill_n(t, outs, 0.);
+        double sq = 0., wt = 0.;
+        for (int i = 0; i < m; ++i) {
+            const double wi = s[i].w;
+            const double* __restrict yr = y + std::size_t(s[i].row) * std::size_t(outs);
+            w[i] = wi;
+            for (int o = 0; o < outs; ++o) {
+                const double p = wi * yr[o];
+                wy[std::size_t(o) * std::size_t(m) + std::size_t(i)] = p;
+                t[o] += p;
+                sq = std::fma(p, yr[o], sq);
+            }
+            wt += wi;
         }
-        if (i < m) {
+        sq_total_ = sq;
+        node_m_ = m;
+        return wt;
+    }
+
+    // scan() and consider() for order-free regression on a node without
+    // missing values, items sorted by value, with the left child's sums in
+    // registers read from the node sums: the same candidates, checks and
+    // proxy arithmetic. K is the output count, or 0 for any up to
+    // kRegisterOutputs.
+    template <int K>
+    void scan_node_sorted(int f, const VItem* __restrict items, int m, double wt, Best& best) noexcept {
+        const int outs = K ? K : ds_.outputs;
+        const double* __restrict wy = ws_.node_wy.data();
+        const double* __restrict w = ws_.node_w.data();
+        const std::size_t stride = std::size_t(node_m_);
+        const float tol = ds_.tolerance();
+        const int min_leaf = p_.min_leaf;
+        const double mwl = p_.min_weight_leaf;
+        double total[kRegisterOutputs], sl[kRegisterOutputs];
+        for (int o = 0; o < outs; ++o) {
+            total[o] = ws_.t[std::size_t(o)];
+            sl[o] = 0.;
+        }
+        double wl = 0., best_proxy = best.proxy;
+        int best_p = -1;
+        for (int p = 1; p < m; ++p) {
+            const std::size_t q = std::size_t(items[p - 1].pos);
+            for (int o = 0; o < outs; ++o) sl[o] += wy[std::size_t(o) * stride + q];
+            wl += w[q];
+            if (items[p].v <= items[p - 1].v + tol) continue;
+            if (p < min_leaf) continue;
+            if (m - p < min_leaf) break;
+            if (wl < mwl) continue;
+            const double wr = wt - wl;
+            if (wr < mwl) break;
+            double pl = 0., pr = 0.;
+            for (int o = 0; o < outs; ++o) {
+                const double sr = total[o] - sl[o];
+                pl = std::fma(sl[o], sl[o], pl);
+                pr = std::fma(sr, sr, pr);
+            }
+            const double sc = pl / wl + pr / wr;
+            if (sc > best_proxy) {
+                best_proxy = sc;
+                best_p = p;
+            }
+        }
+        if (best_p >= 0) {
+            best.proxy = best_proxy;
+            best.feature = f;
+            best.threshold = double(items[best_p - 1].v) / 2. + double(items[best_p].v) / 2.;
+            best.missing_left = best_p > m - best_p;
+            best.n_left = best_p;
+            best.n_missing = 0;
+        }
+    }
+
+    // Move the node's sample at position p to the left child (node sums).
+    inline void add_node(int p, double* __restrict l, double& wl) const noexcept {
+        const double* __restrict wy = ws_.node_wy.data() + p;
+        for (int o = 0; o < ds_.outputs; ++o) l[o] += wy[std::size_t(o) * std::size_t(node_m_)];
+        wl += ws_.node_w[std::size_t(p)];
+    }
+
+#if defined(__aarch64__)
+    // Lanes of x that a threshold F sends left: NaN iff ML, otherwise x <= F.
+    template <bool ML>
+    static inline uint32x4_t left_lanes(float32x4_t x, float32x4_t vf) noexcept {
+        return ML ? vmvnq_u32(vcgtq_f32(x, vf)) : vcleq_f32(x, vf);
+    }
+    static inline float64x2_t masked_load(const double* p, uint64x2_t mask) noexcept {
+        return vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(vld1q_f64(p)), mask));
+    }
+#endif
+
+    // Order-free regression: the sums of w * y per output and of w over the
+    // node's samples that F sends left, from the node sums and the feature's
+    // values in sample order, with comparison masks instead of branches.
+    // Returns the number of left samples. K is the output count (at most
+    // kRegisterOutputs), or 0 for any up to that.
+    template <bool ML, bool UNIT, int K>
+    int node_left_sums(const float* __restrict values, int m, float F, double* __restrict sums,
+                       double& weight) const noexcept {
+        const int outs = K ? K : ds_.outputs;
+        const double* __restrict wy = ws_.node_wy.data();
+        const double* __restrict w = ws_.node_w.data();
+        double acc[kRegisterOutputs];
+        for (int o = 0; o < outs; ++o) acc[o] = 0.;
+        double wl = 0.;
+        int n = 0, i = 0;
+#if defined(__aarch64__)
+        {
+            const float32x4_t vf = vdupq_n_f32(F);
+            const float64x2_t zero = vdupq_n_f64(0.);
+            float64x2_t a0[kRegisterOutputs], a1[kRegisterOutputs];
+            for (int o = 0; o < outs; ++o) a0[o] = a1[o] = zero;
+            float64x2_t w0 = zero, w1 = zero;
+            uint32x4_t count = vdupq_n_u32(0);
+            for (; i + 4 <= m; i += 4) {
+                const uint32x4_t left = left_lanes<ML>(vld1q_f32(values + i), vf);
+                count = vsubq_u32(count, left);
+                const uint64x2_t lo = vreinterpretq_u64_u32(vzip1q_u32(left, left));
+                const uint64x2_t hi = vreinterpretq_u64_u32(vzip2q_u32(left, left));
+                for (int o = 0; o < outs; ++o) {
+                    const double* p = wy + std::size_t(o) * std::size_t(m) + std::size_t(i);
+                    a0[o] = vaddq_f64(a0[o], masked_load(p, lo));
+                    a1[o] = vaddq_f64(a1[o], masked_load(p + 2, hi));
+                }
+                if (!UNIT) {
+                    w0 = vaddq_f64(w0, masked_load(w + i, lo));
+                    w1 = vaddq_f64(w1, masked_load(w + i + 2, hi));
+                }
+            }
+            for (int o = 0; o < outs; ++o) acc[o] = vaddvq_f64(vaddq_f64(a0[o], a1[o]));
+            if (!UNIT) wl = vaddvq_f64(vaddq_f64(w0, w1));
+            n = int(vaddvq_u32(count));
+        }
+#endif
+        for (; i < m; ++i) {
             const float v = values[i];
-            const bool l0 = (v != v) ? missing_left : (double(v) <= thr);
-            a0 += l0 ? s[i].w * y[s[i].row] : 0.;
-            w0 += l0 ? s[i].w : 0.;
-            n0 += l0;
+            if ((v != v) ? !ML : !(v <= F)) continue;
+            for (int o = 0; o < outs; ++o) acc[o] += wy[std::size_t(o) * std::size_t(m) + std::size_t(i)];
+            if (!UNIT) wl += w[i];
+            ++n;
         }
-        sum = a0 + a1;
-        weight = w0 + w1;
-        return n0 + n1;
+        for (int o = 0; o < outs; ++o) sums[o] = acc[o];
+        weight = UNIT ? double(n) : wl;
+        return n;
+    }
+
+    template <int K>
+    int node_left_k(const float* values, int m, float F, bool ml, double* sums, double& weight) const noexcept {
+        if (ml) return unit_w_ ? node_left_sums<true, true, K>(values, m, F, sums, weight)
+                               : node_left_sums<true, false, K>(values, m, F, sums, weight);
+        return unit_w_ ? node_left_sums<false, true, K>(values, m, F, sums, weight)
+                       : node_left_sums<false, false, K>(values, m, F, sums, weight);
+    }
+
+    // node_left_sums for a random threshold: double(v) <= thr exactly when
+    // v <= float_floor(thr). Exact sums give the same bits in any order;
+    // rounded ones match scikit-learn's to within rounding.
+    int node_left(const float* values, int m, double thr, bool ml, double* sums, double& weight) const noexcept {
+        if (thr == thr && ds_.outputs <= kRegisterOutputs) {
+            const float F = gathered_partition::float_floor(thr);
+            switch (ds_.outputs) {
+                case 1: return node_left_k<1>(values, m, F, ml, sums, weight);
+                case 2: return node_left_k<2>(values, m, F, ml, sums, weight);
+                case 3: return node_left_k<3>(values, m, F, ml, sums, weight);
+                default: return node_left_k<0>(values, m, F, ml, sums, weight);
+            }
+        }
+        int n = 0;
+        weight = 0.;
+        for (int i = 0; i < m; ++i) {
+            const float v = values[i];
+            if ((v != v) ? ml : double(v) <= thr) {
+                add_node(i, sums, weight);
+                ++n;
+            }
+        }
+        return n;
     }
 
     inline void consider(int f, double v0, double v1, bool inf_threshold, bool pass_left, int nl, int nm,
@@ -2776,8 +2978,8 @@ private:
         // still be reordered, so the faithful mode does not skip them.
         if (faithful_ && ds_.sparse) return evaluate_sparse_ordered(f, src, m, wt, begin, best);
         if (faithful_ && presort_ && ds_.order_free) {
-            // Exact sums: constant features need no sort, and few-valued ones
-            // are cheapest as histograms.
+            // Without scikit-learn's order, constant features need no sort,
+            // and few-valued ones are cheapest as histograms.
             if (ds_.constant[std::size_t(f)]) return false;
             const int u = ds_.n_codes[std::size_t(f)];
             if (u > 0 && std::size_t(u) * std::size_t(ds_.kt + 2) <= 4u * std::size_t(m))
@@ -2815,12 +3017,23 @@ private:
         }
         const int nm = m - nn;
         if (nn == 0 || (hi <= lo + ds_.tolerance() && nm == 0)) return false;
-        sort_vitems(items, ws_.tmp.data(), nn);
+        if (reg_) sort_any_order(f, items, nn);
+        else sort_vitems(items, ws_.tmp.data(), nn);
+        if (node_sums_ && nm == 0 && ds_.outputs <= kRegisterOutputs) {
+            switch (ds_.outputs) {
+                case 1: scan_node_sorted<1>(f, items, m, wt, best); break;
+                case 2: scan_node_sorted<2>(f, items, m, wt, best); break;
+                case 3: scan_node_sorted<3>(f, items, m, wt, best); break;
+                default: scan_node_sorted<0>(f, items, m, wt, best); break;
+            }
+            return true;
+        }
 
         double* __restrict l = ws_.l.data();
         auto value_at = [items](int i) noexcept { return items[i].v; };
         auto add = [this, items, src, l](int i, double& wl) noexcept {
-            add_left(src[items[i].pos], l, wl);
+            if (node_sums_) add_node(items[i].pos, l, wl);
+            else add_left(src[items[i].pos], l, wl);
             return 1;
         };
         std::fill(ws_.l.begin(), ws_.l.end(), 0.);
@@ -2829,7 +3042,10 @@ private:
         if (nm > 0) {
             std::fill(ws_.m.begin(), ws_.m.end(), 0.);
             double wm = 0.;
-            for (int idx : ws_.miss) add_sample(src[idx], ws_.m.data(), wm);
+            for (int idx : ws_.miss) {
+                if (node_sums_) add_node(idx, ws_.m.data(), wm);
+                else add_sample(src[idx], ws_.m.data(), wm);
+            }
             std::copy(ws_.m.begin(), ws_.m.end(), ws_.l.begin());
             fast_init();
             scan(f, nn, value_at, add, m, nm, wt, true, nm, wm, false, best);
@@ -2856,8 +3072,25 @@ private:
         const std::int32_t* __restrict lab = ds_.lab.data();
         double wm = 0.;
         int nm = 0;
-        if (reg_) {
-            // Order-free regression: each code's exact sums of w * y per output.
+        if (node_sums_) {
+            // Order-free regression: each code's sums of the node's w * y.
+            const double* __restrict wy = ws_.node_wy.data();
+            const double* __restrict w = ws_.node_w.data();
+            for (int i = 0; i < m; ++i) {
+                const std::uint8_t c = code[src[i].row];
+                const bool missing = nan && c == kNanCode;
+                double* __restrict h = missing ? mis : hist + std::size_t(c) * std::size_t(kt);
+                for (int o = 0; o < outs; ++o) h[o] += wy[std::size_t(o) * std::size_t(m) + std::size_t(i)];
+                if (missing) {
+                    wm += w[i];
+                    ++nm;
+                    continue;
+                }
+                hw[c] += w[i];
+                ++hn[c];
+            }
+        } else if (reg_) {
+            // Order-free regression: each code's sums of w * y per output.
             const double* __restrict target = ds_.target;
             for (int i = 0; i < m; ++i) {
                 const std::int32_t row = src[i].row;
@@ -3231,6 +3464,20 @@ private:
         pos = new_pos;
     }
 
+    // Sort items[0, n) ascending where the order of tied values does not
+    // matter (order-free regression): below about 300 items scikit-learn's
+    // sort replica is faster than the radix sort's fixed cost.
+    void sort_any_order(int f, VItem* items, int n) {
+        if (n <= 256) {
+            const int codes = ds_.n_codes[std::size_t(f)];
+            const bool ties_likely = codes > 0 && std::int64_t(n) * (n - 1) > 2 * std::int64_t(codes);
+            sksort::simultaneous_sort(items, n, p_.legacy_splitter, ties_likely, &ws_.sort_scratch);
+            return;
+        }
+        if (int(ws_.tmp.size()) < n) ws_.tmp.resize(std::size_t(n));
+        sort_vitems(items, ws_.tmp.data(), n);
+    }
+
     // Leave items[0, n) in the order sklearn's simultaneous_sort would. Distinct
     // values have exactly one ascending order, which any sort finds, so a radix
     // sort serves unless two values compare equal (-0.0 == 0.0 included). Only
@@ -3270,8 +3517,7 @@ private:
 
     void sort_like_sklearn(int f, VItem* items, int n) {
         if (ds_.order_free) {
-            if (int(ws_.tmp.size()) < n) ws_.tmp.resize(std::size_t(n));
-            sort_vitems(items, ws_.tmp.data(), n);
+            sort_any_order(f, items, n);
             return;
         }
         const int codes = ds_.n_codes[std::size_t(f)];
@@ -3523,7 +3769,8 @@ private:
             }
             settle_order(s, m);
             if (ds_.order_free) {
-                // Exact sums: any order of the missing block will do.
+                // Without scikit-learn's order, any order of the missing
+                // block will do.
                 fill_from_list(f, s, items, m);
                 int nn = m;
                 while (nn > 0 && items[nn - 1].v != items[nn - 1].v) --nn;

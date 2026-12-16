@@ -32,6 +32,26 @@ All notable changes to this project are documented here. The format follows
   extra trees on float targets gain the least.
   [Support matrix](docs/support_matrix.md#forest-regressors) ·
   [benchmarks](README.md#forest-regression)
+- `exact_parity`, a configuration option (default `True`). Inside
+  `mlxlearn.config_context(exact_parity=False)`, or after
+  `mlxlearn.set_config(exact_parity=False)`, `RandomForestRegressor` and
+  `ExtraTreesRegressor` trade their bit-identical trees for speed on float
+  targets: the builder adds `sample_weight * y` in any order and uses
+  order-free searches, namely histograms for features with few distinct
+  values, presorted lists without replays of scikit-learn's sort, and extra-trees
+  thresholds scored with comparison masks instead of a replay of its
+  partition. Trees then match scikit-learn's statistically: a split can differ
+  where candidates tie within rounding, every split is still the best of its
+  candidates up to rounding, and held-out R² stays within scikit-learn's
+  seed-to-seed spread.
+  Integer targets with integer weights, and sparse input, still give
+  scikit-learn's trees. The setting is per thread and read when a fit starts;
+  classifiers are unaffected. With 100 trees on an M4 Max against
+  scikit-learn 1.9.1 on all 16 cores, random forests on 16-level integer
+  features fit 7.32× as fast (2.62× with exact parity) and extra trees on
+  float targets 2.66× to 4.96× (1.97× to 3.33×).
+  [Support matrix](docs/support_matrix.md#forest-regressors) ·
+  [benchmarks](README.md#faster-trees-for-float-targets)
 
 ### Changed
 

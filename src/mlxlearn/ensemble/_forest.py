@@ -760,6 +760,8 @@ class _TreeBatch:
     n_threads: int
     single_tree: bool
     weight_sum_buffer: int
+    # mlxlearn's exact_parity setting when the fit started (see Config).
+    exact_parity: bool
 
     def native_args(self, forest):
         """Common positional arguments for the dense and general native builders."""
@@ -824,6 +826,10 @@ class _BaseForest(BackendMixin):
         Class counts need no flag: the builder decides from the tree weights.
         """
         return False
+
+    def _general_solver(self, batch):
+        """Diagnostic solver name of a fit on the general native builder."""
+        return "random-native" if self._random_splitter else "exact-native"
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -1050,7 +1056,7 @@ class _BaseForest(BackendMixin):
         raw, missing = self._fit_general(X, targets, batch)
         # With no missing training values, prediction follows the larger
         # child, which the tree structure already encodes.
-        solver = "random-native" if self._random_splitter else "exact-native"
+        solver = self._general_solver(batch)
         reason = "unsupported-on-metal" if device == "auto" else "selected"
         return _FitResult(raw, "cpu", solver, reason, missing if missing_seen else None)
 
@@ -1100,7 +1106,8 @@ class _BaseForest(BackendMixin):
 
     def _fit(self, X, y, sample_weight, previous, *, single_tree=False):
         self._validate_params()
-        device = get_config().device
+        config = get_config()
+        device = config.device
 
         X, y, general, missing_seen = self._validate_fit_data(X, y, device, single_tree)
         n, d = X.shape
@@ -1173,6 +1180,7 @@ class _BaseForest(BackendMixin):
                 n_threads=n_threads,
                 single_tree=single_tree,
                 weight_sum_buffer=weight_sum_buffer,
+                exact_parity=config.exact_parity,
             )
             result = self._train_batch(
                 X, targets, batch, device=device, general=general, missing_seen=missing_seen

@@ -4,7 +4,9 @@ Regression sums ``sample_weight * y``, which rounds for almost every target, so
 scikit-learn's splits, impurities and leaf means depend on the order in which
 it visits samples. The native builder therefore keeps scikit-learn's own sample
 order for every regression tree (see ``_forest_general.h``), and the trees match
-scikit-learn's node for node.
+scikit-learn's node for node. ``mlxlearn.config_context(exact_parity=False)``
+gives that up for speed: the builder then sums in any order, as it does for
+classifiers, and the trees match scikit-learn's statistically.
 """
 
 from __future__ import annotations
@@ -227,8 +229,19 @@ class _ForestRegressor(_BaseForest):
         return targets, None, _CRITERION_MSE
 
     def _order_free(self, targets, batch):
-        """Exact sums let the builder use the faster searches that ignore sample order."""
-        return _sums_are_exact(targets, batch.weights, bool(self.bootstrap))
+        """Whether the builder may use the faster searches that ignore sample order.
+
+        Exact sums give scikit-learn's trees in any order. With
+        ``exact_parity=False`` every fit ignores the order, and rounded sums
+        may then pick a different split where candidates tie within rounding.
+        """
+        return not batch.exact_parity or _sums_are_exact(
+            targets, batch.weights, bool(self.bootstrap)
+        )
+
+    def _general_solver(self, batch):
+        solver = super()._general_solver(batch)
+        return solver if batch.exact_parity else solver + "-order-free"
 
     def _new_member(self):
         return _ForestExtraRegressionTree() if self._random_splitter else _ForestRegressionTree()
@@ -339,6 +352,12 @@ class RandomForestRegressor(_ForestRegressor, SklearnRandomForestRegressor):
     order. Training and prediction run on the CPU. Other criteria,
     ``max_leaf_nodes`` and ``monotonic_cst`` are unsupported.
 
+    Fitting inside ``mlxlearn.config_context(exact_parity=False)`` trades the
+    bit-identical trees for speed on float targets: the builder sums in any
+    order, so a split can differ where candidates tie within rounding, and the
+    forest matches scikit-learn's statistically. Integer targets with integer
+    weights, and sparse input, still give scikit-learn's trees.
+
     Import directly from ``mlxlearn.ensemble`` to use this estimator.
     """
 
@@ -356,6 +375,11 @@ class ExtraTreesRegressor(_ForestRegressor, SklearnExtraTreesRegressor):
     The multithreaded CPU builder supports dense data with missing values,
     finite sparse inputs, multi-output targets and sample weights. Other
     criteria, ``max_leaf_nodes`` and ``monotonic_cst`` are unsupported.
+
+    Fitting inside ``mlxlearn.config_context(exact_parity=False)`` trades the
+    bit-identical trees for speed on float targets, as for
+    ``RandomForestRegressor``: on dense input, each random threshold is then
+    scored without replaying scikit-learn's partition.
 
     Import directly from ``mlxlearn.ensemble`` to use this estimator.
     """

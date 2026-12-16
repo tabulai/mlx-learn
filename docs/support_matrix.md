@@ -270,8 +270,8 @@ Keeping that order does not require scikit-learn's work at every node:
   scikit-learn's swaps that move them to the end are replayed. Every split
   partitions the lists of all features, while they save the sorts of only the
   `max_features` drawn ones, so the lists are kept only when there are at most
-  3 features per drawn feature (6 with exact sums, below); otherwise each node
-  sorts as scikit-learn does.
+  3 features per drawn feature (6 when the order does not matter, below);
+  otherwise each node sorts as scikit-learn does.
 - **scikit-learn's sort, faster.** The replay of scikit-learn's introsort
   (median-of-three pivots, three-way partitions, heapsort past the depth
   budget, and insertion sort for short runs in 1.9) leaves exactly the same
@@ -299,6 +299,40 @@ Keeping that order does not require scikit-learn's work at every node:
 
 The presorted lists cost 8 bytes per value for the dataset and for each worker
 thread; fits whose lists would exceed 4 GiB in total sort per node instead.
+
+**Trading exact parity for speed.** Fitting inside
+`mlxlearn.config_context(exact_parity=False)`, or after
+`mlxlearn.set_config(exact_parity=False)`, lets the builder add
+`sample_weight * y` in any order, as the classifiers do with class counts.
+Dense fits then use order-free searches:
+
+- random forests read every feature's presorted list without replaying
+  scikit-learn's sort of tied values, with lists kept when there are at most 6
+  features per drawn feature;
+- features with at most 256 distinct values use histograms in every node of
+  at least `values × (outputs + 2) / 4` rows, and get lists only when the trees
+  can split smaller nodes;
+- a node stores its `sample_weight * y` contiguously once, and extra trees
+  score each random threshold with comparison masks over it instead of
+  replaying scikit-learn's partition.
+
+The trees then match scikit-learn's statistically rather than bit for bit.
+Where two candidate splits score the same to within rounding, either may win,
+and the random draws in the rest of the tree follow from that choice, so a
+single tree can differ from scikit-learn's as much as a tree grown from another
+seed. Every split is still the best of its candidates up to rounding (all
+thresholds for random forests, the drawn ones for extra trees), every node
+value is the weighted mean of its rows, and held-out R² matches scikit-learn's within its
+own seed-to-seed spread. Fits stay deterministic. Integer targets with integer
+weights, whose sums never round, still give scikit-learn's trees, and so does
+sparse input: its ordered search measured faster than the order-free one on
+regression targets, so it is used in both modes.
+
+The setting is read when a fit starts, and like every mlx-learn setting it
+belongs to the current thread: fits that joblib runs in other threads or
+processes use the default. `patch_sklearn()` does not replace scikit-learn's
+forests, so the setting applies to the classes imported from
+`mlxlearn.ensemble`. The fit's diagnostic solver name ends in `-order-free`.
 
 | Regressor fit | Engine |
 |---|---|

@@ -76,6 +76,15 @@ class Config:
         When true, mlxlearn takes reproducible paths — fixed reduction orders,
         seeded initialization, stable tie-breaking — even where a faster
         nondeterministic path exists.
+    exact_parity : bool
+        When true, estimators that reproduce scikit-learn's floating-point
+        results bit for bit keep doing so, even where that costs speed. Today
+        it changes only ``RandomForestRegressor`` and ``ExtraTreesRegressor``:
+        with ``False`` they add ``sample_weight * y`` in whichever order is
+        fastest instead of scikit-learn's sample order, and their trees then
+        match scikit-learn's statistically rather than bit for bit. Fits read
+        it when they start; fitted estimators keep the trees they built.
+        Fits stay deterministic either way.
     random_state : int or None
         Seed for the library-level RNG. Estimator-level ``random_state``
         parameters take precedence over this.
@@ -88,6 +97,7 @@ class Config:
     fallback_policy: FallbackPolicy = "warn"
     output_type: OutputType = "numpy"
     deterministic: bool = True
+    exact_parity: bool = True
     random_state: int | None = None
     diagnostics: bool = True
 
@@ -103,6 +113,8 @@ class Config:
             )
         if not isinstance(self.deterministic, bool):
             raise TypeError(f"deterministic must be a bool, got {type(self.deterministic).__name__}")
+        if not isinstance(self.exact_parity, bool):
+            raise TypeError(f"exact_parity must be a bool, got {type(self.exact_parity).__name__}")
         if self.random_state is not None and not isinstance(self.random_state, int):
             raise TypeError(
                 f"random_state must be an int or None, got {type(self.random_state).__name__}"

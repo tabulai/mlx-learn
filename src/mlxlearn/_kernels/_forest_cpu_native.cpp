@@ -562,7 +562,8 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     ds.sparse = sparse;
     ds.random_splitter = random_splitter != 0;
     ds.legacy_zero_tolerance = legacy_zero_tolerance != 0;
-    // The caller sets order_free only for regression whose sums are all exact.
+    // The caller sets order_free for regression whose sums are all exact, and
+    // for every regression fit under mlxlearn's exact_parity=False.
     ds.order_free = regression && order_free != 0;
     FastU8CpuDataset byte_data;
     std::vector<general::GenTree> trees(static_cast<std::size_t>(n_estimators));
@@ -616,8 +617,9 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
                 }
             }
             // Where the sample order does not matter, the best splitter reads
-            // value-sorted copies of the columns.
-            if (!ds.random_splitter && !ds.keeps_order()) general::build_sparse(ds, workers);
+            // value-sorted copies of the columns (classifiers only: regression
+            // always uses the ordered search on sparse input).
+            if (!ds.random_splitter && !regression) general::build_sparse(ds, workers);
             // Otherwise a row-major copy, from which each node's entries are
             // listed in the ascending row order scikit-learn visits them in.
             else general::build_sparse_rows(ds);
@@ -632,13 +634,17 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             // memory budget: the dataset's copy plus one per worker, 8 bytes per
             // entry. Every split partitions the lists of all features, while
             // they save the sorts of only the max_features drawn ones: measured,
-            // they pay up to about 5 features per drawn one (10 for exact sums)
-            // and cost up to 3x beyond. The cutoffs keep a margin.
+            // they pay up to about 5 features per drawn one (10 for order-free
+            // fits) and cost up to 3x beyond. The cutoffs keep a margin.
             const double entries = double(n_rows) * double(n_features);
             const bool lists_pay = double(n_features) <= (ds.order_free ? 6. : 3.) * double(max_features);
+            // The smallest node the trees split, roughly: the size limits, or
+            // the rows shared out evenly over the deepest level that splits.
+            double smallest_node = std::max(double(min_split), 2. * double(min_leaf));
+            if (max_depth < 64) smallest_node = std::max(smallest_node, std::ldexp(double(n_rows), 1 - max_depth));
             if (regression && !ds.random_splitter && lists_pay &&
                 entries * double(workers + 1) * 8. <= 4294967296.)
-                ds.presort = general::build_presorted(ds, workers);
+                ds.presort = general::build_presorted(ds, workers, smallest_node);
         }
         if (ds.random_splitter && !regression && !sparse && !ds.any_nan && !bootstrap &&
             !has_sw && outputs == 1 && faithful == 0) {
