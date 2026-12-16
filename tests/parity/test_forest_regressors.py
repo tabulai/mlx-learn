@@ -832,3 +832,41 @@ def test_larger_fit_and_default_forests_match_on_diabetes():
         ref = reference(random_state=0).fit(data.data, data.target)
         _assert_same_trees(model, ref)
         _assert_same_queries(model, ref, data.data)
+
+
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+@pytest.mark.parametrize("bootstrap", [False, True], ids=["full", "boot"])
+def test_exact_single_tree_parallel_and_mini_paths(estimator, reference, bootstrap):
+    # Exercises speculative parallel exact subtrees, parallel init_lists (both size == n and
+    # size < n), 4-wide NEON big/mini presort scans, bit-parallel ET, and zero-copy tied lists.
+    rng = np.random.default_rng(109)
+    X = rng.standard_normal((2048, 16)).astype(np.float32)
+    X[10, 0] = X[20, 0]  # deliberate float32 ties across multiple columns
+    X[30, 1] = X[40, 1]
+    X[50, 2] = X[60, 2]
+    y = 2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.7 * X[:, 2] * X[:, 3] + rng.standard_normal(len(X))
+    model = estimator(n_estimators=1, bootstrap=bootstrap, random_state=7, n_jobs=-1).fit(X, y)
+    ref = reference(n_estimators=1, bootstrap=bootstrap, random_state=7, n_jobs=1).fit(X, y)
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, X[:128])
+
+
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+def test_exact_speculation_fallback_and_edge_shapes(estimator, reference):
+    # Speculation fallback (repeated targets + constant column), negative zero, and d > 24 fallback.
+    rng = np.random.default_rng(113)
+    X = rng.standard_normal((1500, 16)).astype(np.float32)
+    X[:, 4] = 0.0
+    X[0::2, 5] = np.float32(-0.0)
+    X[1::2, 5] = np.float32(0.0)
+    y = np.round(X[:, 0] + X[:, 1], 1)
+    y[:400] = 0.0
+    model = estimator(n_estimators=1, bootstrap=False, random_state=5, n_jobs=-1).fit(X, y)
+    ref = reference(n_estimators=1, bootstrap=False, random_state=5, n_jobs=1).fit(X, y)
+    _assert_same_trees(model, ref)
+
+    X_wide = rng.standard_normal((600, 28)).astype(np.float32)
+    y_wide = X_wide[:, 0] - 0.5 * X_wide[:, 25] + 0.1 * rng.standard_normal(len(X_wide))
+    model_w = estimator(n_estimators=4, random_state=3, n_jobs=-1).fit(X_wide, y_wide)
+    ref_w = reference(n_estimators=4, random_state=3, n_jobs=1).fit(X_wide, y_wide)
+    _assert_same_trees(model_w, ref_w)
