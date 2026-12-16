@@ -3,6 +3,7 @@
 Run from the repo root with each checkout's native extensions built in place.
     python -m benchmarks.tree_regression --baseline-src ../main/src --output timings.json
 Use --prior-src for a third build, for example a branch before a rebase.
+Use --paired to repeat with only the two local builds, alternating their order.
 """
 
 import argparse
@@ -167,12 +168,16 @@ def worker():
         del est
 
 
-def round_order(builds, index):
+def round_order(builds, index, paired=False):
     """Balance build order within each mode over two or six measured rounds."""
     orders = list(itertools.permutations(builds))
     order = orders[index % len(orders)]
     exact = [key + "_exact" for key in order]
     fast = [key + "_fast" for key in reversed(order)]
+    if paired:
+        # Alternate the builds on each round and flip the two modes every
+        # other round. Four rounds give every configuration every position.
+        return exact + fast if (index // 2) % 2 == 0 else fast + exact
     # Keep comparable fits adjacent. Rotate the three groups so each gets
     # the same number of first, middle and last positions over six rounds.
     groups = [exact, fast, ["sklearn"]]
@@ -183,7 +188,11 @@ def round_order(builds, index):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-src", type=Path, required=True)
-    parser.add_argument("--prior-src", type=Path)
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--prior-src", type=Path)
+    comparison.add_argument(
+        "--paired", action="store_true", help="compare both modes to baseline without sklearn"
+    )
     parser.add_argument("--src", type=Path, default=Path("src"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trees", type=int, default=100)
@@ -210,7 +219,7 @@ def main():
             ("prior", args.prior_src),
             ("combined", args.src),
         ]:
-            if key == "prior" and src is None:
+            if (key == "prior" and src is None) or (key == "sklearn" and args.paired):
                 continue
             env = os.environ.copy()
             env.pop("TREE_BENCH_SRC", None)
@@ -228,13 +237,16 @@ def main():
             workers[key] = p
             report["environment"] = json.loads(p.stdout.readline())
         builds = [key for key in workers if key != "sklearn"]
-        labels = round_order(builds, 0)
+        labels = round_order(builds, 0, args.paired)
+        exact_reference = "main_exact" if args.paired else "sklearn"
+        if args.paired:
+            report["exact_reference"] = exact_reference
         for case in args.cases:
             for i, est in enumerate(NAMES[:2] if args.single_only else NAMES):
                 samples = {k: [] for k in labels}
                 checks = {}
                 for rnd in range(args.repeats + 1):
-                    for k in round_order(builds, rnd - 1 + i):
+                    for k in round_order(builds, rnd - 1 + i, args.paired):
                         key, _, mode = k.partition("_")
                         p = workers[key]
                         print(
@@ -260,7 +272,8 @@ def main():
                 }
                 match = {
                     k: all(
-                        checks[k][m] == checks["main_fast" if k.endswith("_fast") else "sklearn"][m]
+                        checks[k][m]
+                        == checks["main_fast" if k.endswith("_fast") else exact_reference][m]
                         for m in ("prediction_hash", "tree_hash")
                     )
                     for k in labels
