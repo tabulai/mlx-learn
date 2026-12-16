@@ -32,6 +32,68 @@ from ._forest import _LEAVES, _BaseForest, _canonical_sparse, _member_leaves, _Q
 _CRITERION_MSE = 2
 # Query mode 0 returns one float64 per output: the mean over trees.
 _VALUES = 0
+# Every exact sum must stay below this many units of its quantum. 2**53 is the
+# exact limit for float64; the margin covers sums formed in either direction.
+_EXACT_UNITS = float(2**52)
+
+
+def _quantum_exponent(values):
+    """Largest e such that every value is an integer multiple of 2**e (values nonzero, finite)."""
+    mantissa, exponent = np.frexp(np.abs(values))
+    digits = (mantissa * 2.0**53).astype(np.int64)  # exact 53-bit integers
+    lowest = digits & -digits
+    _, lowest_exponent = np.frexp(lowest.astype(np.float64))
+    return int(np.min(exponent.astype(np.int64) - 53 + lowest_exponent.astype(np.int64) - 1))
+
+
+def _sums_are_exact(targets, weights, bootstrap):
+    """Whether every sum the squared-error criterion forms is exact in float64.
+
+    scikit-learn adds ``w * y`` and ``w * y * y`` in its own sample order. When
+    every product and partial sum is an exactly representable multiple of a
+    common power of two, no addition rounds, so any order gives scikit-learn's
+    bits: integer targets with integer tree weights are the common case. The
+    bound is checked on the largest possible sums, so it holds for every subset
+    of rows and both directions of scikit-learn's updates.
+    """
+    sample_weight = weights.sample_weight
+    if weights.scaled_f32 or weights.balanced_subsample:
+        return False
+    n = targets.shape[0]
+    if sample_weight is None or (bootstrap and _forest._WEIGHTED_BOOTSTRAP):
+        # Unit weights, or bootstrap draw counts.
+        weight_exponent = 0
+        total_weight = float(weights.n_bootstrap if bootstrap else n)
+    else:
+        nonzero = sample_weight[sample_weight != 0]
+        if not nonzero.size:
+            return False
+        weight_exponent = _quantum_exponent(nonzero)
+        largest = float(np.max(sample_weight))
+        # Before scikit-learn 1.9 a bootstrap tree weighs rows by weight * draws.
+        total_weight = largest * weights.n_bootstrap if bootstrap else float(np.sum(sample_weight))
+    values = targets[targets != 0]
+    if not values.size:
+        return np.ldexp(total_weight, -weight_exponent) < _EXACT_UNITS
+    target_exponent = _quantum_exponent(values)
+    # Products w * y * y are multiples of 2**(weight + 2 * target); none may underflow.
+    if weight_exponent + 2 * target_exponent < -1074:
+        return False
+    largest_target = np.ldexp(np.max(np.abs(targets), axis=0), -target_exponent)
+    weight_units = np.ldexp(total_weight, -weight_exponent)
+    linear = weight_units * float(np.max(largest_target))
+    squares = weight_units * float(np.sum(largest_target * largest_target))
+    # In units of the quanta the sums are small integers; they must also be
+    # finite as numbers (squares of huge integer targets overflow).
+    largest_square_sum = np.ldexp(squares, weight_exponent + 2 * target_exponent)
+    return bool(
+        np.isfinite(squares)
+        and np.isfinite(largest_square_sum)
+        and largest_square_sum < 2.0**1000
+        and linear < _EXACT_UNITS
+        and squares < _EXACT_UNITS
+        and weight_units < _EXACT_UNITS
+    )
 
 
 class _ForestRegressionTree(BackendMixin, SklearnDecisionTreeRegressor):
@@ -163,6 +225,10 @@ class _ForestRegressor(_BaseForest):
 
     def _native_targets(self, targets):
         return targets, None, _CRITERION_MSE
+
+    def _order_free(self, targets, batch):
+        """Exact sums let the builder use the faster searches that ignore sample order."""
+        return _sums_are_exact(targets, batch.weights, bool(self.bootstrap))
 
     def _new_member(self):
         return _ForestExtraRegressionTree() if self._random_splitter else _ForestRegressionTree()

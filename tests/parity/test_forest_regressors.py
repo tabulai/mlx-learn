@@ -196,6 +196,17 @@ def test_bootstrap_draws_survive_caller_mutating_sample_weights(estimator, refer
         np.testing.assert_array_equal(drawn, expected)
 
 
+def _repeated(seed=2, n=4000, d=6):
+    """Many distinct values with frequent repeats: ties at large nodes that vanish deeper."""
+    rng = np.random.default_rng(seed)
+    X = np.round(rng.standard_normal((n, d)) * 150).astype(np.float32)  # about 1,000 levels
+    X[:, 1] = rng.standard_normal(n).astype(np.float32)                 # continuous, rarely tied
+    X[rng.random(n) < 0.2, 2] = 0.0
+    X[rng.random(n) < 0.2, 2] = -0.0
+    y = X[:, 0] / 100 + np.sin(X[:, 1]) + 0.3 * rng.standard_normal(n)
+    return X, y, np.round(rng.standard_normal((300, d)) * 150)
+
+
 @pytest.mark.parametrize("data", [_continuous, _tied], ids=["continuous", "tied"])
 @pytest.mark.parametrize("params", PARAMS)
 @pytest.mark.parametrize("estimator, reference", PAIRS)
@@ -204,6 +215,41 @@ def test_exact_parity(estimator, reference, params, data):
     model, ref = _fit_pair(estimator, reference, X, y, **params)
     _assert_same_trees(model, ref)
     _assert_same_queries(model, ref, X_query)
+
+
+@pytest.mark.parametrize(
+    "params", [{}, {"bootstrap": False, "max_features": 0.5}, {"max_depth": 9, "min_samples_leaf": 3}]
+)
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+def test_values_repeated_at_large_nodes_exact_parity(estimator, reference, params):
+    X, y, X_query = _repeated()
+    model, ref = _fit_pair(estimator, reference, X, y, **params)
+    _assert_same_trees(model, ref)
+    _assert_same_queries(model, ref, X_query)
+
+
+@pytest.mark.parametrize("missing", [False, pytest.param(True, marks=needs_fixed_missing)])
+@pytest.mark.parametrize("data", [_continuous, _repeated], ids=["continuous", "repeated"])
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+def test_exact_sum_targets_on_continuous_features(estimator, reference, data, missing):
+    # Integer targets with integer tree weights sum exactly in any order, so
+    # these fits skip scikit-learn's sample order; the trees must not change.
+    X, y, X_query = data()
+    rng = np.random.default_rng(23)
+    if missing:
+        X = _with_missing(rng, X)
+        X_query = _with_missing(rng, X_query)
+    y = np.round(y * 10)
+    # max_features=1 draws too few features for presorted lists to pay.
+    for params in (
+        {},
+        {"bootstrap": False},
+        {"bootstrap": True, "max_samples": 0.5, "min_samples_leaf": 2},
+        {"max_features": 1},
+    ):
+        model, ref = _fit_pair(estimator, reference, X, y, **params)
+        _assert_same_trees(model, ref)
+        _assert_same_queries(model, ref, X_query)
 
 
 @pytest.mark.parametrize(
@@ -286,6 +332,65 @@ def test_target_values_exact_parity(estimator, reference, target):
     model, ref = _fit_pair(estimator, reference, X, y)
     _assert_same_trees(model, ref)
     _assert_same_queries(model, ref, X_query)
+
+
+def test_exact_sum_detection():
+    from mlxlearn.ensemble._forest import _FitWeights
+    from mlxlearn.ensemble._forest_regression import _sums_are_exact
+
+    def weights(n, sample_weight=None, n_bootstrap=0):
+        return _FitWeights(sample_weight, n_bootstrap, False, False, True, n_bootstrap, False)
+
+    n = 1000
+    integers = np.arange(n, dtype=np.float64)[:, None] - 500
+    assert _sums_are_exact(integers, weights(n), bootstrap=False)
+    assert _sums_are_exact(integers * 0.25, weights(n), bootstrap=False)       # dyadic
+    assert _sums_are_exact(integers * 2.0**80, weights(n), bootstrap=False)    # large quantum
+    assert _sums_are_exact(np.zeros((n, 2)), weights(n), bootstrap=False)
+    assert not _sums_are_exact(integers + 0.1, weights(n), bootstrap=False)
+    assert not _sums_are_exact(integers * 1e10, weights(n), bootstrap=False)   # squares too large
+    assert not _sums_are_exact(integers * 2.0**600, weights(n), bootstrap=False)  # overflow
+    assert not _sums_are_exact(integers * 2.0**-600, weights(n), bootstrap=False)  # underflow
+    fractional = np.full(n, 0.1)
+    assert not _sums_are_exact(integers, weights(n, fractional), bootstrap=False)
+    assert _sums_are_exact(integers, weights(n, np.full(n, 0.5)), bootstrap=False)
+    # Bootstrap counts are integers; before 1.9 they multiply the sample weights.
+    assert _sums_are_exact(integers, weights(n, None, n), bootstrap=True)
+    # Integer weights whose total passes 2**52 make even the weight sums round.
+    huge = np.full(n, 2.0**44)
+    huge[0] = 1.0
+    assert not _sums_are_exact(np.zeros((n, 1)) + 1, weights(n, huge), bootstrap=False)
+
+
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+def test_integer_weights_past_exact_range_match(estimator, reference):
+    # Integer targets and weights, but the weights add past 2**53: sums round,
+    # so the order-free shortcut must not apply.
+    rng = np.random.default_rng(300)
+    n = 1500
+    X = rng.integers(0, 16, size=(n, 6)).astype(np.float32)
+    y = np.where(rng.random(n) < 0.4, rng.integers(1, 6, size=n), 0).astype(np.float64)
+    w = np.where(y != 0, 1.0, rng.integers(2**44, 2**45, size=n).astype(np.float64))
+    for bootstrap in (False, True):
+        model, ref = _fit_pair(estimator, reference, X, y, w, n_estimators=3, bootstrap=bootstrap)
+        _assert_same_trees(model, ref)
+
+
+@pytest.mark.parametrize("estimator, reference", PAIRS)
+def test_subnormal_split_scores_match(estimator, reference):
+    # Every split score is subnormal: a relative-error screen would misjudge it.
+    X = np.array([[2.0], [2.0], [0.0], [1.0], [2.0]], dtype=np.float32)
+    y = np.array([1.0, -1.0, 2.0**-534, 1.375 * 2.0**-534, 1.8125 * 2.0**-532])
+    w = np.array([
+        float.fromhex("0x1.490992cc8e956p+0"),
+        float.fromhex("0x1.490992cc8e956p+0"),
+        float.fromhex("0x1.15669f56bd30bp-2"),
+        float.fromhex("0x1.070fba5c71636p-3"),
+        float.fromhex("0x1.8ca07b07aa47p-1"),
+    ])
+    for seed in range(4):
+        model, ref = _fit_pair(estimator, reference, X, y, w, random_state=seed, bootstrap=False)
+        _assert_same_trees(model, ref)
 
 
 @pytest.mark.parametrize("estimator, reference", PAIRS)

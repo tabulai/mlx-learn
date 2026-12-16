@@ -257,6 +257,49 @@ update of the left child's sums, and reproduces the fused multiply-adds of its
 compiled criterion. As for the classifiers, fits with missing values follow the
 corrected partition from 1.8 and can differ from scikit-learn 1.7.
 
+Keeping that order does not require scikit-learn's work at every node:
+
+- **Presorted rows.** Dense random forests sort every feature's rows once and
+  split those lists into each node's children. scikit-learn sorts a node's rows
+  again for every feature it tries, with an unstable sort, but a feature whose
+  values in the node are all distinct has only one ascending order, which the
+  list already holds. Only features with tied values replay scikit-learn's sort,
+  and they use the list as the sorted reference, so only the runs that contain
+  ties are partitioned. Features with at most 256 distinct values tie in every
+  large node and always replay the sort. When values are missing, only
+  scikit-learn's swaps that move them to the end are replayed. Every split
+  partitions the lists of all features, while they save the sorts of only the
+  `max_features` drawn ones, so the lists are kept only when there are at most
+  3 features per drawn feature (6 with exact sums, below); otherwise each node
+  sorts as scikit-learn does.
+- **scikit-learn's sort, faster.** The replay of scikit-learn's introsort
+  (median-of-three pivots, three-way partitions, heapsort past the depth
+  budget, and insertion sort for short runs in 1.9) leaves exactly the same
+  order of tied values. It replaces the item-by-item partition loop by
+  branch-free passes, sorts runs of up to 64 items with sorting networks and
+  runs the introsort only where two values tie.
+- **Exact sums.** When every `sample_weight * y` and `sample_weight * y * y` sum
+  is exactly representable (for example integer targets with integer weights,
+  below about 2**52), no addition rounds and any order gives scikit-learn's
+  bits. These fits skip the order entirely and use histograms for features with
+  few distinct values.
+- **Sparse input.** A node's nonzero entries are gathered row by row, in the
+  ascending row order in which scikit-learn's extraction visits them, so a
+  feature without nonzeros in the node costs one lookup.
+- **Extra trees** replay scikit-learn's partition for every drawn feature, the
+  one part of its random splitter that depends on the order. Its result has a
+  closed form (rows that stay left keep their place, the j-th right-going row
+  near the front trades places with the j-th left-going row counted from the
+  back, and the other right-going rows shift by one), so rows are placed from
+  NEON comparison masks instead of swapped one at a time. Random forests use
+  the same kernel for their final partition of each node. With up to 8 outputs
+  the left child's sums accumulate in local variables (registers for up to 3
+  outputs), and a node of two samples takes a shortcut through the same
+  draws, swaps and sums.
+
+The presorted lists cost 8 bytes per value for the dataset and for each worker
+thread; fits whose lists would exceed 4 GiB in total sort per node instead.
+
 | Regressor fit | Engine |
 |---|---|
 | Every supported input | Multithreaded native CPU splitter, one thread per tree. Explicit `device="gpu"` raises `UnsupportedInputError`. |

@@ -42,6 +42,11 @@ enum : int { kGini = 0, kEntropy = 1, kMSE = 2 };
 constexpr std::uint8_t kNanCode = 255u;
 constexpr std::size_t kNotCoded = ~std::size_t(0);
 
+struct VItem {
+    float v;
+    std::int32_t pos;  // node-local sample position; -1 marks the sparse zero block (row in presorted lists)
+};
+
 // One stored nonzero of a sparse column (value-sorted copy) or row (CSR copy).
 struct SpEntry {
     float v;
@@ -69,6 +74,24 @@ struct Dataset {
     // per-node sums hold its total of w * y.
     const double* target = nullptr;
     bool regression() const noexcept { return criterion >= kMSE; }
+    // Regression whose every sum of w * y and w * y * y is exact (checked by the
+    // caller): any summation order then gives scikit-learn's results, so trees
+    // can use the order-free searches (radix sorts without tie replays,
+    // histograms, scoring candidates without partitioning) instead of keeping
+    // scikit-learn's sample order.
+    bool order_free = false;
+    bool keeps_order() const noexcept { return regression() && !order_free; }
+    // Order-keeping dense regression with the best splitter: every feature's
+    // rows sorted once by value (ties by row, missing values last), d * n
+    // entries {value, row}. Each tree keeps its own copy partitioned per node,
+    // so a feature with no tied values in a node needs no sort (see
+    // Builder::list_order).
+    bool presort = false;
+    RawVector<VItem> presorted;
+    // Features with at most 256 distinct values tie in every node larger than
+    // their value count, so they keep scikit-learn's sort and get no list.
+    std::vector<std::uint8_t> listed;
+    bool presort_order_free() const noexcept { return presort && order_free; }
 
     bool sparse = false;
     // Dense: column-major copy of X.
@@ -183,9 +206,9 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
         }
     });
     for (int f = 0; f < d; ++f) ds.any_nan = ds.any_nan || ds.has_nan[std::size_t(f)] != 0;
-    // Regression keeps the distinct-value counts as a hint for sorting, but its
-    // order-preserving search never reads the byte codes.
-    if (ds.random_splitter || ds.regression()) return;
+    // Order-keeping regression uses the distinct-value counts only as a hint
+    // for sorting and never reads the byte codes.
+    if (ds.random_splitter || ds.keeps_order()) return;
     std::size_t total = 0;
     for (int f = 0; f < d; ++f) {
         if (ds.n_codes[std::size_t(f)] > 0) {
@@ -212,6 +235,77 @@ inline void build_dense(Dataset& ds, const float* __restrict x, int workers) {
             out[i] = std::uint8_t(lo);
         }
     });
+}
+
+// Sort every dense feature's rows once by value for the presorted lists:
+// ascending float order with -0.0 equal to 0.0, ties by row, missing values last.
+inline bool build_presorted(Dataset& ds, int workers) {
+    const int n = ds.n, d = ds.d;
+    ds.listed.assign(std::size_t(d), 0u);
+    int listed = 0;
+    for (int f = 0; f < d; ++f) {
+        // Exact sums make tie order irrelevant, so every feature can use a list.
+        if ((ds.order_free || ds.n_codes[std::size_t(f)] == 0) && !ds.constant[std::size_t(f)]) {
+            ds.listed[std::size_t(f)] = 1u;
+            ++listed;
+        }
+    }
+    if (!listed) return false;
+    ds.presorted.resize(std::size_t(n) * std::size_t(d));
+    parallel_for(std::size_t(d), workers, double(n) * double(listed) * 12., [&](std::size_t f) {
+        if (!ds.listed[f]) return;
+        const float* __restrict c = ds.col(int(f));
+        VItem* __restrict out = ds.presorted.data() + f * std::size_t(n);
+        std::vector<std::uint32_t> keys(static_cast<std::size_t>(n)), keys_tmp(static_cast<std::size_t>(n));
+        std::vector<VItem> tmp(static_cast<std::size_t>(n));
+        for (int r = 0; r < n; ++r) {
+            const float v = c[r];
+            keys[std::size_t(r)] = (v != v) ? std::numeric_limits<std::uint32_t>::max() : float_radix_key(v);
+            out[r] = {v, r};
+        }
+        // Stable LSD radix sort on 11-bit digits keeps ties in row order.
+        VItem* src = out;
+        VItem* dst = tmp.data();
+        std::uint32_t* ks = keys.data();
+        std::uint32_t* kd = keys_tmp.data();
+        for (unsigned shift = 0; shift < 33u; shift += 11u) {
+            std::uint32_t counts[2048] = {};
+            for (int r = 0; r < n; ++r) ++counts[(ks[r] >> shift) & 2047u];
+            std::uint32_t sum = 0;
+            for (std::uint32_t& c2 : counts) {
+                const std::uint32_t x = c2;
+                c2 = sum;
+                sum += x;
+            }
+            for (int r = 0; r < n; ++r) {
+                const std::uint32_t at = counts[(ks[r] >> shift) & 2047u]++;
+                dst[at] = src[r];
+                kd[at] = ks[r];
+            }
+            std::swap(src, dst);
+            std::swap(ks, kd);
+        }
+        if (src != out) std::copy(src, src + n, out);
+    });
+    return true;
+}
+
+// Row-major copy of the stored nonzeros (explicit zeros dropped), for gathering
+// a node's nonzeros row by row in the order-keeping sparse search.
+inline void build_sparse_rows(Dataset& ds) {
+    const int n = ds.n, d = ds.d;
+    ds.csr_ptr.assign(std::size_t(n) + 1u, 0);
+    for (int f = 0; f < d; ++f)
+        for (std::int64_t k = ds.sp_ptr[f]; k < ds.sp_ptr[f + 1]; ++k)
+            if (ds.sp_data[k] != 0.f) ++ds.csr_ptr[std::size_t(ds.sp_idx[k]) + 1u];
+    for (int r = 0; r < n; ++r) ds.csr_ptr[std::size_t(r) + 1u] += ds.csr_ptr[std::size_t(r)];
+    const std::int64_t stored = ds.csr_ptr[std::size_t(n)];
+    ds.csr.resize(std::size_t(std::max<std::int64_t>(stored, 1)));
+    std::vector<std::int64_t> fill(ds.csr_ptr.begin(), ds.csr_ptr.end() - 1);
+    for (int f = 0; f < d; ++f)
+        for (std::int64_t k = ds.sp_ptr[f]; k < ds.sp_ptr[f + 1]; ++k)
+            if (ds.sp_data[k] != 0.f) ds.csr[std::size_t(fill[std::size_t(ds.sp_idx[k])]++)] = {ds.sp_data[k], f};
+    ds.avg_col_nnz = double(stored) / double(d);
 }
 
 inline void build_sparse(Dataset& ds, int workers) {
@@ -405,16 +499,19 @@ struct Criterion {
 // Per-worker scratch reused across trees.
 // ---------------------------------------------------------------------------
 
+// Scratch for the exact sort replicas (sksort): reused by one worker's sorts
+// and freed with its workspace when the fit ends.
+struct SortScratch {
+    std::vector<std::uint64_t> v;
+    std::ptrdiff_t cap = 0;
+};
+
 struct Sample {
     std::int32_t row;
     std::int32_t y;  // flat class index of a single-output row (0 otherwise)
     double w;
 };
 
-struct VItem {
-    float v;
-    std::int32_t pos;  // node-local sample position; -1 marks the sparse zero block
-};
 
 struct Best {
     double proxy = -std::numeric_limits<double>::infinity();
@@ -436,6 +533,14 @@ struct GenTree {
 };
 
 struct Workspace {
+    SortScratch sort_scratch;  // see sksort::detail::get_ctx
+    // Presorted lists of one tree: d segments of the tree's nonzero-weight rows,
+    // each node a common range [begin, begin + size) of every segment.
+    RawVector<VItem> lists, lists_tmp;
+    std::vector<std::uint8_t> goes_left;     // by row, for partitioning the lists
+    std::vector<std::uint64_t> frame_ties;   // per stack slot: features with tied values
+    std::vector<std::uint64_t> node_ties;    // the node being split
+    std::vector<std::int32_t> pos_of_row;    // a row's position in the node's samples
     RawVector<Sample> bank[2];
     RawVector<std::int32_t> rows[2];
     std::vector<float> best_vals;
@@ -516,11 +621,42 @@ inline void sort_vitems(VItem* __restrict a, VItem* __restrict tmp, int m) noexc
 }
 
 // ---------------------------------------------------------------------------
-// scikit-learn's simultaneous_sort(use_three_way_partition=True), ported line
-// for line from sklearn/utils/_sorting.pyx. The order it leaves equal values in
-// decides the order the criterion accumulates class weights, so wherever values
-// tie the faithful-order mode must use it, not another (stable or faster) sort.
+// scikit-learn's sorts of float32 feature values, reproduced exactly.
+//
+// scikit-learn sorts (value, sample) pairs with an introsort: median-of-three
+// pivot (Bentley and McIlroy), three-way partition, heapsort once the depth
+// budget 2 * floor(log2(n)) runs out.
+//   - < 1.9 (tree/_partitioner.pyx sort -> introsort) partitions down to
+//     single items ("legacy");
+//   - 1.9 (utils/_sorting.pyx simultaneous_sort, use_three_way_partition=True,
+//     called from tree/_partitioner.pyx) insertion-sorts parts of <= 15 items.
+// The order it leaves equal values in decides the order the criterion
+// accumulates weights, so the result must be scikit-learn's exactly. The
+// algorithm compares values and moves (value, index) pairs, so its result is a
+// function of the values alone; among distinct values it is the ascending
+// order. This code leaves exactly the same array, faster:
+//   - partition_large replaces scikit-learn's sequential loop by branch-free
+//     passes over runs (see there); partition_small is the loop itself
+//     without branches, for under SKS_LARGE items;
+//   - stable_small: insertion sort's result is the stable sort, which sorting
+//     networks on (key, index) words give;
+//   - small_sort: up to 64 items are sorted by networks; only if two values tie
+//     does the introsort run, with the sorted copy as its tie index;
+//   - legacy_tiny: the legacy introsort of up to 5 items by table lookup.
+// Values are compared as raw float bits with one integer compare per test
+// (see CmpPos/CmpNeg/CmpZero); the items never change form.
 // ---------------------------------------------------------------------------
+
+#ifndef SKS_LARGE
+#define SKS_LARGE 24  // partition_large from this many items on
+#endif
+#if defined(__clang__)
+#define SKS_UNROLL2 _Pragma("clang loop unroll_count(2)")
+#define SKS_NOVEC _Pragma("clang loop vectorize(disable)")
+#else
+#define SKS_UNROLL2
+#define SKS_NOVEC
+#endif
 
 namespace sksort {
 
@@ -529,11 +665,87 @@ namespace sksort {
 // position) items and then permuting the samples gives sklearn's order.
 using Item = VItem;
 
-inline void swap2(Item* __restrict a, std::ptrdiff_t i, std::ptrdiff_t j) noexcept { std::swap(a[i], a[j]); }
+// An ascending copy of the input (`sorted`) and `ties[k]`, the number of j in
+// [1, k] with sorted[j] == sorted[j - 1]. A three-way partition never separates
+// equal values, so every subarray the introsort visits holds exactly the items
+// of one block sorted[S, S + n). When that block has no ties, its ascending
+// order is unique and the introsort would leave exactly it: copy it instead.
+struct TieIndex {
+    const Item* sorted;
+    const std::int32_t* ties;
+    bool any(std::ptrdiff_t S, std::ptrdiff_t n) const noexcept { return n > 1 && ties[S + n - 1] != ties[S]; }
+};
+
+namespace detail {
+
+static_assert(sizeof(Item) == 8 && offsetof(Item, v) == 0 && offsetof(Item, pos) == 4, "VItem layout");
+
+// One item as a 64-bit word: float bits in the low half, position in the high half.
+typedef std::uint64_t __attribute__((may_alias)) word;
+
+#include "_forest_sort_networks.h"
+
+inline std::uint32_t fbits(float f) noexcept {
+    std::uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+inline float fval(word w) noexcept {
+    const std::uint32_t b = std::uint32_t(w);
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+// A copy the compiler must not turn into a memmove call (short arrays here).
+inline word keep(word x) noexcept {
+    __asm__("" : "+r"(x));
+    return x;
+}
+// Integer key in float order (no NaN reaches the sort), with -0.0 == +0.0.
+inline std::int32_t ckey(std::uint32_t b) noexcept {
+    const std::int32_t s = std::int32_t(b);
+    return s >= 0 ? s : -std::int32_t(b & 0x7fffffffu);
+}
+
+// Comparisons of raw float bits b with a fixed pivot, one integer compare each.
+struct CmpPos {  // pivot > 0: signed order is float order for every b
+    std::int32_t p;
+    bool lt(std::uint32_t b) const noexcept { return std::int32_t(b) < p; }
+    bool gt(std::uint32_t b) const noexcept { return std::int32_t(b) > p; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint32x4_t vlt(uint32x4_t b) const noexcept { return vcltq_s32(vreinterpretq_s32_u32(b), vdupq_n_s32(p)); }
+    uint32x4_t vgt(uint32x4_t b) const noexcept { return vcgtq_s32(vreinterpretq_s32_u32(b), vdupq_n_s32(p)); }
+#endif
+};
+struct CmpNeg {  // pivot < 0: unsigned order reverses float order among negatives
+    std::uint32_t p;
+    bool lt(std::uint32_t b) const noexcept { return b > p; }
+    bool gt(std::uint32_t b) const noexcept { return b < p; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint32x4_t vlt(uint32x4_t b) const noexcept { return vcgtq_u32(b, vdupq_n_u32(p)); }
+    uint32x4_t vgt(uint32x4_t b) const noexcept { return vcltq_u32(b, vdupq_n_u32(p)); }
+#endif
+};
+struct CmpZero {  // pivot == +-0
+    bool lt(std::uint32_t b) const noexcept { return b > 0x80000000u; }
+    bool gt(std::uint32_t b) const noexcept { return std::int32_t(b) > 0; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint32x4_t vlt(uint32x4_t b) const noexcept { return vcgtq_u32(b, vdupq_n_u32(0x80000000u)); }
+    uint32x4_t vgt(uint32x4_t b) const noexcept { return vcgtq_s32(vreinterpretq_s32_u32(b), vdupq_n_s32(0)); }
+#endif
+};
+
+template <class F>
+inline void with_pivot(float pivot, F&& f) {
+    const std::uint32_t pb = fbits(pivot);
+    if ((pb << 1) == 0u) f(CmpZero{});
+    else if (std::int32_t(pb) > 0) f(CmpPos{std::int32_t(pb)});
+    else f(CmpNeg{pb});
+}
 
 // Median of three pivot selection, after Bentley and McIlroy (1993).
-inline float median3(const Item* a, std::ptrdiff_t n) noexcept {
-    const float x = a[0].v, y = a[n / 2].v, z = a[n - 1].v;
+inline float median3(const word* a, std::ptrdiff_t n) noexcept {
+    const float x = fval(a[0]), y = fval(a[n / 2]), z = fval(a[n - 1]);
     if (x < y) {
         if (y < z) return y;
         if (x < z) return z;
@@ -546,142 +758,751 @@ inline float median3(const Item* a, std::ptrdiff_t n) noexcept {
     return y;
 }
 
-inline void sift_down(Item* a, std::ptrdiff_t start, std::ptrdiff_t end) noexcept {
-    std::ptrdiff_t root = start;
-    while (true) {
-        const std::ptrdiff_t child = root * 2 + 1;
-        std::ptrdiff_t maxind = root;
-        if (child < end && a[maxind].v < a[child].v) maxind = child;
-        if (child + 1 < end && a[maxind].v < a[child + 1].v) maxind = child + 1;
-        if (maxind == root) break;
-        swap2(a, root, maxind);
-        root = maxind;
-    }
+inline bool all_equal(const word* a, std::ptrdiff_t n, float pivot) noexcept {
+    for (std::ptrdiff_t i = 0; i < n; ++i)
+        if (fval(a[i]) != pivot) return false;
+    return true;
 }
 
-inline void heapsort(Item* a, std::ptrdiff_t n) noexcept {
-    std::ptrdiff_t start = (n - 2) / 2;  // n > 1 here
-    std::ptrdiff_t end = n;
+// ---------------------------------------------------------------------------
+// Heapsort, exactly scikit-learn's: sift_down's swaps along one root-to-leaf
+// path, done by moving the children up into a hole.
+inline void sift_down(word* a, std::ptrdiff_t start, std::ptrdiff_t end) noexcept {
+    std::ptrdiff_t root = start;
+    const word v = a[root];
+    const std::int32_t cv = ckey(std::uint32_t(v));
     while (true) {
-        sift_down(a, start, end);
+        const std::ptrdiff_t child = root * 2 + 1;
+        std::ptrdiff_t m = root;
+        std::int32_t cm = cv;
+        if (child < end) {
+            const std::int32_t c1 = ckey(std::uint32_t(a[child]));
+            if (cm < c1) {
+                m = child;
+                cm = c1;
+            }
+        }
+        if (child + 1 < end) {
+            const std::int32_t c2 = ckey(std::uint32_t(a[child + 1]));
+            if (cm < c2) m = child + 1;
+        }
+        if (m == root) break;
+        a[root] = a[m];
+        root = m;
+    }
+    a[root] = v;
+}
+
+inline void heapsort_w(word* a, std::ptrdiff_t n) noexcept {
+    std::ptrdiff_t start = (n - 2) / 2;
+    while (true) {
+        sift_down(a, start, n);
         if (start == 0) break;
         --start;
     }
-    end = n - 1;
-    while (end > 0) {
-        swap2(a, 0, end);
+    for (std::ptrdiff_t end = n - 1; end > 0; --end) {
+        std::swap(a[0], a[end]);
         sift_down(a, 0, end);
-        --end;
     }
 }
 
-inline void insertion_sort(Item* a, std::ptrdiff_t n) noexcept {
-    for (std::ptrdiff_t i = 1; i < n; ++i) {
-        const Item t = a[i];
-        std::ptrdiff_t j = i;
-        while (j > 0 && a[j - 1].v > t.v) {
-            a[j] = a[j - 1];
-            --j;
+// ---------------------------------------------------------------------------
+// Sorting networks on (canonical key, index) words: distinct words, so the
+// order they sort into is the stable order of the keys.
+inline std::uint64_t pack(std::uint32_t b, std::ptrdiff_t i) noexcept {
+    return (std::uint64_t(std::uint32_t(ckey(b)) ^ 0x80000000u) << 32) | std::uint64_t(i);
+}
+
+// Sorts 2 <= n <= 64 words; K has room for 64.
+inline void sort_keys(std::uint64_t* K, std::ptrdiff_t n) noexcept {
+    switch (n) {
+        case 2: sort_net_2(K); return;
+        case 3: sort_net_3(K); return;
+        case 4: sort_net_4(K); return;
+        case 5: sort_net_5(K); return;
+        case 6: sort_net_6(K); return;
+        case 7: sort_net_7(K); return;
+        case 8: sort_net_8(K); return;
+        case 9: sort_net_9(K); return;
+        case 10: sort_net_10(K); return;
+        case 11: sort_net_11(K); return;
+        case 12: sort_net_12(K); return;
+        case 13: sort_net_13(K); return;
+        case 14: sort_net_14(K); return;
+        case 15: sort_net_15(K); return;
+        case 16: sort_net_16(K); return;
+        default: break;
+    }
+    const std::ptrdiff_t N = n <= 24 ? 24 : (n + 7) & ~std::ptrdiff_t(7);
+    for (std::ptrdiff_t i = n; i < N; ++i) K[i] = ~std::uint64_t(0);  // +inf padding never moves
+    switch (N) {
+        case 24: sort_net_24(K); break;
+        case 32: sort_net_32(K); break;
+        case 40: sort_net_40(K); break;
+        case 48: sort_net_48(K); break;
+        case 56: sort_net_56(K); break;
+        default: sort_net_64(K); break;
+    }
+}
+
+// Swaps x and y if y < x: adjacent swaps on strict inequality keep a sort stable.
+inline void exchange_if_less(word& x, word& y) noexcept {
+    const bool s = ckey(std::uint32_t(y)) < ckey(std::uint32_t(x));
+    const word lo = s ? y : x, hi = s ? x : y;
+    x = lo;
+    y = hi;
+}
+
+// What insertion sort leaves on 2 <= n <= 16 items: the stable order.
+inline void stable_small(word* a, std::ptrdiff_t n) noexcept {
+    if (n <= 3) {  // bubble sort
+        exchange_if_less(a[0], a[1]);
+        if (n == 3) {
+            exchange_if_less(a[1], a[2]);
+            exchange_if_less(a[0], a[1]);
         }
-        a[j] = t;
+        return;
     }
+    std::uint64_t K[16];
+    word t[16];
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        t[i] = keep(a[i]);
+        K[i] = pack(std::uint32_t(t[i]), i);
+    }
+    sort_keys(K, n);
+    for (std::ptrdiff_t i = 0; i < n; ++i) a[i] = t[std::uint32_t(K[i])];
 }
 
-inline void introsort_3way(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd, int cutoff) noexcept {
-    while (n > cutoff) {
+// ---------------------------------------------------------------------------
+// The three-way partition, leaving exactly the array scikit-learn's loop leaves:
+//     i = l = 0; r = n
+//     while i < r:
+//         if v[i] < pivot: swap(i, l); i += 1; l += 1
+//         elif v[i] > pivot: r -= 1; swap(i, r)
+//         else: i += 1
+
+// Scratch for partition_large: back terminators and their positions (also
+// the replay tape), front terminators, and pivot-equal values with the count
+// of smaller values visited before each.
+// partition_large serves parts of up to cap items; larger ones (and all of
+// them without scratch) run partition_small, which leaves the same array.
+struct Ctx {
+    word* bt = nullptr;
+    word* fb = nullptr;
+    word* eq = nullptr;
+    std::ptrdiff_t cap = 0;
+};
+
+inline Ctx ctx_from(word* buf, std::ptrdiff_t cap) noexcept {  // buf: 5 * cap + 16 words
+    Ctx c;
+    c.bt = buf + 2;  // bt[-2, -1]: padding read past the last terminator
+    c.fb = c.bt + 2 * cap + 4;
+    c.eq = c.fb + cap + 2;
+    c.cap = cap;
+    return c;
+}
+
+// Scratch owned by the caller, one per worker: 40 bytes per item, for parts
+// of up to kScratchItems items (10 MiB), so a worker's sorts of a huge node
+// do not hold memory proportional to the node.
+constexpr std::ptrdiff_t kScratchItems = std::ptrdiff_t(1) << 18;
+
+using Scratch = SortScratch;
+
+inline Ctx get_ctx(std::ptrdiff_t n, Scratch* s) noexcept {
+    if (!s) return Ctx{};
+    const std::ptrdiff_t want = std::min(n, kScratchItems);
+    if (s->cap < want) {
+        try {
+            s->v.assign(5 * std::size_t(want) + 16, 0);
+            s->cap = want;
+        } catch (...) {
+            std::vector<std::uint64_t>().swap(s->v);
+            s->cap = 0;
+            return Ctx{};
+        }
+    }
+    return ctx_from(reinterpret_cast<word*>(s->v.data()), s->cap);
+}
+
+// Small arrays: the loop itself, without branches. The pivot-equal block
+// a[l, i) stays in place; its head is kept in a register so a one-item block
+// (the usual case) costs no store-to-load round trip. Unvisited slots
+// [i + 1, r) are never written, so values loaded ahead from there stay valid.
+template <class C>
+inline void partition_small(word* __restrict a, std::ptrdiff_t n, C c, std::ptrdiff_t& lo_out,
+                            std::ptrdiff_t& hi_out) noexcept {
+    std::ptrdiff_t i = 0, l = 0, r = n;
+    word cur = a[0], H = 0;
+    if (n >= 4) {
+        word A1 = a[1], B1 = a[n - 1];
+        while (r - i >= 4) {
+            const std::uint32_t b = std::uint32_t(cur);
+            const bool lt = c.lt(b), gt = c.gt(b);
+            const std::ptrdiff_t E = i - l;
+            const word A2 = a[i + 2], B2 = a[r - 2], N = a[l + 1];
+            a[i] = (lt && E >= 1) ? H : cur;
+            a[lt ? l : (gt ? r - 1 : i)] = cur;
+            H = (lt && E >= 2) ? N : (E == 0 ? cur : H);
+            const word nc = gt ? B1 : A1;
+            A1 = gt ? A1 : A2;
+            B1 = gt ? B2 : B1;
+            l += lt;
+            i += !gt;
+            r -= gt;
+            cur = nc;
+        }
+    }
+    while (i < r) {
+        const std::uint32_t b = std::uint32_t(cur);
+        const std::ptrdiff_t E = i - l;
+        if (c.lt(b)) {
+            if (E >= 1) {
+                a[i] = H;
+                if (E >= 2) H = a[l + 1];
+            }
+            a[l] = cur;
+            ++l;
+            ++i;
+            if (i < r) cur = a[i];
+        } else if (c.gt(b)) {
+            --r;
+            const word t = a[r];
+            a[r] = cur;
+            cur = t;
+        } else {
+            a[i] = cur;
+            if (E == 0) H = cur;
+            ++i;
+            if (i < r) cur = a[i];
+        }
+    }
+    lo_out = l;
+    hi_out = r;
+}
+
+// Large arrays, by runs. The loop visits the front until a value above the
+// pivot ("gt"), which it swaps to the back; then it visits the back until a
+// value not above the pivot. So visits alternate runs F1 B1 F2 B2 ...: front
+// run k ends at the k-th gt of the front (an F-terminator), back run k at the
+// k-th non-gt of the back counted from the right (a B-terminator). Hence:
+//   - the front and back meet at m = p + gt(a[p]), where p = n - (number of gt);
+//   - the non-gt values in visit order are the front a[0, m) with its k-th gt
+//     replaced by the k-th B-terminator: smaller values keep that order, and
+//     pivot-equal ones form a queue that rotates by one place for each
+//     smaller value visited after them (the swap(i, l));
+//   - the back's gt values each move down one place, and the k-th F-terminator
+//     lands on top of back run k (one below the (k - 1)-th B-terminator).
+// Each pass below is branch-free and independent of the visit order.
+
+// Replays the queue of q pivot-equal values eq[2j] (pushed after eq[2j + 1]
+// smaller values; C smaller values in all) into Q[0, q).
+inline void eq_replay(word* __restrict Q, const word* __restrict eq, std::ptrdiff_t q, std::ptrdiff_t C,
+                      word* __restrict tape) noexcept {
+    if (q == 1) {
+        Q[0] = eq[0];
+        return;
+    }
+    // The queue is tape[h, T): a push appends, a rotation appends tape[h++].
+    // A queue of j rotated d times is rotated d mod j times, fewer than j, so
+    // the source [h, h + d) lies below the destination [T, T + d).
+    std::ptrdiff_t h = 0, T = 1;
+    tape[0] = eq[0];
+    std::ptrdiff_t prev = std::ptrdiff_t(eq[1]);
+    for (std::ptrdiff_t j = 1; j < q; ++j) {
+        const std::ptrdiff_t cj = std::ptrdiff_t(eq[2 * j + 1]);
+        std::ptrdiff_t d = cj - prev;
+        prev = cj;
+        if (d >= j) d = j >= 2 ? d % j : 0;
+        __builtin_memmove(tape + T, tape + h, 8 * sizeof(word));  // the tape has slack for this
+        for (std::ptrdiff_t c = 8; c < d; c += 8) __builtin_memmove(tape + T + c, tape + h + c, 8 * sizeof(word));
+        h += d;
+        T += d;
+        tape[T++] = eq[2 * j];
+    }
+    const std::ptrdiff_t d = (C - prev) % q;
+    std::memcpy(Q, tape + h + d, std::size_t(q - d) * sizeof(word));
+    std::memcpy(Q + (q - d), tape + h, std::size_t(d) * sizeof(word));
+}
+
+// Numbers of values below and above the pivot.
+template <class C>
+inline void count_lt_gt(const word* a, std::ptrdiff_t n, C c, std::ptrdiff_t& nl, std::ptrdiff_t& ng) noexcept {
+    std::ptrdiff_t l = 0, g = 0, i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    if (n >= 8) {
+        const std::uint32_t* p = reinterpret_cast<const std::uint32_t*>(a);
+        uint32x4_t l0 = vdupq_n_u32(0), l1 = l0, g0 = l0, g1 = l0;
+        for (; i + 8 <= n; i += 8) {
+            const uint32x4x4_t x = vld1q_u32_x4(p + 2 * i);
+            const uint32x4_t b0 = vuzp1q_u32(x.val[0], x.val[1]);  // float bits of items i .. i + 3
+            const uint32x4_t b1 = vuzp1q_u32(x.val[2], x.val[3]);
+            l0 = vsubq_u32(l0, c.vlt(b0));
+            g0 = vsubq_u32(g0, c.vgt(b0));
+            l1 = vsubq_u32(l1, c.vlt(b1));
+            g1 = vsubq_u32(g1, c.vgt(b1));
+        }
+        l = std::ptrdiff_t(vaddvq_u32(vaddq_u32(l0, l1)));
+        g = std::ptrdiff_t(vaddvq_u32(vaddq_u32(g0, g1)));
+    }
+#endif
+    SKS_NOVEC
+    for (; i < n; ++i) {
+        const std::uint32_t b = std::uint32_t(a[i]);
+        l += c.lt(b);
+        g += c.gt(b);
+    }
+    nl = l;
+    ng = g;
+}
+
+template <class C>
+inline void partition_large(word* __restrict a, std::ptrdiff_t n, C c, std::ptrdiff_t& lo_out,
+                            std::ptrdiff_t& hi_out, const Ctx& cx) noexcept {
+    std::ptrdiff_t nl, ng;
+    count_lt_gt(a, n, c, nl, ng);
+    if (nl == 0 && ng == 0) {  // all equal to the pivot: nothing moves
+        lo_out = 0;
+        hi_out = n;
+        return;
+    }
+    const std::ptrdiff_t ps = n - ng;
+    const bool extra = ps < n && c.gt(std::uint32_t(a[ps]));  // the last front run has no back run
+    const std::ptrdiff_t m = ps + extra;
+    const word last_front = extra ? a[m - 1] : 0;
+    // Back: non-gt values of [m, n) and their positions, left to right, while
+    // shifting [m, n) down one place (from m + 1 when slot m - 1 is the front's).
+    word* __restrict bt = cx.bt;
+    std::ptrdiff_t kb = 0;
+    if (m < n) {
+        const word x = a[m];
+        bt[0] = x;
+        bt[1] = word(m);
+        kb = !c.gt(std::uint32_t(x));
+        if (extra) a[m - 1] = x;
+        SKS_UNROLL2
+        for (std::ptrdiff_t q = m + 1; q < n; ++q) {
+            const word y = a[q];
+            bt[2 * kb] = y;
+            bt[2 * kb + 1] = word(q);
+            kb += !c.gt(std::uint32_t(y));
+            a[q - 1] = y;
+        }
+    }
+    // Front: the non-gt values in visit order. B-terminator k >= 1 (from the
+    // right) is bterm[-2 * (k - 1)]; its position follows it.
+    word* __restrict fb = cx.fb;
+    word* __restrict eq = cx.eq;
+    const word* bterm = bt + 2 * (kb - 1);
+    std::ptrdiff_t k = 0, w = 0, q = 0;
+    const std::ptrdiff_t mf = m - extra;
+    const std::ptrdiff_t ne = n - nl - ng;
+    word single = 0;
+    if (ne == 1) {  // the pivot alone equals the pivot (the usual case): no queue to replay
+        SKS_UNROLL2
+        for (std::ptrdiff_t p = 0; p < mf; ++p) {
+            const word x = a[p];
+            const bool g = c.gt(std::uint32_t(x));
+            const word b = bterm[-2 * k];  // always loaded: keeps the loop branch-free
+            const word y = g ? b : x;
+            fb[k] = x;
+            k += g;
+            const bool lt = c.lt(std::uint32_t(y));
+            a[w] = y;
+            single = lt ? single : y;
+            w += lt;
+        }
+    } else {
+        SKS_UNROLL2
+        for (std::ptrdiff_t p = 0; p < mf; ++p) {
+            const word x = a[p];
+            const bool g = c.gt(std::uint32_t(x));
+            const word b = bterm[-2 * k];
+            const word y = g ? b : x;
+            fb[k] = x;
+            k += g;
+            const bool lt = c.lt(std::uint32_t(y));
+            a[w] = y;
+            eq[2 * q] = y;
+            eq[2 * q + 1] = word(w);
+            w += lt;
+            q += !lt;
+        }
+    }
+    if (extra) fb[k++] = last_front;
+    // F-terminator j goes one below B-terminator j - 1 (from the right); the first to n - 1.
+    if (k) a[n - 1] = fb[0];
+    for (std::ptrdiff_t j = 1; j < k; ++j) a[std::ptrdiff_t(bterm[-2 * (j - 1) + 1]) - 1] = fb[j];
+    // The pivot-equal block; bt is free now and serves as the replay tape.
+    if (ne == 1) {
+        a[w] = single;
+        q = 1;
+    } else if (q) {
+        eq_replay(a + w, eq, q, w, bt);
+    }
+    lo_out = w;
+    hi_out = w + q;
+}
+
+inline void partition3(word* __restrict a, std::ptrdiff_t n, float pivot, std::ptrdiff_t& l, std::ptrdiff_t& r,
+                       const Ctx& cx) noexcept {
+    if (n < SKS_LARGE || n > cx.cap) with_pivot(pivot, [&](auto c) { partition_small(a, n, c, l, r); });
+    else with_pivot(pivot, [&](auto c) { partition_large(a, n, c, l, r, cx); });
+}
+
+// ---------------------------------------------------------------------------
+// The legacy introsort on 2 to 5 items. Its result depends only on how the
+// values compare, so tables indexed by r_i = #{j : v_j < v_i} (base n) give
+// the permutation, built once by running scikit-learn's algorithm on every
+// pattern. Valid while the depth budget cannot run out: each partition removes
+// at least the pivot, so n items take at most n - 1 levels; maxd >= n - 1.
+struct LegacyTables {
+    std::uint16_t t3[27], t4[256], t5[3125];  // source of each output slot, 3 bits per slot
+    LegacyTables() noexcept {
+        build(3, t3);
+        build(4, t4);
+        build(5, t5);
+    }
+    // scikit-learn < 1.9 tree._partitioner.introsort without the depth limit.
+    static void ref_introsort(float* v, int* s, int n) noexcept {
+        while (n > 1) {
+            const float x = v[0], y = v[n / 2], z = v[n - 1];
+            const float pivot = x < y ? (y < z ? y : (x < z ? z : x)) : (y < z ? (x < z ? x : z) : y);
+            int i = 0, l = 0, r = n;
+            while (i < r) {
+                if (v[i] < pivot) {
+                    std::swap(v[i], v[l]);
+                    std::swap(s[i], s[l]);
+                    ++i;
+                    ++l;
+                } else if (v[i] > pivot) {
+                    --r;
+                    std::swap(v[i], v[r]);
+                    std::swap(s[i], s[r]);
+                } else {
+                    ++i;
+                }
+            }
+            ref_introsort(v, s, l);
+            v += r;
+            s += r;
+            n -= r;
+        }
+    }
+    static void build(int n, std::uint16_t* tab) noexcept {
+        int total = 1;
+        for (int i = 0; i < n; ++i) total *= n;
+        for (int code = 0; code < total; ++code) {
+            float v[5];
+            int s[5], c = code;
+            for (int i = 0; i < n; ++i) {
+                v[i] = float(c % n);
+                c /= n;
+                s[i] = i;
+            }
+            int idx = 0, scale = 1;
+            for (int i = 0; i < n; ++i) {
+                int r = 0;
+                for (int j = 0; j < n; ++j) r += v[j] < v[i];
+                idx += r * scale;
+                scale *= n;
+            }
+            ref_introsort(v, s, n);
+            std::uint16_t packed = 0;
+            for (int k = 0; k < n; ++k) packed = std::uint16_t(packed | (s[k] << (3 * k)));
+            tab[idx] = packed;
+        }
+    }
+};
+
+inline const LegacyTables& legacy_tables() noexcept {
+    static const LegacyTables tables;
+    return tables;
+}
+
+inline void legacy_tiny(word* a, std::ptrdiff_t n) noexcept {
+    std::int32_t ck[5];
+    for (std::ptrdiff_t i = 0; i < n; ++i) ck[i] = ckey(std::uint32_t(a[i]));
+    if (n == 2) {  // [x, y] ends ascending, equal values in place
+        if (ck[0] > ck[1]) std::swap(a[0], a[1]);
+        return;
+    }
+    std::ptrdiff_t idx = 0, scale = 1;
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        std::ptrdiff_t r = 0;
+        for (std::ptrdiff_t j = 0; j < n; ++j) r += ck[j] < ck[i];
+        idx += r * scale;
+        scale *= n;
+    }
+    const LegacyTables& T = legacy_tables();
+    const std::uint32_t perm = n == 3 ? T.t3[idx] : n == 4 ? T.t4[idx] : T.t5[idx];
+    word t[5];
+    for (std::ptrdiff_t i = 0; i < n; ++i) t[i] = a[i];
+    for (std::ptrdiff_t k = 0; k < n; ++k) a[k] = t[(perm >> (3 * k)) & 7u];
+}
+
+// ---------------------------------------------------------------------------
+template <bool Legacy>
+void introsort_ties(word* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const TieIndex& t, std::ptrdiff_t S,
+                    const Ctx& cx) noexcept;
+
+// 2 <= n <= 64. Without ties the ascending order is the only possible result,
+// so sorting networks finish the job; with ties the introsort runs with the
+// sorted copy as its tie index.
+template <bool Legacy>
+void small_sort(word* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const Ctx& cx) noexcept {
+    if (Legacy && n <= 5 && maxd >= n - 1) {
+        legacy_tiny(a, n);
+        return;
+    }
+    std::uint64_t K[64];
+    word t[64];
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        t[i] = keep(a[i]);
+        K[i] = pack(std::uint32_t(t[i]), i);
+    }
+    sort_keys(K, n);
+    std::uint64_t dup = 0;
+    for (std::ptrdiff_t i = 1; i < n; ++i) dup |= ((K[i] ^ K[i - 1]) >> 32) == 0;
+    if (!dup) {
+        for (std::ptrdiff_t i = 0; i < n; ++i) a[i] = t[std::uint32_t(K[i])];
+        return;
+    }
+    Item srt[64];
+    std::int32_t tc[64];
+    tc[0] = 0;
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        std::memcpy(&srt[i], &t[std::uint32_t(K[i])], sizeof(Item));
+        if (i) tc[i] = tc[i - 1] + (((K[i] ^ K[i - 1]) >> 32) == 0);
+    }
+    introsort_ties<Legacy>(a, n, maxd, TieIndex{srt, tc}, 0, cx);
+}
+
+template <bool Legacy>
+void introsort(word* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const Ctx& cx) noexcept {
+    while (n > (Legacy ? 1 : 15)) {
+        if (Legacy && n <= 16) {
+            small_sort<true>(a, n, maxd, cx);
+            return;
+        }
         if (maxd <= 0) {  // max depth limit exceeded ("gone quadratic")
-            heapsort(a, n);
+            heapsort_w(a, n);
             return;
         }
         --maxd;
         const float pivot = median3(a, n);
-        std::ptrdiff_t i = 0, l = 0, r = n;
-        while (i < r) {
-            const float v = a[i].v;
-            if (v < pivot) {
-                swap2(a, i, l);
-                ++i;
-                ++l;
-            } else if (v > pivot) {
-                --r;
-                swap2(a, i, r);
-            } else {
-                ++i;
-            }
-        }
-        introsort_3way(a, l, maxd, cutoff);
+        if (n < SKS_LARGE && all_equal(a, n, pivot)) return;  // nothing would move
+        std::ptrdiff_t l, r;
+        partition3(a, n, pivot, l, r, cx);  // (partition_large spots that case itself)
+        introsort<Legacy>(a, l, maxd, cx);
         a += r;
         n -= r;
     }
-    insertion_sort(a, n);
+    if (!Legacy && n > 1) stable_small(a, n);
+}
+
+template <bool Legacy>
+void introsort_ties(word* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const TieIndex& t, std::ptrdiff_t S,
+                    const Ctx& cx) noexcept {
+    while (n > (Legacy ? 1 : 15)) {
+        if (!t.any(S, n)) {
+            std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(word));
+            return;
+        }
+        if (Legacy && n <= 5 && maxd >= n - 1) {
+            legacy_tiny(a, n);
+            return;
+        }
+        if (maxd <= 0) {
+            heapsort_w(a, n);
+            return;
+        }
+        --maxd;
+        if (t.sorted[S].v == t.sorted[S + n - 1].v) return;  // all equal: nothing would move
+        const float pivot = median3(a, n);
+        std::ptrdiff_t l, r;
+        partition3(a, n, pivot, l, r, cx);
+        introsort_ties<Legacy>(a, l, maxd, t, S, cx);
+        a += r;
+        n -= r;
+        S += r;
+    }
+    if (n > 1) {
+        if (!t.any(S, n)) std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(word));
+        else if (!Legacy) stable_small(a, n);
+    }
+}
+
+inline std::ptrdiff_t max_depth(std::ptrdiff_t n) noexcept { return 2 * std::ptrdiff_t(std::log2(double(n))); }
+
+constexpr std::ptrdiff_t kSmall = 64;  // up to this many items, sorting networks go first
+
+}  // namespace detail
+
+// scikit-learn's simultaneous_sort(values, indices, n, use_three_way_partition=True)
+// (1.9), or tree._partitioner.sort (legacy, < 1.9), on (value, position) items.
+// ties_likely (few distinct values, say) skips the attempt to sort small
+// inputs as if their values were distinct; the result is the same either way.
+inline void simultaneous_sort(Item* a, std::ptrdiff_t n, bool legacy, bool ties_likely,
+                              SortScratch* scratch = nullptr) noexcept {
+    if (n <= 1) return;
+    detail::word* w = reinterpret_cast<detail::word*>(a);
+    const std::ptrdiff_t maxd = detail::max_depth(n);
+    if (n <= detail::kSmall) {
+        if (!legacy && n <= 15) {
+            detail::stable_small(w, n);
+            return;
+        }
+        // The scratch starts zeroed, so the padding and slack partition_large
+        // reads past its data always hold initialized words.
+        detail::Scratch local;
+        const detail::Ctx cx = detail::get_ctx(detail::kSmall, scratch ? scratch : &local);
+        if (legacy) {
+            if (ties_likely) detail::introsort<true>(w, n, maxd, cx);
+            else detail::small_sort<true>(w, n, maxd, cx);
+        } else {
+            if (ties_likely) detail::introsort<false>(w, n, maxd, cx);
+            else detail::small_sort<false>(w, n, maxd, cx);
+        }
+        return;
+    }
+    const detail::Ctx cx = detail::get_ctx(n, scratch);
+    if (legacy) detail::introsort<true>(w, n, maxd, cx);
+    else detail::introsort<false>(w, n, maxd, cx);
 }
 
 inline void simultaneous_sort(Item* a, std::ptrdiff_t n, bool legacy) noexcept {
-    if (n == 0) return;
-    const std::ptrdiff_t maxd = 2 * std::ptrdiff_t(std::log2(double(n)));
-    // Before 1.9 sklearn partitioned down to singletons. The newer
-    // insertion-sort cutoff changes the order of equal feature values.
-    introsort_3way(a, n, maxd, legacy ? 1 : 15);
+    simultaneous_sort(a, n, legacy, false);
 }
 
-// The same introsort, shortened with an ascending copy of the input (`sorted`)
-// and `ties[k]`, the number of j in [1, k] with sorted[j] == sorted[j - 1].
-// A three-way partition never separates equal values, so every subarray the
-// introsort visits holds exactly the items of one block sorted[S, S + n). When
-// that block has no ties, its ascending order is unique and the introsort would
-// leave exactly it: copy it instead of sorting.
-struct TieIndex {
-    const Item* sorted;
-    const std::int32_t* ties;
-    bool any(std::ptrdiff_t S, std::ptrdiff_t n) const noexcept { return n > 1 && ties[S + n - 1] != ties[S]; }
-};
+// The same, given the input's TieIndex (legacy selects the < 1.9 sort).
+inline void simultaneous_sort_ties(Item* a, std::ptrdiff_t n, const TieIndex& t, bool legacy = false,
+                                   SortScratch* scratch = nullptr) noexcept {
+    if (n <= 1) return;
+    if (!t.any(0, n)) {
+        std::memcpy(a, t.sorted, std::size_t(n) * sizeof(Item));
+        return;
+    }
+    detail::word* w = reinterpret_cast<detail::word*>(a);
+    const std::ptrdiff_t maxd = detail::max_depth(n);
+    detail::Scratch local;
+    const detail::Ctx cx = detail::get_ctx(std::max(n, detail::kSmall), scratch ? scratch : &local);
+    if (legacy) detail::introsort_ties<true>(w, n, maxd, t, 0, cx);
+    else detail::introsort_ties<false>(w, n, maxd, t, 0, cx);
+}
 
-inline void introsort_3way_ties(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const TieIndex& t,
-                                std::ptrdiff_t S) noexcept {
-    while (n > 15) {
-        if (!t.any(S, n)) {
-            std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(Item));
-            return;
+// The previous entry points, with their signatures and results.
+inline float median3(const Item* a, std::ptrdiff_t n) noexcept {
+    return detail::median3(reinterpret_cast<const detail::word*>(a), n);
+}
+
+inline void heapsort(Item* a, std::ptrdiff_t n) noexcept { detail::heapsort_w(reinterpret_cast<detail::word*>(a), n); }
+
+inline void insertion_sort(Item* a, std::ptrdiff_t n) noexcept {
+    detail::word* w = reinterpret_cast<detail::word*>(a);
+    if (n <= 16) {
+        if (n > 1) detail::stable_small(w, n);
+        return;
+    }
+    for (std::ptrdiff_t i = 1; i < n; ++i) {
+        const detail::word x = w[i];
+        const float v = detail::fval(x);
+        std::ptrdiff_t j = i;
+        while (j > 0 && detail::fval(w[j - 1]) > v) {
+            w[j] = w[j - 1];
+            --j;
         }
+        w[j] = x;
+    }
+}
+
+// introsort with an explicit depth budget; cutoff 1 is the legacy sort and
+// 15 the 1.9 one (any other cutoff runs the plain loop).
+inline void introsort_3way(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd, int cutoff) noexcept {
+    detail::word* w = reinterpret_cast<detail::word*>(a);
+    if (cutoff == 1 || cutoff == 15) {
+        detail::Scratch scratch;
+        const detail::Ctx cx = n >= SKS_LARGE ? detail::get_ctx(n, &scratch) : detail::Ctx{};
+        if (cutoff == 1) detail::introsort<true>(w, n, maxd, cx);
+        else detail::introsort<false>(w, n, maxd, cx);
+        return;
+    }
+    while (n > cutoff) {
         if (maxd <= 0) {
             heapsort(a, n);
             return;
         }
         --maxd;
         const float pivot = median3(a, n);
-        std::ptrdiff_t i = 0, l = 0, r = n;
-        while (i < r) {
-            const float v = a[i].v;
-            if (v < pivot) {
-                swap2(a, i, l);
-                ++i;
-                ++l;
-            } else if (v > pivot) {
-                --r;
-                swap2(a, i, r);
-            } else {
-                ++i;
-            }
-        }
-        introsort_3way_ties(a, l, maxd, t, S);
+        std::ptrdiff_t l, r;
+        detail::with_pivot(pivot, [&](auto c) { detail::partition_small(w, n, c, l, r); });
+        introsort_3way(a, l, maxd, cutoff);
         a += r;
+        w += r;
         n -= r;
-        S += r;
-    }
-    if (!t.any(S, n)) {
-        std::memcpy(a, t.sorted + S, std::size_t(n) * sizeof(Item));
-        return;
     }
     insertion_sort(a, n);
 }
 
-inline void simultaneous_sort_ties(Item* a, std::ptrdiff_t n, const TieIndex& t) noexcept {
-    if (n == 0) return;
-    const std::ptrdiff_t maxd = 2 * std::ptrdiff_t(std::log2(double(n)));
-    introsort_3way_ties(a, n, maxd, t, 0);
+inline void introsort_3way_ties(Item* a, std::ptrdiff_t n, std::ptrdiff_t maxd, const TieIndex& t,
+                                std::ptrdiff_t S) noexcept {
+    detail::Scratch scratch;
+    const detail::Ctx cx = n >= SKS_LARGE ? detail::get_ctx(n, &scratch) : detail::Ctx{};
+    detail::introsort_ties<false>(reinterpret_cast<detail::word*>(a), n, maxd, t, S, cx);
 }
 
 }  // namespace sksort
+
+#undef SKS_UNROLL2
+#undef SKS_NOVEC
+
+// scikit-learn's find_min_max: a feature's values in sample order, the number
+// of NaNs, and the smallest and largest of the rest, each the first of its
+// value met. Equal extremes differ only for zeros (-0.0 == 0.0), so the
+// extremes are found in any order and a zero takes the first zero's sign.
+inline int gather_min_max(const float* __restrict col, const Sample* __restrict s, float* __restrict values,
+                          int m, float& lo_out, float& hi_out) noexcept {
+    for (int i = 0; i < m; ++i) values[i] = col[s[i].row];
+    float lo = std::numeric_limits<float>::infinity(), hi = -lo;
+    int nm = 0, i = 0;
+#if defined(__aarch64__)
+    if (m >= 8) {
+        // FMINNM/FMAXNM skip NaNs; the lanes of a NaN compare count them.
+        float32x4_t lo0 = vdupq_n_f32(lo), lo1 = lo0, hi0 = vdupq_n_f32(hi), hi1 = hi0;
+        uint32x4_t n0 = vdupq_n_u32(0), n1 = n0;
+        for (; i + 8 <= m; i += 8) {
+            const float32x4_t a = vld1q_f32(values + i), b = vld1q_f32(values + i + 4);
+            lo0 = vminnmq_f32(lo0, a);
+            lo1 = vminnmq_f32(lo1, b);
+            hi0 = vmaxnmq_f32(hi0, a);
+            hi1 = vmaxnmq_f32(hi1, b);
+            n0 = vsubq_u32(n0, vmvnq_u32(vceqq_f32(a, a)));
+            n1 = vsubq_u32(n1, vmvnq_u32(vceqq_f32(b, b)));
+        }
+        lo = vminnmvq_f32(vminnmq_f32(lo0, lo1));
+        hi = vmaxnmvq_f32(vmaxnmq_f32(hi0, hi1));
+        nm = int(vaddvq_u32(vaddq_u32(n0, n1)));
+    }
+#endif
+    for (; i < m; ++i) {
+        const float v = values[i];
+        nm += std::isnan(v);
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    if (lo == 0.f || hi == 0.f) {
+        for (int k = 0; k < m; ++k) {
+            if (values[k] == 0.f) {
+                if (lo == 0.f) lo = values[k];
+                if (hi == 0.f) hi = values[k];
+                break;
+            }
+        }
+    }
+    lo_out = lo;
+    hi_out = hi;
+    return nm;
+}
 
 // ---------------------------------------------------------------------------
 // Tree builder
@@ -700,6 +1521,316 @@ struct Params {
     // Faithful-order mode: 0 = when weights can round, 1 = always, -1 = never.
     int faithful = 0;
 };
+
+// Closed form of scikit-learn's RandomSplitter partition (partition_samples in
+// tree/_partitioner.pyx, 1.7.2 / 1.8.0 / 1.9.1; partition_samples_final leaves
+// the same order). With a[0, m) the input order, L/R the side each element goes
+// to (NaN: L iff missing_go_to_left), nl = #L and b = (nl < m and a[nl] is R):
+//
+//   holes   p_1 < p_2 < ... < p_q   = positions of R in [0, nl)
+//   fillers j_1 > j_2 > ... > j_q   = positions of L in [nl, m)
+//   1. a left element of [0, nl) does not move;
+//   2. p_r receives a[j_r];
+//   3. x in [nl, m - 1) receives a[x + 1] when a[x + 1] is R (shift by one);
+//   4. the other right-region slots, m - 1 > j_1 - 1 > j_2 - 1 > ... (j_r > nl),
+//      receive a[p_1], a[p_2], ..., and a[nl] itself last when b.
+// values (as the loop leaves them): [0, nl) hold the values of the samples now
+// there; values[nl] holds the value of the sample now at nl when b and is left
+// alone otherwise; values[nl + 1, m) are untouched.
+//
+// Realised in place as: memmove of samples[nl + 1, m) down by one slot, then
+// the chain s[m-1] <- s[p_1] <- s[j_1 - 1] <- s[p_2] <- s[j_2 - 1] <- ... which
+// ends with saved a[nl] (to the last gap slot when b, to p_q otherwise).
+namespace gathered_partition {
+
+constexpr int kMaxWords = 1024;  // masks of up to 65536 samples on the stack (8 KB)
+
+// Largest float F with double(F) <= thr (thr not NaN). For every float v that is
+// not NaN, double(v) <= thr exactly when v <= F (+-0 and infinities included).
+inline float float_floor(double thr) noexcept {
+    const float f = static_cast<float>(thr);
+    std::uint32_t u;
+    std::memcpy(&u, &f, sizeof u);
+    // One float toward -inf: +-0 -> -denorm_min, negative -> u + 1, positive -> u - 1.
+    const std::uint32_t down = (u & 0x7fffffffu) == 0u ? 0x80000001u : (u >> 31) ? u + 1u : u - 1u;
+    u = static_cast<double>(f) > thr ? down : u;
+    float r;
+    std::memcpy(&r, &u, sizeof r);
+    return r;
+}
+
+// goes left <=> isnan(v) ? ML : double(v) <= thr, i.e. with F = float_floor(thr):
+//   ML : right = v > F       (NaN > F is false: left)
+//   !ML: right = !(v <= F)   (NaN <= F is false: right)
+template <bool ML>
+inline bool goes_right(float v, float F) noexcept {
+    return ML ? (v > F) : !(v <= F);
+}
+
+inline std::uint64_t low_bits(int n) noexcept {  // n in [0, 64]
+    return n >= 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << n) - 1;
+}
+
+inline std::uint64_t reverse_bits(std::uint64_t x) noexcept {
+#if defined(__clang__)
+    return __builtin_bitreverse64(x);
+#elif defined(__aarch64__)
+    std::uint64_t r;
+    asm("rbit %0, %1" : "=r"(r) : "r"(x));
+    return r;
+#else
+    x = ((x >> 1) & 0x5555555555555555ull) | ((x & 0x5555555555555555ull) << 1);
+    x = ((x >> 2) & 0x3333333333333333ull) | ((x & 0x3333333333333333ull) << 2);
+    x = ((x >> 4) & 0x0f0f0f0f0f0f0f0full) | ((x & 0x0f0f0f0f0f0f0f0full) << 4);
+    return __builtin_bswap64(x);
+#endif
+}
+
+#if defined(__aarch64__)
+template <bool ML>
+inline uint32x4_t right_lanes(float32x4_t x, float32x4_t vf) noexcept {
+    return ML ? vcgtq_f32(x, vf) : vmvnq_u32(vcleq_f32(x, vf));
+}
+
+// Bit i set iff p[i] goes right, for exactly 64 values.
+template <bool ML>
+inline std::uint64_t right_bits64(const float* __restrict p, float32x4_t vf) noexcept {
+    uint8x16_t b[4];
+    for (int k = 0; k < 4; ++k) {
+        const float* q = p + 16 * k;
+        const uint32x4_t c0 = right_lanes<ML>(vld1q_f32(q), vf);
+        const uint32x4_t c1 = right_lanes<ML>(vld1q_f32(q + 4), vf);
+        const uint32x4_t c2 = right_lanes<ML>(vld1q_f32(q + 8), vf);
+        const uint32x4_t c3 = right_lanes<ML>(vld1q_f32(q + 12), vf);
+        const uint16x8_t h0 = vuzp1q_u16(vreinterpretq_u16_u32(c0), vreinterpretq_u16_u32(c1));
+        const uint16x8_t h1 = vuzp1q_u16(vreinterpretq_u16_u32(c2), vreinterpretq_u16_u32(c3));
+        b[k] = vuzp1q_u8(vreinterpretq_u8_u16(h0), vreinterpretq_u8_u16(h1));
+    }
+    static const std::uint8_t kWeights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(kWeights);
+    uint8x16_t s0 = vpaddq_u8(vandq_u8(b[0], w), vandq_u8(b[1], w));
+    const uint8x16_t s1 = vpaddq_u8(vandq_u8(b[2], w), vandq_u8(b[3], w));
+    s0 = vpaddq_u8(s0, s1);
+    s0 = vpaddq_u8(s0, s0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
+}
+
+template <bool ML>
+inline unsigned right_bits4(const float* __restrict p, float32x4_t vf) noexcept {
+    static const std::uint32_t kWeights[4] = {1, 2, 4, 8};
+    return vaddvq_u32(vandq_u32(right_lanes<ML>(vld1q_f32(p), vf), vld1q_u32(kWeights)));
+}
+#endif
+
+// Bit i set iff v[i] goes right, n <= 64; reads nothing outside v[0, n).
+template <bool ML>
+inline std::uint64_t right_bits(const float* __restrict v, int n, float F) noexcept {
+#if defined(__aarch64__)
+    const float32x4_t vf = vdupq_n_f32(F);
+    if (n == 64) return right_bits64<ML>(v, vf);
+    if (n >= 4) {
+        std::uint64_t bits = 0;
+        int i = 0;
+        for (; i + 4 <= n; i += 4) bits |= std::uint64_t(right_bits4<ML>(v + i, vf)) << i;
+        if (i < n) bits |= std::uint64_t(right_bits4<ML>(v + n - 4, vf) >> (4 - (n - i))) << i;
+        return bits;
+    }
+#endif
+    std::uint64_t bits = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (int i = 0; i < n; ++i) bits |= std::uint64_t(goes_right<ML>(v[i], F)) << i;
+    return bits;
+}
+
+template <bool ML>
+inline int count_right(const float* __restrict v, int m, float F) noexcept {
+    int i = 0, c = 0;
+#if defined(__aarch64__)
+    const float32x4_t vf = vdupq_n_f32(F);
+    uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
+    for (; i + 16 <= m; i += 16) {  // subtracting an all-ones lane adds 1
+        a0 = vsubq_u32(a0, right_lanes<ML>(vld1q_f32(v + i), vf));
+        a1 = vsubq_u32(a1, right_lanes<ML>(vld1q_f32(v + i + 4), vf));
+        a2 = vsubq_u32(a2, right_lanes<ML>(vld1q_f32(v + i + 8), vf));
+        a3 = vsubq_u32(a3, right_lanes<ML>(vld1q_f32(v + i + 12), vf));
+    }
+    c = int(vaddvq_u32(vaddq_u32(vaddq_u32(a0, a1), vaddq_u32(a2, a3))));
+#endif
+    for (; i < m; ++i) c += int(goes_right<ML>(v[i], F));
+    return c;
+}
+
+// m <= 28: the loop itself, replayed from the side bits. Positions strictly
+// between ps and pe still hold original elements, so the next element is read
+// from its original slot and its side is a bit of R; the current element
+// rides in a register. Exactly m - 1 steps, nothing data-dependent to predict.
+template <bool ML>
+inline int partition_replay(Sample* __restrict s, float* __restrict values, int m, float F) noexcept {
+    static_assert(sizeof(Sample) == 16, "16-byte samples");
+    if (m == 0) return 0;
+    const std::uint64_t R = right_bits<ML>(values, m, F);
+#if defined(__aarch64__)
+    auto* const bytes = reinterpret_cast<std::uint8_t*>(s);
+    uint8x16_t cur = vld1q_u8(bytes);
+#else
+    Sample cur = s[0];
+#endif
+    float cv = values[0];
+    long ps = 0, pe = m;
+    std::uint64_t r = R & 1;
+    for (int t = 0; t < m - 1; ++t) {  // at least two unsettled elements
+        const long target = r ? pe - 1 : ps;    // where the current element settles
+        const long next = r ? pe - 1 : ps + 1;  // original slot of the next current element
+#if defined(__aarch64__)
+        const uint8x16_t nxt = vld1q_u8(bytes + 16 * next);
+        vst1q_u8(bytes + 16 * target, cur);
+#else
+        const Sample nxt = s[next];
+        s[target] = cur;
+#endif
+        const float nv = values[next];
+        values[ps] = r ? nv : cv;  // the loop's values[ps] = values[pe] (a no-op when left)
+        ps += long(1 - r);
+        pe -= long(r);
+        cur = nxt;
+        cv = nv;
+        r = (R >> next) & 1;
+    }
+#if defined(__aarch64__)
+    vst1q_u8(bytes + 16 * ps, cur);  // the last element settles where it is
+#else
+    s[ps] = cur;
+#endif
+    return int(ps + long(1 - r));
+}
+
+// 28 < m <= 64: one mask word; the !b ending is taken out of the loop and
+// written with selects.
+template <bool ML>
+inline int partition_word(Sample* __restrict s, float* __restrict values, int m, float F) noexcept {
+    constexpr std::uint64_t kTop = std::uint64_t(1) << 63;
+    const std::uint64_t R = right_bits<ML>(values, m, F);
+    const int nr = __builtin_popcountll(R);
+    const int nl = m - nr;
+    if (nr == 0) return m;
+    const bool b = (R >> nl) & 1;
+    const std::uint64_t holes = R & low_bits(nl);
+    const int top = __builtin_clzll(holes | 1);  // the highest hole when !b (there is one then)
+    const long p_last = b ? 0 : 63 - top;
+    std::uint64_t pairs = b ? holes : holes & ~(kTop >> top);
+    std::uint64_t gaps = ~R & low_bits(m) & ~low_bits(nl + 1);
+    const Sample saved = s[nl];
+    const float vnl = values[nl];
+    const bool right_next = ((R >> nl) >> 1) & 1;  // sample nl + 1 went right (bits from m on are 0)
+    for (int x = nl; x < m - 1; ++x) s[x] = s[x + 1];
+    Sample* dst = s + (m - 1);
+    while (pairs) {
+        const int p = __builtin_ctzll(pairs);
+        pairs &= pairs - 1;
+        *dst = s[p];
+        const int k = __builtin_clzll(gaps);  // highest gap j = 63 - k, filler now at j - 1
+        gaps &= ~(kTop >> k);
+        Sample* const g = s + (62 - k);
+        s[p] = *g;
+        values[p] = values[63 - k];
+        dst = g;
+    }
+    // b: dst <- saved, values[nl] <- values[nl + 1] if that sample went right.
+    // !b: the last hole p takes saved: dst <- s[p], s[p] <- saved, values[p] <- vnl.
+    Sample scratch;
+    const Sample moved = s[b ? long(nl) : p_last];
+    *(b ? &scratch : dst) = moved;
+    *(b ? dst : s + p_last) = saved;
+    const float vv = b ? values[right_next ? nl + 1 : nl] : vnl;
+    values[b ? long(nl) : p_last] = vv;
+    return nl;
+}
+
+// m > 64. word(w) = right bits of [64 w, 64 w + 64) (bits from m on: anything).
+template <bool ML, class Word>
+__attribute__((always_inline)) inline int partition_chain(Sample* __restrict s, float* __restrict values, int m,
+                                                          int nr, float F, Word word) noexcept {
+    const int nl = m - nr;
+    if (nr == 0) return m;
+    const Sample saved = s[nl];
+    const float vnl = values[nl];
+    const bool b = goes_right<ML>(vnl, F);
+    std::memmove(s + nl, s + nl + 1, sizeof(Sample) * std::size_t(m - nl - 1));
+    Sample* dst = s + (m - 1);
+    const long hw_end = (long(nl) + 63) >> 6;
+    const long g_first = (long(nl) + 1) >> 6;
+    const long g_last = (long(m) - 1) >> 6;
+    long gw = g_last;
+    std::uint64_t rg = 0;  // fillers of the current word, bit-reversed: bit k <-> position gtop - k
+    long gtop = 0;         // the filler at j = gtop - k now sits at s[j - 1]; its value is values[j]
+    for (long hw = 0; hw < hw_end; ++hw) {
+        std::uint64_t hbits = word(hw);
+        if (hw == hw_end - 1) hbits &= low_bits(nl - int(hw << 6));
+        Sample* const hs = s + (hw << 6);
+        float* const hv = values + (hw << 6);
+        while (hbits) {
+            const long kp = __builtin_ctzll(hbits);
+            hbits &= hbits - 1;
+            *dst = hs[kp];
+            if (__builtin_expect(rg == 0, 0)) {
+                while (rg == 0 && gw >= g_first) {
+                    std::uint64_t bits = ~word(gw);  // left elements of [nl + 1, m)
+                    const long gb = gw << 6;
+                    if (gw == g_last) bits &= low_bits(m - int(gb));
+                    if (gb < nl + 1) bits &= ~low_bits(nl + 1 - int(gb));
+                    rg = reverse_bits(bits);
+                    gtop = gb + 63;
+                    --gw;
+                }
+                if (rg == 0) {  // !b: the last hole takes the left element saved from nl
+                    hs[kp] = saved;
+                    hv[kp] = vnl;
+                    continue;
+                }
+            }
+            const long j = gtop - __builtin_ctzll(rg);
+            rg &= rg - 1;
+            hs[kp] = s[j - 1];
+            hv[kp] = values[j];
+            dst = s + (j - 1);
+        }
+    }
+    if (b) {
+        *dst = saved;
+        if (nl + 1 < m && goes_right<ML>(values[nl + 1], F)) values[nl] = values[nl + 1];
+    }
+    return nl;
+}
+
+template <bool ML>
+inline int partition_large(Sample* __restrict s, float* __restrict values, int m, float F) noexcept {
+    if (m <= kMaxWords * 64) {  // masks once, kept on the stack
+        std::uint64_t words[kMaxWords];
+        int nr = 0;
+        for (int w = 0; w * 64 < m; ++w) {
+            const int n = std::min(64, m - w * 64);
+            words[w] = right_bits<ML>(values + w * 64, n, F);
+            nr += __builtin_popcountll(words[w]);
+        }
+        return partition_chain<ML>(s, values, m, nr, F, [&words](long w) { return words[w]; });
+    }
+    const int nr = count_right<ML>(values, m, F);  // larger nodes recompute the masks
+    return partition_chain<ML>(s, values, m, nr, F, [values, m, F](long w) {
+        const long b = w << 6;
+        return right_bits<ML>(values + b, int(std::min<long>(64, m - b)), F);
+    });
+}
+
+template <bool ML>
+inline int partition(Sample* __restrict s, float* __restrict values, int m, float F) noexcept {
+    if (m <= 28) return partition_replay<ML>(s, values, m, F);
+    if (m <= 64) return partition_word<ML>(s, values, m, F);
+    return partition_large<ML>(s, values, m, F);
+}
+
+}  // namespace gathered_partition
 
 class Builder {
 public:
@@ -757,12 +1888,14 @@ public:
         }
         // Integer weights keep every class sum an exact integer, so cheap exact
         // bounds can rule out candidates before the exact sklearn arithmetic.
-        screen_ = integral && total_w_ < 9.0e15 &&
+        screen_ = !reg_ && integral && total_w_ < 9.0e15 &&
                   (crit_.criterion == kGini || (xlogx_ && total_w_ < double(xlogx_size_)));
         // Fractional weights round, so sums must follow scikit-learn's sample
         // order, including the version-specific handling of missing values.
-        // Sums of w * y round whatever the weights are.
-        faithful_ = reg_ || (p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15));
+        // Regression sums of w * y round as well unless the caller has checked
+        // that every one is exact (ds_.order_free).
+        if (reg_) faithful_ = !ds_.order_free || ds_.presort || p_.faithful > 0;
+        else faithful_ = p_.faithful >= 0 && (p_.faithful > 0 || !integral || total_w_ >= 9.0e15);
         if (ds_.random_splitter) {
             // The sparse extractor swaps rows in place. The legacy dense NaN
             // range scan also depends on the order left by previous candidates.
@@ -772,6 +1905,8 @@ public:
             screen_ = false;
         }
         if (faithful_) screen_ = false;
+        presort_ = faithful_ && reg_ && ds_.presort && !grouped && size > 0;
+        if (presort_) init_lists(weights, size);
 
         out.nodes.clear();
         out.counts.clear();
@@ -801,6 +1936,12 @@ public:
                 (fr.left ? parent.left : parent.right) = node_id;
             }
             out.depth = std::max(out.depth, fr.depth);
+            if (presort_) {
+                node_begin_ = fr.begin;
+                pending_list_ = -1;
+                const std::uint64_t* ties = ws_.frame_ties.data() + frame_at * tie_words_;
+                std::copy(ties, ties + tie_words_, ws_.node_ties.begin());
+            }
             // The faithful-order mode permutes one samples array in place, as
             // scikit-learn does; otherwise each depth reads the bank the parent
             // partitioned into.
@@ -851,6 +1992,7 @@ public:
                     rows = fr.depth == 0 ? ds_.grouped_rows.data() : ws_.rows[fr.depth & 1].data() + fr.begin;
                 }
                 known = split_node(src, rows, m, wt, fr.known, fr.begin, best);
+                if (presort_) settle_order(src, m);
                 if (best.feature < 0) {
                     leaf = true;
                 } else {
@@ -930,6 +2072,7 @@ public:
                     left[kt] = wl;
                     right[kt] = wt - wl;
                 }
+                if (presort_) partition_lists(src, m, best.n_left, frame_at, known, fr.depth + 1, il, ir);
                 ws_.stack.push_back({fr.begin + best.n_left, m - best.n_left, fr.depth + 1, node_id,
                                      known, false, ir, carry});
                 ws_.stack.push_back({fr.begin, best.n_left, fr.depth + 1, node_id, known, true, il, carry});
@@ -950,11 +2093,19 @@ private:
     // sums of squared class weights of each child; entropy keeps the sums of
     // c * ln c over the children's class weights.
     bool screen_ = false;
+    static constexpr int kRegisterOutputs = 8;
     bool faithful_ = false;
     // Regression: targets are real values, and the current node's sum of
     // w * y * y is kept for its children's impurities.
     bool reg_ = false;
     double sq_total_ = 0.;
+    // Presorted lists (order-keeping dense regression, best splitter).
+    bool presort_ = false;
+    int list_n_ = 0;            // rows of the tree, the length of every feature's segment
+    int node_begin_ = 0;        // the node's range start in every segment
+    int pending_list_ = -1;     // feature whose list holds the node's order, not yet copied to the samples
+    std::size_t tie_words_ = 0;
+    const double* tree_w_ = nullptr;
     double fast_l_ = 0., fast_r_ = 0., margin_ = 0.;
     double child_w_ = 0.;  // left child's weight after the last partition
     float best_cut_ = 0.f;  // inclusive float or byte cut for partitioning grouped rows
@@ -1017,6 +2168,10 @@ private:
     }
 
     inline void add_left(const Sample& s, double* __restrict l, double& wl) noexcept {
+        if (reg_) {  // order-free regression: exact sums of w * y per output
+            add_target(s, l, wl);
+            return;
+        }
         const std::int32_t* yl = ds_.lab.data() + std::size_t(s.row) * std::size_t(ds_.outputs);
         for (int o = 0; o < ds_.outputs; ++o) {
             if (screen_) fast_move(yl[o], s.w);
@@ -1042,7 +2197,10 @@ private:
     int split_node(Sample* src, const std::int32_t* rows, int m, double wt, int n_known, int begin, Best& best) {
         set_margin(wt);
         if (ds_.sparse) {
-            if (faithful_) ws_.sorted_rows.clear();
+            if (faithful_) {
+                ws_.sorted_rows.clear();
+                prepare_sparse_rows(src, m, n_known);
+            }
             else prepare_sparse_node(src, m, n_known);
         }
         std::int32_t* features = ws_.features.data();
@@ -1081,6 +2239,10 @@ private:
     }
 
     inline void add_sample(const Sample& s, double* __restrict l, double& wl) const noexcept {
+        if (reg_) {
+            add_target(s, l, wl);
+            return;
+        }
         if (ds_.outputs == 1) {
             l[s.y] += s.w;
         } else {
@@ -1226,11 +2388,71 @@ private:
         if (score > best.proxy) best = {score, f, threshold, nm ? ml : nl > m - nl, nl, nm};
     }
 
+    // Criterion.reset() then update(nl) for regression with up to
+    // kRegisterOutputs outputs, with the sums in registers: forward over
+    // [0, nl), or reverse_reset and subtract from the end down to nl when that
+    // walk is shorter. K is the output count, or 0 for any.
+    template <int K>
+    void update_registers(const Sample* __restrict s, int m, int nl, double wt, double* __restrict l,
+                          double& wl) const noexcept {
+        const int outs = K ? K : ds_.outputs;
+        const double* __restrict y = ds_.target;
+        double sl[kRegisterOutputs];
+        double w;
+        if (nl <= m - nl) {
+            for (int o = 0; o < outs; ++o) sl[o] = 0.;
+            w = 0.;
+            for (int k = 0; k < nl; ++k) {
+                const double wk = s[k].w;
+                const double* __restrict yr = y + std::size_t(s[k].row) * std::size_t(outs);
+                for (int o = 0; o < outs; ++o) sl[o] = std::fma(wk, yr[o], sl[o]);
+                w += wk;
+            }
+        } else {
+            for (int o = 0; o < outs; ++o) sl[o] = ws_.t[std::size_t(o)];
+            w = wt;
+            for (int k = m - 1; k >= nl; --k) {
+                const double wk = s[k].w;
+                const double* __restrict yr = y + std::size_t(s[k].row) * std::size_t(outs);
+                for (int o = 0; o < outs; ++o) sl[o] = std::fma(-wk, yr[o], sl[o]);
+                w -= wk;
+            }
+        }
+        for (int o = 0; o < outs; ++o) l[o] = sl[o];
+        wl = w;
+    }
+
     // ExtraTrees draws one threshold per nonconstant feature, interleaving
     // those draws with the feature draws. A rejected split still consumes
     // its draws and, when weights can round, changes the sample order.
     bool evaluate_random(int f, Sample* s, int m, double wt, int begin, Best& best) {
         if (ds_.bins.qcol) return evaluate_random_bins(f, s, m, wt, best);
+        if (m == 2 && faithful_ && reg_ && ds_.outputs <= kRegisterOutputs && !ds_.sparse &&
+            !(p_.legacy_splitter && ds_.has_nan[f])) {
+            // A third of ExtraTrees candidates split two samples. Without
+            // missing values the steps below reduce to these, with the same
+            // draws, sample order and sums.
+            if (ds_.constant[f]) return false;
+            const float* col = ds_.col(f);
+            const float v0 = col[s[0].row], v1 = col[s[1].row];
+            if (v0 == v0 && v1 == v1) {
+                const float lo = v1 < v0 ? v1 : v0, hi = v1 > v0 ? v1 : v0;
+                if (hi <= lo + ds_.tolerance()) return false;
+                const double threshold = random_threshold(lo, hi);
+                const bool l0 = double(v0) <= threshold, l1 = double(v1) <= threshold;
+                // The two-pointer partition swaps the pair unless the first
+                // sample goes left.
+                if (!l0) std::swap(s[0], s[1]);
+                const int nl = int(l0) + int(l1);
+                if (nl < p_.min_leaf || 2 - nl < p_.min_leaf) return true;
+                // One sample on the left: update(1) runs forward over it.
+                const int outs = ds_.outputs;
+                const double* __restrict yr = ds_.target + std::size_t(s[0].row) * std::size_t(outs);
+                for (int o = 0; o < outs; ++o) ws_.l[std::size_t(o)] = std::fma(s[0].w, yr[o], 0.);
+                score_random(f, threshold, 2, 1, 0, false, s[0].w, wt, best);
+                return true;
+            }
+        }
         float lo = std::numeric_limits<float>::infinity(), hi = -lo;
         int nm = 0, neg = 0, pos = 0;
         bool gathered = false;  // ws_.vals holds the node's values in sample order
@@ -1262,15 +2484,8 @@ private:
                 }
                 nm = m - i;
             } else {
-                float* __restrict values = ws_.vals.data();
                 gathered = true;
-                for (int i = 0; i < m; ++i) {
-                    const float v = col[s[i].row];
-                    values[i] = v;
-                    nm += std::isnan(v);
-                    lo = std::min(lo, v);
-                    hi = std::max(hi, v);
-                }
+                nm = gather_min_max(col, s, ws_.vals.data(), m, lo, hi);
             }
         }
         if (nm == m || ((nm == 0 || ds_.legacy_zero_tolerance) && hi <= lo + ds_.tolerance()))
@@ -1283,7 +2498,11 @@ private:
         double* l = ws_.l.data();
         double wl = 0.;
         int nl = 0;
-        if (!faithful_) {
+        if (!faithful_ && reg_ && ds_.outputs == 1) {
+            // Order-free regression: every sum is exact, so add the left
+            // samples branch-free into independent accumulators.
+            nl = score_left_exact(s, ws_.vals.data(), m, threshold, ml, l[0], wl);
+        } else if (!faithful_) {
             // With exact integer sums, score the candidate directly from the
             // gathered values. Only the winner needs to partition samples.
             const float* values = ws_.vals.data();
@@ -1309,6 +2528,13 @@ private:
         if (nl < p_.min_leaf || m - nl < p_.min_leaf) return true;
         if (legacy_missing) {
             wl = legacy_left_weight(s, m - nm, m, nl - (ml ? nm : 0), ml, wt, l);
+        } else if (faithful_ && reg_ && ds_.outputs <= kRegisterOutputs) {
+            switch (ds_.outputs) {
+                case 1: update_registers<1>(s, m, nl, wt, l, wl); break;
+                case 2: update_registers<2>(s, m, nl, wt, l, wl); break;
+                case 3: update_registers<3>(s, m, nl, wt, l, wl); break;
+                default: update_registers<0>(s, m, nl, wt, l, wl); break;
+            }
         } else if (faithful_) {
             int prev = 0;
             update_faithful(s, m, prev, nl, l, wl, wt);
@@ -1317,16 +2543,182 @@ private:
         return true;
     }
 
+    // Fill the tree's presorted lists from the dataset's: keep the rows the tree
+    // weighs, in value order, and flag the features with tied values.
+    void init_lists(const double* __restrict weights, int size) {
+        const int n = ds_.n, d = ds_.d;
+        list_n_ = size;
+        tree_w_ = weights;
+        tie_words_ = (std::size_t(d) + 63u) / 64u;
+        ws_.lists.resize(std::size_t(d) * std::size_t(size));
+        ws_.lists_tmp.resize(std::size_t(size));
+        ws_.goes_left.resize(std::size_t(n));
+        ws_.pos_of_row.resize(std::size_t(n));
+
+        ws_.node_ties.assign(tie_words_, 0u);
+        if (ws_.frame_ties.size() < 2u * tie_words_) ws_.frame_ties.resize(2u * tie_words_);
+        std::fill(ws_.frame_ties.begin(), ws_.frame_ties.begin() + std::ptrdiff_t(tie_words_), 0u);
+        for (int f = 0; f < d; ++f) {
+            if (!ds_.listed[std::size_t(f)]) continue;
+            const VItem* __restrict src = ds_.presorted.data() + std::size_t(f) * std::size_t(n);
+            VItem* __restrict dst = ws_.lists.data() + std::size_t(f) * std::size_t(size);
+            int k = 0;
+            bool tie = false;
+            for (int i = 0; i < n; ++i) {
+                const VItem e = src[i];
+                if (weights[e.pos] == 0.) continue;
+                tie = tie || (k > 0 && e.v == dst[k - 1].v);  // NaN never compares equal
+                dst[k++] = e;
+            }
+            if (tie) ws_.frame_ties[std::size_t(f) >> 6] |= std::uint64_t(1) << (f & 63);
+        }
+    }
+
+    // scikit-learn sorts the node's samples by f with an unstable sort. When the
+    // node holds no missing value and no two equal values of f, every sort gives
+    // the one ascending order, which the presorted list already holds.
+    // Missing values sit at the end of the list, and only their order needs
+    // scikit-learn's swaps (see evaluate_faithful).
+    bool list_order(int f) const noexcept {
+        if (!ds_.listed[std::size_t(f)]) return false;
+        return ds_.order_free || !((ws_.node_ties[std::size_t(f) >> 6] >> (f & 63)) & 1u);
+    }
+
+    // The samples and values of a node sorted by f, read from its presorted list
+    // (its first m entries: the non-missing ones when missing values follow).
+    void fill_from_list(int f, Sample* __restrict s, VItem* __restrict items, int m) const noexcept {
+        const VItem* __restrict seg = ws_.lists.data() + std::size_t(f) * std::size_t(list_n_) + node_begin_;
+        const double* __restrict w = tree_w_;
+        for (int i = 0; i < m; ++i) {
+            const VItem e = seg[i];
+            s[i] = {e.pos, 0, w[e.pos]};
+            items[i] = {e.v, std::int32_t(i)};
+        }
+    }
+
+    // Write the node's order to the samples if a list still holds it.
+    void settle_order(Sample* __restrict s, int m) noexcept {
+        if (pending_list_ < 0) return;
+        const VItem* __restrict seg = ws_.lists.data() + std::size_t(pending_list_) * std::size_t(list_n_) + node_begin_;
+        const double* __restrict w = tree_w_;
+        for (int i = 0; i < m; ++i) s[i] = {seg[i].pos, 0, w[seg[i].pos]};
+        pending_list_ = -1;
+    }
+
+    // Split every feature's list segment stably into the children (left rows
+    // first, as `part` holds them) and record which features keep tied values.
+    // Features known constant below this node are never read again.
+    void partition_lists(const Sample* part, int m, int nl, std::size_t frame_at, int known, int child_depth,
+                         double left_impurity, double right_impurity) {
+        // Every popped frame reads its slot, so both children's slots exist
+        // even when they will be leaves and their lists are left as they are.
+        if (ws_.frame_ties.size() < (frame_at + 2u) * tie_words_) ws_.frame_ties.resize((frame_at + 2u) * tie_words_);
+        std::uint64_t* right_ties = ws_.frame_ties.data() + frame_at * tie_words_;
+        std::uint64_t* left_ties = right_ties + tie_words_;
+        std::fill(right_ties, right_ties + 2u * tie_words_, 0u);
+        // A child can split only if no size, depth or purity rule makes it a
+        // leaf (the build loop's tests; the weight rule depends on its own sums).
+        auto can_split = [&](int size, double impurity) {
+            return child_depth < p_.max_depth && size >= p_.min_split && size / 2 >= p_.min_leaf && impurity > eps;
+        };
+        if (!can_split(nl, left_impurity) && !can_split(m - nl, right_impurity)) return;
+        std::uint8_t* __restrict left = ws_.goes_left.data();
+        for (int i = 0; i < nl; ++i) left[part[i].row] = 1u;
+        for (int i = nl; i < m; ++i) left[part[i].row] = 0u;
+        VItem* __restrict tmp = ws_.lists_tmp.data();
+        const std::int32_t* features = ws_.features.data();
+        for (int j = known; j < ds_.d; ++j) {
+            const int f = features[j];
+            if (!ds_.listed[std::size_t(f)]) continue;
+            const std::uint64_t bit = std::uint64_t(1) << (f & 63);
+            const std::size_t word = std::size_t(f) >> 6;
+            VItem* __restrict seg = ws_.lists.data() + std::size_t(f) * std::size_t(list_n_) + node_begin_;
+            if (!(ws_.node_ties[word] & bit)) {
+                // No ties in the node: none in either child.
+                int a = 0, b = 0;
+                for (int i = 0; i < m; ++i) {
+                    const VItem e = seg[i];
+                    const bool go = left[e.pos] != 0u;
+                    seg[a] = e;
+                    tmp[b] = e;
+                    a += go;
+                    b += !go;
+                }
+                std::memcpy(seg + a, tmp, std::size_t(b) * sizeof(VItem));
+                continue;
+            }
+            int a = 0, b = 0;
+            bool tie_l = false, tie_r = false;
+            float last_l = std::numeric_limits<float>::quiet_NaN(), last_r = last_l;
+            for (int i = 0; i < m; ++i) {
+                const VItem e = seg[i];
+                if (left[e.pos]) {
+                    tie_l = tie_l || e.v == last_l;
+                    last_l = e.v;
+                    seg[a++] = e;
+                } else {
+                    tie_r = tie_r || e.v == last_r;
+                    last_r = e.v;
+                    tmp[b++] = e;
+                }
+            }
+            std::memcpy(seg + a, tmp, std::size_t(b) * sizeof(VItem));
+            if (tie_l) left_ties[word] |= bit;
+            if (tie_r) right_ties[word] |= bit;
+        }
+    }
+
     // Proxy of the candidate whose left child currently holds ws_.l.
     inline double candidate_proxy(double wl, double wr) const noexcept {
         return reg_ ? crit_.mse_proxy(ws_.l.data(), ws_.t.data(), wl, wr)
                     : crit_.proxy(ws_.l.data(), ws_.t.data(), wl, wr);
     }
 
+    // Sum w * y and w over the samples a random threshold sends left, for
+    // single-output regression whose sums are exact (any order gives the same
+    // bits). Returns the number of left samples.
+    int score_left_exact(const Sample* __restrict s, const float* __restrict values, int m, double thr,
+                         bool missing_left, double& sum, double& weight) const noexcept {
+        const double* __restrict y = ds_.target;
+        double a0 = 0., a1 = 0., w0 = 0., w1 = 0.;
+        int n0 = 0, n1 = 0;
+        int i = 0;
+        for (; i + 1 < m; i += 2) {
+            const float v0 = values[i], v1 = values[i + 1];
+            const bool l0 = (v0 != v0) ? missing_left : (double(v0) <= thr);
+            const bool l1 = (v1 != v1) ? missing_left : (double(v1) <= thr);
+            const double sw0 = s[i].w, sw1 = s[i + 1].w;
+            const double p0 = sw0 * y[s[i].row], p1 = sw1 * y[s[i + 1].row];
+            a0 += l0 ? p0 : 0.;
+            a1 += l1 ? p1 : 0.;
+            w0 += l0 ? sw0 : 0.;
+            w1 += l1 ? sw1 : 0.;
+            n0 += l0;
+            n1 += l1;
+        }
+        if (i < m) {
+            const float v = values[i];
+            const bool l0 = (v != v) ? missing_left : (double(v) <= thr);
+            a0 += l0 ? s[i].w * y[s[i].row] : 0.;
+            w0 += l0 ? s[i].w : 0.;
+            n0 += l0;
+        }
+        sum = a0 + a1;
+        weight = w0 + w1;
+        return n0 + n1;
+    }
+
     inline void consider(int f, double v0, double v1, bool inf_threshold, bool pass_left, int nl, int nm,
                          int m, double wl, double wt, Best& best) {
         const double wr = wt - wl;
-        const double sc = candidate_proxy(wl, wr);
+        double sc;
+        if (reg_) {
+            // Double-precision division is pipelined on Apple cores, so the
+            // proxy is cheaper computed directly than screened first.
+            sc = crit_.mse_proxy(ws_.l.data(), ws_.t.data(), wl, wr);
+        } else {
+            sc = candidate_proxy(wl, wr);
+        }
         if (sc > best.proxy) {
             best.proxy = sc;
             best.feature = f;
@@ -1383,6 +2775,14 @@ private:
         // constant, and a nearly constant one (within FEATURE_THRESHOLD) can
         // still be reordered, so the faithful mode does not skip them.
         if (faithful_ && ds_.sparse) return evaluate_sparse_ordered(f, src, m, wt, begin, best);
+        if (faithful_ && presort_ && ds_.order_free) {
+            // Exact sums: constant features need no sort, and few-valued ones
+            // are cheapest as histograms.
+            if (ds_.constant[std::size_t(f)]) return false;
+            const int u = ds_.n_codes[std::size_t(f)];
+            if (u > 0 && std::size_t(u) * std::size_t(ds_.kt + 2) <= 4u * std::size_t(m))
+                return evaluate_hist(f, src, m, wt, best);
+        }
         if (faithful_) return evaluate_faithful(f, src, m, wt, best);
         if (ds_.constant[std::size_t(f)]) return false;
         if (ds_.sparse) return evaluate_sparse(f, src, m, wt, begin, best);
@@ -1456,6 +2856,25 @@ private:
         const std::int32_t* __restrict lab = ds_.lab.data();
         double wm = 0.;
         int nm = 0;
+        if (reg_) {
+            // Order-free regression: each code's exact sums of w * y per output.
+            const double* __restrict target = ds_.target;
+            for (int i = 0; i < m; ++i) {
+                const std::int32_t row = src[i].row;
+                const std::uint8_t c = code[row];
+                const double w = src[i].w;
+                const double* __restrict yr = target + std::size_t(row) * std::size_t(outs);
+                double* __restrict h = (nan && c == kNanCode) ? mis : hist + std::size_t(c) * std::size_t(kt);
+                for (int o = 0; o < outs; ++o) h[o] = std::fma(w, yr[o], h[o]);
+                if (nan && c == kNanCode) {
+                    wm += w;
+                    ++nm;
+                    continue;
+                }
+                hw[c] += w;
+                ++hn[c];
+            }
+        } else {
         for (int i = 0; i < m; ++i) {
             const std::int32_t row = src[i].row;
             const std::uint8_t c = code[row];
@@ -1471,6 +2890,7 @@ private:
             for (int o = 0; o < outs; ++o) h[yl[o]] += w;
             hw[c] += w;
             ++hn[c];
+        }
         }
         // Present codes in ascending value order.
         std::int32_t present[256];
@@ -1549,6 +2969,61 @@ private:
                 stamp[f] = ep;
                 head[f] = e;
                 item[e] = {x.v, i};
+                ++e;
+            }
+        }
+        lists_ = true;
+    }
+
+    // Order-keeping counterpart of prepare_sparse_node: lists of each feature's
+    // nonzeros in the node in ascending row order, the order in which
+    // scikit-learn's extract_nnz visits them (both of its methods), so the
+    // swaps it makes follow unchanged. Items hold {value, row}.
+    void prepare_sparse_rows(const Sample* src, int m, int n_known) {
+        lists_ = false;
+        if (ds_.csr_ptr.empty()) return;
+        const int d = ds_.d;
+        const int unknown = d - n_known;
+        if (unknown <= 0) return;
+        const double stored = double(ds_.csr_ptr[std::size_t(ds_.n)]);
+        const double rows_entries = double(m) * stored / double(ds_.n);
+        const double col = std::min(ds_.avg_col_nnz, 2. * double(m) * std::log2(ds_.avg_col_nnz + 1.));
+        const double active = std::max(1. - std::exp(-rows_entries / double(d)), 1. / double(unknown));
+        const double evaluations = std::min(double(unknown), double(p_.max_features) / active);
+        if (2. * rows_entries + double(m) * std::log2(double(m) + 1.) > evaluations * col) return;
+
+        auto& rows = ws_.sorted_rows;
+        rows.resize(std::size_t(m));
+        for (int i = 0; i < m; ++i) rows[std::size_t(i)] = src[i].row;
+        std::sort(rows.begin(), rows.end());
+        if (++ws_.epoch == 0) {
+            std::fill(ws_.stamp.begin(), ws_.stamp.end(), 0u);
+            ws_.epoch = 1;
+        }
+        const std::uint32_t ep = ws_.epoch;
+        const std::int64_t* __restrict cp = ds_.csr_ptr.data();
+        std::int64_t total = 0;
+        for (int i = 0; i < m; ++i) total += cp[rows[std::size_t(i)] + 1] - cp[rows[std::size_t(i)]];
+        if (std::int64_t(ws_.list_next.size()) < total) {
+            ws_.list_next.resize(std::size_t(total));
+            ws_.list_item.resize(std::size_t(total));
+        }
+        std::uint32_t* __restrict stamp = ws_.stamp.data();
+        std::int32_t* __restrict head = ws_.list_head.data();
+        std::int32_t* __restrict next = ws_.list_next.data();
+        VItem* __restrict item = ws_.list_item.data();
+        const SpEntry* __restrict csr = ds_.csr.data();
+        std::int32_t e = 0;
+        // Prepending in descending row order leaves every list ascending.
+        for (int i = m - 1; i >= 0; --i) {
+            const std::int32_t r = rows[std::size_t(i)];
+            for (std::int64_t k = cp[r]; k < cp[r + 1]; ++k) {
+                const SpEntry x = csr[k];
+                const std::int32_t f = x.at;
+                next[e] = (stamp[f] == ep) ? head[f] : -1;
+                stamp[f] = ep;
+                head[f] = e;
+                item[e] = {x.v, r};
                 ++e;
             }
         }
@@ -1762,10 +3237,50 @@ private:
     // the introsort's history orders tied values, so it then runs on the
     // original input, copying from the radix result every subarray it reaches
     // that holds no tie.
+    // A listed feature whose node values tie (no missing values): scikit-learn's
+    // sort orders the tied rows by its history, so replay it, but take the
+    // sorted reference (which runs hold no tie) from the list instead of
+    // sorting the node again.
+    bool evaluate_tied_list(int f, Sample* __restrict s, const VItem* __restrict seg, int m, double wt, Best& best) {
+        VItem* items = ws_.items.data();
+        std::int32_t* __restrict at = ws_.pos_of_row.data();
+        for (int i = 0; i < m; ++i) at[s[i].row] = i;
+        // The node's values in its current order, and the list's order in positions.
+        for (int k = 0; k < m; ++k) {
+            const int i = at[seg[k].pos];
+            items[i] = {seg[k].v, std::int32_t(i)};
+        }
+        if (int(ws_.orig.size()) < m) ws_.orig.resize(std::size_t(m));
+        if (int(ws_.ties.size()) < m) ws_.ties.resize(std::size_t(m));
+        VItem* __restrict sorted = ws_.orig.data();
+        std::int32_t* __restrict ties = ws_.ties.data();
+        sorted[0] = {seg[0].v, at[seg[0].pos]};
+        ties[0] = 0;
+        for (int k = 1; k < m; ++k) {
+            sorted[k] = {seg[k].v, at[seg[k].pos]};
+            ties[k] = ties[k - 1] + (seg[k].v == seg[k - 1].v ? 1 : 0);
+        }
+        sksort::simultaneous_sort_ties(items, m, sksort::TieIndex{sorted, ties}, p_.legacy_splitter, &ws_.sort_scratch);
+        Sample* scratch = ws_.bank[1].data();
+        for (int i = 0; i < m; ++i) scratch[i] = s[items[i].pos];
+        std::memcpy(s, scratch, std::size_t(m) * sizeof(Sample));
+        if (items[m - 1].v <= items[0].v + ds_.tolerance()) return false;
+        return faithful_scan(f, s, m, m, 0, wt, best);
+    }
+
     void sort_like_sklearn(int f, VItem* items, int n) {
+        if (ds_.order_free) {
+            if (int(ws_.tmp.size()) < n) ws_.tmp.resize(std::size_t(n));
+            sort_vitems(items, ws_.tmp.data(), n);
+            return;
+        }
         const int codes = ds_.n_codes[std::size_t(f)];
-        if (n <= 64 || (codes > 0 && n > codes)) {  // small, or ties certain
-            sksort::simultaneous_sort(items, n, p_.legacy_splitter);
+        if (n <= 256 || (codes > 0 && n > codes)) {  // small, or ties certain
+            // Below about 300 items the replica itself is faster than the radix
+            // sort's fixed cost. Few distinct values make ties likely (about
+            // n^2 / (2 codes) pairs).
+            const bool ties_likely = codes > 0 && std::int64_t(n) * (n - 1) > 2 * std::int64_t(codes);
+            sksort::simultaneous_sort(items, n, p_.legacy_splitter, ties_likely, &ws_.sort_scratch);
             return;
         }
         // A previous integer-weight tree may have grown items and tmp without
@@ -1782,11 +3297,7 @@ private:
             std::memcpy(items, sorted, std::size_t(n) * sizeof(VItem));
             return;
         }
-        if (p_.legacy_splitter) {
-            sksort::simultaneous_sort(items, n, true);
-        } else {
-            sksort::simultaneous_sort_ties(items, n, sksort::TieIndex{sorted, ties});
-        }
+        sksort::simultaneous_sort_ties(items, n, sksort::TieIndex{sorted, ties}, p_.legacy_splitter, &ws_.sort_scratch);
     }
 
     // SparsePartitioner visits nonzeros in row order, swapping negatives
@@ -1809,6 +3320,20 @@ private:
             swap_sparse(s, begin, i, dest);
             ws_.items[dest] = {v, dest};
         };
+        if (lists_) {
+            // The node's nonzeros of f, in ascending row order.
+            if (ws_.stamp[std::size_t(f)] != ws_.epoch) return {neg, pos};
+            const std::int32_t* __restrict next = ws_.list_next.data();
+            const VItem* __restrict item = ws_.list_item.data();
+            for (std::int32_t e = ws_.list_head[std::size_t(f)]; e >= 0; e = next[e]) {
+                const VItem it = item[e];
+                const int i = ws_.slot[it.pos] - begin;
+                const int dest = it.v < 0.f ? neg++ : --pos;
+                swap_sparse(s, begin, i, dest);
+                ws_.items[dest] = {it.v, dest};
+            }
+            return {neg, pos};
+        }
         const auto a = ds_.sp_ptr[f], b = ds_.sp_ptr[f + 1];
         if (double(b - a) <= 2. * m * std::log2(double(b - a) + 1.)) {
             for (auto k = a; k < b; ++k) extract(k);
@@ -1837,7 +3362,7 @@ private:
         Sample* scratch = ws_.bank[1].data();
         auto sort_range = [&](int a, int b) {
             if (b - a < 2) return;
-            sksort::simultaneous_sort(items + a, b - a, p_.legacy_splitter);
+            sksort::simultaneous_sort(items + a, b - a, p_.legacy_splitter, false, &ws_.sort_scratch);
             for (int i = a; i < b; ++i) scratch[i] = s[items[i].pos];
             for (int i = a; i < b; ++i) {
                 s[i] = scratch[i];
@@ -1978,6 +3503,67 @@ private:
         // sort_samples_and_feature_values: missing values are swapped to the end
         // (the samples array keeps that order), then the rest is introsorted.
         int n_missing = 0;
+        if (presort_ && list_order(f)) {
+            const VItem* seg = ws_.lists.data() + std::size_t(f) * std::size_t(list_n_) + node_begin_;
+            if (seg[m - 1].v == seg[m - 1].v) {
+                // scikit-learn's samples now follow f's list; write them out
+                // only when something reads them.
+                pending_list_ = f;
+                if (seg[m - 1].v <= seg[0].v + ds_.tolerance()) return false;
+                switch (ds_.outputs) {
+                case 1: return scan_list<1>(f, seg, m, wt, best);
+                case 2: return scan_list<2>(f, seg, m, wt, best);
+                case 3: return scan_list<3>(f, seg, m, wt, best);
+                default:
+                    if (ds_.outputs <= 8) return scan_list<0>(f, seg, m, wt, best);
+                }
+                settle_order(s, m);
+                fill_from_list(f, s, items, m);
+                return faithful_scan(f, s, m, m, 0, wt, best);
+            }
+            settle_order(s, m);
+            if (ds_.order_free) {
+                // Exact sums: any order of the missing block will do.
+                fill_from_list(f, s, items, m);
+                int nn = m;
+                while (nn > 0 && items[nn - 1].v != items[nn - 1].v) --nn;
+                if (nn == 0) return false;
+                return faithful_scan(f, s, m, nn, m - nn, wt, best);
+            }
+            // Missing values: scikit-learn swaps them to the end, then sorts the
+            // non-missing prefix, which the list holds already. Its swaps pair
+            // the k-th missing row before position nn (ascending) with the k-th
+            // non-missing slot at or after nn (descending); missing rows already
+            // there stay. So the missing block follows from their positions.
+            int nn = m;
+            while (nn > 0 && seg[nn - 1].v != seg[nn - 1].v) --nn;
+            n_missing = m - nn;
+            std::int32_t* __restrict at = ws_.pos_of_row.data();
+            for (int i = 0; i < m; ++i) at[s[i].row] = i;
+            auto& miss = ws_.miss;
+            miss.resize(std::size_t(n_missing));
+            for (int k = nn; k < m; ++k) miss[std::size_t(k - nn)] = at[seg[k].pos];
+            std::sort(miss.begin(), miss.end());
+            const int front = int(std::lower_bound(miss.begin(), miss.end(), nn) - miss.begin());
+            Sample* __restrict block = ws_.bank[1].data();
+            for (int q = m - 1, tail = n_missing - 1, j = 0; q >= nn; --q) {
+                if (tail >= front && miss[std::size_t(tail)] == q) {
+                    block[q - nn] = s[q];
+                    --tail;
+                } else {
+                    block[q - nn] = s[miss[std::size_t(j++)]];
+                }
+            }
+            std::memcpy(s + nn, block, std::size_t(n_missing) * sizeof(Sample));
+            fill_from_list(f, s, items, nn);
+            if (nn == 0) return false;
+            return faithful_scan(f, s, m, nn, n_missing, wt, best);
+        }
+        settle_order(s, m);
+        if (presort_ && ds_.listed[std::size_t(f)] && !ds_.order_free && m > 64) {
+            const VItem* seg = ws_.lists.data() + std::size_t(f) * std::size_t(list_n_) + node_begin_;
+            if (seg[m - 1].v == seg[m - 1].v) return evaluate_tied_list(f, s, seg, m, wt, best);
+        }
         if (ds_.has_nan[std::size_t(f)]) {
             int i = 0, cur_end = m - 1;
             while (i <= cur_end) {
@@ -2004,7 +3590,177 @@ private:
         for (int i = 0; i < nn; ++i) scratch[i] = s[items[i].pos];
         std::memcpy(s, scratch, std::size_t(nn) * sizeof(Sample));
         if (nn == 0 || (items[nn - 1].v <= items[0].v + ds_.tolerance() && n_missing == 0)) return false;
+        return faithful_scan(f, s, m, nn, n_missing, wt, best);
+    }
 
+    // faithful_scan for regression with up to 8 outputs, with the running sums
+    // in registers: scikit-learn's next_p candidate positions (both searches
+    // when values are missing, as 1.9 does), Criterion.update (forward, or
+    // reverse_reset and subtract from the end when that walk is shorter) and
+    // MSE proxy, operation for operation. K is the output count, or 0 for any.
+    template <int K>
+    bool scan_fast(int f, Sample* __restrict s, const VItem* __restrict items, int m, int nn, int n_missing,
+                   double wt, Best& best) noexcept {
+        constexpr int kMax = 8;
+        const int outs = K ? K : ds_.outputs;
+        const double* __restrict y = ds_.target;
+        const float tol = ds_.tolerance();
+        const int min_leaf = p_.min_leaf;
+        const double mwl = p_.min_weight_leaf;
+        double total[kMax];
+        for (int o = 0; o < outs; ++o) total[o] = ws_.t[std::size_t(o)];
+        double best_proxy = best.proxy;
+        int best_p = -1, best_prev = 0, best_pass = 0;
+        const int searches = n_missing ? 2 : 1;
+        for (int pass = 0; pass < searches; ++pass) {
+            const bool missing_left = pass == 1;
+            const int off = missing_left ? n_missing : 0;
+            // shift_missing_to_the_left: the missing block moves to the front.
+            if (missing_left) std::rotate(s, s + nn, s + m);
+            double sl[kMax];
+            for (int o = 0; o < outs; ++o) sl[o] = 0.;
+            double wl = 0.;
+            int pos = 0;
+            const int end_non_missing = missing_left ? m : nn;
+            for (int p = 0;;) {
+                if (!missing_left && p == end_non_missing) break;
+                if (missing_left && p == 0) p = n_missing;
+                ++p;
+                while (p < end_non_missing && items[p - off].v <= items[p - 1 - off].v + tol) ++p;
+                const int p_prev = p - 1;
+                if (p >= m) break;
+                if (p < min_leaf) continue;
+                if (m - p < min_leaf) break;  // every later candidate leaves fewer rows on the right
+                if (p - pos <= m - p) {
+                    for (int k = pos; k < p; ++k) {
+                        const double w = s[k].w;
+                        const double* __restrict yr = y + std::size_t(s[k].row) * std::size_t(outs);
+                        for (int o = 0; o < outs; ++o) sl[o] = std::fma(w, yr[o], sl[o]);
+                        wl += w;
+                    }
+                } else {
+                    for (int o = 0; o < outs; ++o) sl[o] = total[o];
+                    wl = wt;
+                    for (int k = m - 1; k >= p; --k) {
+                        const double w = s[k].w;
+                        const double* __restrict yr = y + std::size_t(s[k].row) * std::size_t(outs);
+                        for (int o = 0; o < outs; ++o) sl[o] = std::fma(-w, yr[o], sl[o]);
+                        wl -= w;
+                    }
+                }
+                pos = p;
+                const double wr = wt - wl;
+                if (wl < mwl || wr < mwl) continue;
+                double pl = 0., pr = 0.;
+                for (int o = 0; o < outs; ++o) {
+                    const double sr = total[o] - sl[o];
+                    pl = std::fma(sl[o], sl[o], pl);
+                    pr = std::fma(sr, sr, pr);
+                }
+                const double sc = pl / wl + pr / wr;
+                if (sc > best_proxy) {
+                    best_proxy = sc;
+                    best_p = p;
+                    best_prev = p_prev;
+                    best_pass = pass;
+                }
+            }
+        }
+        if (best_p >= 0) {
+            const int off = best_pass ? n_missing : 0;
+            const bool missing_only = best_pass == 0 && best_p == nn && n_missing > 0;
+            best.proxy = best_proxy;
+            best.feature = f;
+            best.threshold = missing_only ? std::numeric_limits<double>::infinity()
+                                          : double(items[best_prev - off].v) / 2. + double(items[best_p - off].v) / 2.;
+            best.missing_left = n_missing == 0 ? best_p > m - best_p : best_pass == 1;
+            best.n_left = best_p;
+            best.n_missing = n_missing;
+        }
+        return true;
+    }
+
+    // scan_fast for a node whose order is f's presorted list (no missing
+    // values), reading rows and values from the list.
+    template <int K>
+    bool scan_list(int f, const VItem* __restrict seg, int m, double wt, Best& best) noexcept {
+        constexpr int kMax = 8;
+        const int outs = K ? K : ds_.outputs;
+        const double* __restrict y = ds_.target;
+        const double* __restrict w = tree_w_;
+        const float tol = ds_.tolerance();
+        const int min_leaf = p_.min_leaf;
+        const double mwl = p_.min_weight_leaf;
+        double total[kMax], sl[kMax];
+        for (int o = 0; o < outs; ++o) {
+            total[o] = ws_.t[std::size_t(o)];
+            sl[o] = 0.;
+        }
+        double wl = 0., best_proxy = best.proxy;
+        int pos = 0, best_p = -1;
+        for (int p = 0;;) {
+            ++p;
+            while (p < m && seg[p].v <= seg[p - 1].v + tol) ++p;
+            if (p >= m) break;
+            if (p < min_leaf) continue;
+            if (m - p < min_leaf) break;  // every later candidate leaves fewer rows on the right
+            if (p - pos <= m - p) {
+                for (int k = pos; k < p; ++k) {
+                    const std::int32_t r = seg[k].pos;
+                    const double wk = w[r];
+                    const double* __restrict yr = y + std::size_t(r) * std::size_t(outs);
+                    for (int o = 0; o < outs; ++o) sl[o] = std::fma(wk, yr[o], sl[o]);
+                    wl += wk;
+                }
+            } else {
+                for (int o = 0; o < outs; ++o) sl[o] = total[o];
+                wl = wt;
+                for (int k = m - 1; k >= p; --k) {
+                    const std::int32_t r = seg[k].pos;
+                    const double wk = w[r];
+                    const double* __restrict yr = y + std::size_t(r) * std::size_t(outs);
+                    for (int o = 0; o < outs; ++o) sl[o] = std::fma(-wk, yr[o], sl[o]);
+                    wl -= wk;
+                }
+            }
+            pos = p;
+            const double wr = wt - wl;
+            if (wl < mwl || wr < mwl) continue;
+            double pl = 0., pr = 0.;
+            for (int o = 0; o < outs; ++o) {
+                const double sr = total[o] - sl[o];
+                pl = std::fma(sl[o], sl[o], pl);
+                pr = std::fma(sr, sr, pr);
+            }
+            const double sc = pl / wl + pr / wr;
+            if (sc > best_proxy) {
+                best_proxy = sc;
+                best_p = p;
+            }
+        }
+        if (best_p >= 0) {
+            best.proxy = best_proxy;
+            best.feature = f;
+            best.threshold = double(seg[best_p - 1].v) / 2. + double(seg[best_p].v) / 2.;
+            best.missing_left = best_p > m - best_p;
+            best.n_left = best_p;
+            best.n_missing = 0;
+        }
+        return true;
+    }
+
+    // Scan a node sorted by f (scikit-learn's samples order, missing values last),
+    // with scikit-learn's candidate positions and criterion updates.
+    bool faithful_scan(int f, Sample* s, int m, int nn, int n_missing, double wt, Best& best) {
+        VItem* items = ws_.items.data();
+        if (reg_ && ds_.outputs <= 8 && !(n_missing && p_.legacy_splitter)) {
+            switch (ds_.outputs) {
+            case 1: return scan_fast<1>(f, s, items, m, nn, n_missing, wt, best);
+            case 2: return scan_fast<2>(f, s, items, m, nn, n_missing, wt, best);
+            case 3: return scan_fast<3>(f, s, items, m, nn, n_missing, wt, best);
+            default: return scan_fast<0>(f, s, items, m, nn, n_missing, wt, best);
+            }
+        }
         if (n_missing && p_.legacy_splitter) {
             evaluate_legacy_missing(f, s, nn, m, wt, best);
             return true;
@@ -2052,11 +3808,10 @@ private:
         return true;
     }
 
-    // partition_inplace for a random candidate whose values were gathered in
-    // sample order: the same swaps, applied to the samples and their values
-    // together, as scikit-learn's partition_samples does.
-    static int partition_gathered(Sample* __restrict s, float* __restrict values, int m, double thr,
-                                  bool missing_left) noexcept {
+    // partition_samples' loop, kept for a NaN threshold (finite feature ranges
+    // never draw one) and as the reference for the closed form above.
+    static int partition_gathered_loop(Sample* __restrict s, float* __restrict values, int m, double thr,
+                                       bool missing_left) noexcept {
         int ps = 0, pe = m;
         while (ps < pe) {
             const float v = values[ps];
@@ -2072,23 +3827,27 @@ private:
         return ps;
     }
 
+    // partition_inplace for a random candidate whose values were gathered in
+    // sample order: the permutation scikit-learn's partition_samples leaves,
+    // built from its closed form (gathered_partition), samples and values
+    // bit-identical to partition_gathered_loop.
+    static int partition_gathered(Sample* __restrict s, float* __restrict values, int m, double thr,
+                                  bool missing_left) noexcept {
+        if (thr != thr) return partition_gathered_loop(s, values, m, thr, missing_left);
+        const float F = gathered_partition::float_floor(thr);
+        return missing_left ? gathered_partition::partition<true>(s, values, m, F)
+                            : gathered_partition::partition<false>(s, values, m, F);
+    }
+
     // partition_samples_final: in-place swaps from both ends of the node.
+    // The same loop as partition_gathered, reading the values from the column:
+    // gather them, then use its closed form.
     int partition_inplace(Sample* s, int m, const Best& best) {
         const float* __restrict col = ds_.col(best.feature);
-        const double thr = best.threshold;
-        const bool ml = best.missing_left;
-        int ps = 0, pe = m;
-        while (ps < pe) {
-            const float v = col[s[ps].row];
-            const bool left = std::isnan(v) ? ml : (double(v) <= thr);
-            if (left) {
-                ++ps;
-            } else {
-                --pe;
-                std::swap(s[ps], s[pe]);
-            }
-        }
-        return ps;
+        if (ws_.vals.size() < std::size_t(m)) ws_.vals.resize(std::size_t(m));
+        float* __restrict values = ws_.vals.data();
+        for (int i = 0; i < m; ++i) values[i] = col[s[i].row];
+        return partition_gathered(s, values, m, best.threshold, best.missing_left);
     }
 
     // Stable partition of the node into the other bank by the chosen split.

@@ -818,6 +818,13 @@ class _BaseForest(BackendMixin):
         """Return ``(handled, result)``. Forests without Metal queries never handle one."""
         return False, None
 
+    def _order_free(self, targets, batch):
+        """Whether the general builder may ignore scikit-learn's sample order.
+
+        Class counts need no flag: the builder decides from the tree weights.
+        """
+        return False
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         # Sparse CSR/CSC inputs train and predict natively; missing values are
@@ -1013,6 +1020,7 @@ class _BaseForest(BackendMixin):
             _LEGACY_ZERO_TOLERANCE,
             batch.single_tree,
             batch.weight_sum_buffer,
+            self._order_free(targets, batch),
         )
         return (packed, counts, depths, [True] * len(packed)), missing
 

@@ -20,10 +20,16 @@ All notable changes to this project are documented here. The format follows
   scikit-learn 1.7, as for the classifiers. `predict` equals scikit-learn's
   result at one job. Training and prediction run on the CPU.
   Other criteria, `max_leaf_nodes` and `monotonic_cst` are unsupported.
-  With 100 trees on an M4 Max and 20,000 to 100,000 rows, the random forest
-  fit 1.02× to 2.28× as fast as scikit-learn 1.9.1 on all 16 cores and extra
-  trees 1.05× to 1.55×; both were about 7× as fast on the 342-row diabetes
-  data. Heavily tied and sparse features are the cases near 1×.
+  Keeping the order does not mean repeating scikit-learn's work: random
+  forests read a node's order from feature lists sorted once per fit wherever
+  values are distinct, fits whose sums are exact (integer targets with integer
+  weights) skip the order, and exact replicas of scikit-learn's introsort and
+  partition handle the rest. With 100 trees on an M4 Max and 20,000 to 100,000
+  rows, the random forest fit 2.65× to 8.31× as fast as scikit-learn 1.9.1 on
+  all 16 cores (6.1× to 8.3× on continuous, integer and multi-output targets)
+  and extra trees 2.06× to 3.87×; on the 342-row diabetes data they were 14.9×
+  and 8.2× as fast. Random forests on features with few distinct values and
+  extra trees on float targets gain the least.
   [Support matrix](docs/support_matrix.md#forest-regressors) ·
   [benchmarks](README.md#forest-regression)
 
@@ -31,9 +37,11 @@ All notable changes to this project are documented here. The format follows
 
 - The forest classifiers and regressors share one base class for training,
   warm starts, query plans and tree inspection. Classifier results are unchanged.
-- ExtraTrees fits that keep scikit-learn's sample order (fractional weights,
-  and every regression fit) partition each random candidate on a gathered copy
-  of the feature values instead of reading them through the row index again.
+- Forest fits that keep scikit-learn's sample order (classifiers with
+  fractional weights, and the regressors) sort tied feature values with a
+  faster exact replica of scikit-learn's introsort, and partition samples with
+  a closed form of scikit-learn's two-pointer loop that places them from NEON
+  comparison masks. The trees are unchanged.
 
 ## [0.1.11] — 2026-12-14
 

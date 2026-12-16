@@ -499,13 +499,15 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     int faithful = 0, draw_by_weight = 1;
     int random_splitter = 0, legacy_zero_tolerance = 0, seed_is_splitter = 0;
     int weight_sum_buffer = 0;
-    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pipppppi", &x_obj, &data_obj, &idx_obj, &ptr_obj,
+    int order_free = 0;
+    if (!PyArg_ParseTuple(args, "OOOOiiOOiiiiiiddpiOOpi|pipppppip", &x_obj, &data_obj, &idx_obj, &ptr_obj,
                           &n_rows, &n_features, &y_obj, &k_obj, &criterion, &n_estimators,
                           &max_depth, &min_split, &min_leaf, &max_features,
                           &min_weight_fraction_leaf, &min_decrease, &bootstrap,
                           &n_samples_bootstrap, &seeds_obj, &sw_obj, &balanced_subsample,
                           &n_threads, &legacy_splitter, &faithful, &draw_by_weight, &scaled_f32,
-                          &random_splitter, &legacy_zero_tolerance, &seed_is_splitter, &weight_sum_buffer)) {
+                          &random_splitter, &legacy_zero_tolerance, &seed_is_splitter, &weight_sum_buffer,
+                          &order_free)) {
         return nullptr;
     }
     const bool sparse = (x_obj == Py_None);
@@ -560,6 +562,8 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     ds.sparse = sparse;
     ds.random_splitter = random_splitter != 0;
     ds.legacy_zero_tolerance = legacy_zero_tolerance != 0;
+    // The caller sets order_free only for regression whose sums are all exact.
+    ds.order_free = regression && order_free != 0;
     FastU8CpuDataset byte_data;
     std::vector<general::GenTree> trees(static_cast<std::size_t>(n_estimators));
     std::exception_ptr error;
@@ -611,9 +615,12 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
                     if (!std::isfinite(ds.sp_data[k])) throw InputError("Input X contains NaN or infinity.");
                 }
             }
-            // Random splits and regression extract the node's CSC entries in
-            // sample order, without the value-sorted copies.
-            if (!ds.random_splitter && !regression) general::build_sparse(ds, workers);
+            // Where the sample order does not matter, the best splitter reads
+            // value-sorted copies of the columns.
+            if (!ds.random_splitter && !ds.keeps_order()) general::build_sparse(ds, workers);
+            // Otherwise a row-major copy, from which each node's entries are
+            // listed in the ascending row order scikit-learn visits them in.
+            else general::build_sparse_rows(ds);
         } else if (ds.random_splitter && !regression && !has_sw && !balanced_subsample && faithful == 0 &&
                    outputs == 1 && n_rows >= 64 && n_features <= 2048 &&
                    byte_data.build(x.data<const float>(), n_rows, n_features, workers,
@@ -621,6 +628,17 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             ds.bins = byte_data.view(n_rows, n_features, ds.kt);
         } else {
             general::build_dense(ds, x.data<const float>(), workers);
+            // Presorted lists for regression with the best splitter, within a
+            // memory budget: the dataset's copy plus one per worker, 8 bytes per
+            // entry. Every split partitions the lists of all features, while
+            // they save the sorts of only the max_features drawn ones: measured,
+            // they pay up to about 5 features per drawn one (10 for exact sums)
+            // and cost up to 3x beyond. The cutoffs keep a margin.
+            const double entries = double(n_rows) * double(n_features);
+            const bool lists_pay = double(n_features) <= (ds.order_free ? 6. : 3.) * double(max_features);
+            if (regression && !ds.random_splitter && lists_pay &&
+                entries * double(workers + 1) * 8. <= 4294967296.)
+                ds.presort = general::build_presorted(ds, workers);
         }
         if (ds.random_splitter && !regression && !sparse && !ds.any_nan && !bootstrap &&
             !has_sw && outputs == 1 && faithful == 0) {

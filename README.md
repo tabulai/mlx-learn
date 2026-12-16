@@ -462,7 +462,8 @@ trees as the installed scikit-learn, node for node: structure, thresholds,
 impurities, node weights and node means are equal bit for bit. A regression
 tree sums `sample_weight * y`, which rounds, so scikit-learn's splits and leaf
 means depend on the order in which it visits samples. The native builder keeps
-that order and the fused multiply-adds of scikit-learn's compiled criterion.
+that order, unless every sum is exact, and the fused multiply-adds of
+scikit-learn's compiled criterion.
 `predict` equals scikit-learn's result bit for bit when scikit-learn runs one
 job. Training and prediction run on the CPU, with one thread per tree. See the
 [support matrix](docs/support_matrix.md#forest-regressors) for options, version
@@ -472,34 +473,41 @@ differences and what is unsupported.
 of three rounds, with the two libraries timed in turn; `predict` on 10,000 rows,
 20,000 for the 100,000-row cases and 100 for diabetes, including compiling the
 mlx-learn query plan). Every tree matched scikit-learn's in every case.
+All-core ratios vary by about 10% from run to run.
 
 | RandomForestRegressor (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict` mlx-learn / sklearn (ms) |
 |---|---:|---:|---:|
-| Continuous features (`20,000 × 16`) | 603.4 / 1,156.7 / 10,772.2 | **1.92×** / 17.9× | 12.5 / 26.4 |
-| Continuous features (`20,000 × 64`) | 2,238.1 / 4,141.8 / 41,280.8 | **1.85×** / 18.4× | 10.2 / 23.2 |
-| Depth 8 (`100,000 × 16`) | 1,641.3 / 3,748.4 / 42,923.5 | **2.28×** / 26.2× | 1.6 / 13.9 |
-| 16 integer levels, depth 10 (`100,000 × 32`) | 3,019.3 / 3,071.3 / 36,753.3 | **1.02×** / 12.2× | 2.6 / 28.9 |
-| Integer targets (`20,000 × 16`) | 534.8 / 955.4 / 10,670.3 | **1.79×** / 20.0× | 11.0 / 27.2 |
-| 10% missing (`20,000 × 16`) | 747.3 / 1,102.4 / 11,700.0 | **1.48×** / 15.7× | 11.1 / 15.8 |
-| Sparse CSR at 2% density (`20,000 × 500`) | 6,501.1 / 6,817.3 / 69,801.6 | **1.05×** / 10.7× | 10.8 / 30.5 |
-| Three outputs (`20,000 × 16`) | 563.2 / 968.7 / 11,193.6 | **1.72×** / 19.9× | 9.2 / 28.7 |
-| Diabetes (`342 × 10`) | 5.1 / 37.7 / 69.5 | **7.39×** / 13.6× | 0.6 / 13.3 |
+| Continuous features (`20,000 × 16`) | 140.5 / 1,097.0 / 10,741.3 | **7.81×** / 76.4× | 12.1 / 29.4 |
+| Continuous features (`20,000 × 64`) | 546.5 / 4,413.4 / 41,354.7 | **8.08×** / 75.7× | 10.3 / 16.7 |
+| Depth 8 (`100,000 × 16`) | 683.0 / 4,184.8 / 43,225.8 | **6.13×** / 63.3× | 1.7 / 15.8 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 1,213.1 / 3,210.2 / 36,938.0 | **2.65×** / 30.4× | 2.6 / 27.8 |
+| Integer targets (`20,000 × 16`) | 114.3 / 948.9 / 10,656.2 | **8.31×** / 93.3× | 10.0 / 24.3 |
+| 10% missing (`20,000 × 16`) | 272.2 / 1,131.0 / 11,692.3 | **4.15×** / 43.0× | 11.2 / 25.0 |
+| Sparse CSR at 2% density (`20,000 × 500`) | 2,328.3 / 7,269.2 / 70,307.6 | **3.12×** / 30.2× | 11.1 / 28.1 |
+| Three outputs (`20,000 × 16`) | 156.5 / 959.8 / 11,177.4 | **6.13×** / 71.4× | 10.1 / 16.6 |
+| Diabetes (`342 × 10`) | 2.3 / 35.1 / 69.7 | **14.93×** / 29.7× | 0.8 / 12.8 |
 
 | ExtraTreesRegressor (train rows × features) | Fit mlx-learn / sklearn all cores / sklearn 1 core (ms) | Fit speedup (all cores / 1 core) | `predict` mlx-learn / sklearn (ms) |
 |---|---:|---:|---:|
-| Continuous features (`20,000 × 16`) | 286.6 / 444.7 / 4,202.9 | **1.55×** / 14.7× | 12.5 / 27.7 |
-| Continuous features (`20,000 × 64`) | 1,100.3 / 1,584.5 / 15,268.0 | **1.44×** / 13.9× | 13.1 / 25.1 |
-| Depth 8 (`100,000 × 16`) | 480.1 / 536.0 / 6,375.0 | **1.12×** / 13.3× | 1.6 / 14.2 |
-| 16 integer levels, depth 10 (`100,000 × 32`) | 1,292.0 / 1,382.0 / 16,091.6 | **1.07×** / 12.5× | 2.6 / 13.6 |
-| Integer targets (`20,000 × 16`) | 287.2 / 427.5 / 4,169.6 | **1.49×** / 14.5× | 11.9 / 28.4 |
-| 10% missing (`20,000 × 16`) | 303.0 / 444.8 / 4,690.3 | **1.47×** / 15.5× | 13.8 / 27.7 |
-| Sparse CSR at 2% density (`20,000 × 500`) | 10,139.3 / 10,605.7 / 102,200.9 | **1.05×** / 10.1× | 14.7 / 32.6 |
-| Three outputs (`20,000 × 16`) | 328.8 / 407.1 / 4,571.6 | **1.24×** / 13.9× | 13.6 / 30.5 |
-| Diabetes (`342 × 10`) | 3.3 / 22.6 / 47.6 | **6.86×** / 14.5× | 0.7 / 16.3 |
+| Continuous features (`20,000 × 16`) | 194.0 / 429.1 / 4,226.9 | **2.21×** / 21.8× | 13.9 / 28.6 |
+| Continuous features (`20,000 × 64`) | 687.0 / 1,814.3 / 15,174.3 | **2.64×** / 22.1× | 13.8 / 31.6 |
+| Depth 8 (`100,000 × 16`) | 177.8 / 571.0 / 6,238.3 | **3.21×** / 35.1× | 1.7 / 16.8 |
+| 16 integer levels, depth 10 (`100,000 × 32`) | 456.9 / 1,499.8 / 15,961.5 | **3.28×** / 34.9× | 3.0 / 14.3 |
+| Integer targets (`20,000 × 16`) | 144.7 / 455.1 / 4,146.8 | **3.14×** / 28.7× | 12.2 / 31.6 |
+| 10% missing (`20,000 × 16`) | 203.1 / 502.2 / 4,720.5 | **2.47×** / 23.2× | 13.7 / 32.1 |
+| Sparse CSR at 2% density (`20,000 × 500`) | 3,110.3 / 12,032.6 / 102,393.4 | **3.87×** / 32.9× | 15.3 / 36.8 |
+| Three outputs (`20,000 × 16`) | 208.1 / 427.9 / 4,569.0 | **2.06×** / 22.0× | 14.6 / 28.1 |
+| Diabetes (`342 × 10`) | 2.5 / 20.8 / 47.3 | **8.20×** / 18.6× | 0.6 / 16.3 |
 
-Keeping scikit-learn's sample order costs the shortcuts the classifiers use
-(per-node histograms, sorts that ignore the order of ties), so fits on heavily
-tied or sparse features run level with scikit-learn on the same number of cores.
+Keeping scikit-learn's order does not mean repeating its work. A feature whose
+values in a node are all distinct has only one ascending order, so random
+forests read it from lists sorted once per fit. Integer targets with integer
+weights sum exactly in any order, so those fits skip the order and use
+histograms. Where the order does matter, exact replicas of scikit-learn's
+introsort (for tied values) and of its partition (for extra trees) run faster
+than the originals. Extra trees on float targets, which replay scikit-learn's
+partition for every candidate split, and random forests on features with few
+distinct values, which replay its sort at every node, gain the least.
 
 Reproduce with `python -m benchmarks.forest_regression --repeats 3 --output results.json`.
 [Raw M4 Max JSON](benchmarks/results/forest-regression-m4-max-2026-12-15.json).
