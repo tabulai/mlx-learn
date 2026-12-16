@@ -678,6 +678,17 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             }
             if (regression && !ds.random_splitter && !ds.has_qbins && presort_fits)
                 ds.presort = general::build_presorted(ds, workers, smallest_node);
+
+#if defined(__aarch64__)
+            // Exact sums may use either order. For continuous dense data,
+            // prefer the ordered vector scans and packed small subtrees.
+            // Keep the histogram paths for low-cardinality features.
+            if (ds.exact_parity && ds.order_free && regression && outputs == 1 &&
+                !legacy_splitter && !ds.any_nan && n_features <= 2. * max_features &&
+                (ds.presort || (ds.random_splitter && n_features <= 64)) &&
+                std::none_of(ds.n_codes.begin(), ds.n_codes.end(), [](int u) { return u != 0; }))
+                ds.order_free = false;
+#endif
         }
         if (ds.random_splitter && !regression && !sparse && !ds.any_nan && !bootstrap &&
             !has_sw && outputs == 1 && faithful == 0) {
@@ -717,6 +728,24 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
 
     if (error) return raise_exception(error);
 
+    // Allocate Python-owned destinations under the GIL, then fill disjoint
+    // trees in parallel for large regression forests.
+    struct Buffers { char* nodes; char* counts; char* missing; };
+    std::vector<Buffers> buffers;
+    std::size_t bytes = 0;
+    if (regression && workers > 1 && n_estimators > 1) {
+        for (const auto& t : trees)
+            bytes += t.nodes.size() * sizeof(Node) + t.counts.size() * sizeof(double) + t.missing_left.size();
+    }
+    const bool parallel = bytes >= (2u << 20);
+    if (parallel) {
+        try {
+            buffers.resize(trees.size());
+        } catch (...) {
+            return raise_exception(std::current_exception());
+        }
+    }
+
     PyObject* result = PyTuple_New(4);
     PyObject* lists[4] = {PyList_New(n_estimators), PyList_New(n_estimators), PyList_New(n_estimators),
                           PyList_New(n_estimators)};
@@ -728,22 +757,41 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
     for (int i = 0; i < 4; ++i) PyTuple_SET_ITEM(result, i, lists[i]);
     for (int i = 0; i < n_estimators; ++i) {
         const auto& t = trees[std::size_t(i)];
-        PyObject* p = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.nodes.data()),
+        PyObject* p = PyBytes_FromStringAndSize(parallel ? nullptr : reinterpret_cast<const char*>(t.nodes.data()),
                                                 Py_ssize_t(t.nodes.size() * sizeof(Node)));
-        PyObject* c = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.counts.data()),
+        PyObject* c = PyBytes_FromStringAndSize(parallel ? nullptr : reinterpret_cast<const char*>(t.counts.data()),
                                                 Py_ssize_t(t.counts.size() * sizeof(double)));
         PyObject* dpt = PyLong_FromLong(t.depth);
-        PyObject* ml = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(t.missing_left.data()),
+        PyObject* ml = PyBytes_FromStringAndSize(parallel ? nullptr : reinterpret_cast<const char*>(t.missing_left.data()),
                                                  Py_ssize_t(t.missing_left.size()));
         if (!p || !c || !dpt || !ml) {
             Py_XDECREF(p); Py_XDECREF(c); Py_XDECREF(dpt); Py_XDECREF(ml);
             Py_DECREF(result);
             return nullptr;
         }
+        if (parallel) buffers[std::size_t(i)] = {PyBytes_AS_STRING(p), PyBytes_AS_STRING(c), PyBytes_AS_STRING(ml)};
         PyList_SET_ITEM(lists[0], i, p);
         PyList_SET_ITEM(lists[1], i, c);
         PyList_SET_ITEM(lists[2], i, dpt);
         PyList_SET_ITEM(lists[3], i, ml);
+    }
+    if (parallel) {
+        Py_BEGIN_ALLOW_THREADS
+        try {
+            parallel_for(trees.size(), std::min(workers, n_estimators), double(bytes) * 0.5, [&](std::size_t i) {
+                const auto& t = trees[i];
+                std::memcpy(buffers[i].nodes, t.nodes.data(), t.nodes.size() * sizeof(Node));
+                std::memcpy(buffers[i].counts, t.counts.data(), t.counts.size() * sizeof(double));
+                std::memcpy(buffers[i].missing, t.missing_left.data(), t.missing_left.size());
+            });
+        } catch (...) {
+            error = std::current_exception();
+        }
+        Py_END_ALLOW_THREADS
+        if (error) {
+            Py_DECREF(result);
+            return raise_exception(error);
+        }
     }
     return result;
 }

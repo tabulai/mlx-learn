@@ -2856,6 +2856,12 @@ private:
     }
 #endif
 
+    // sklearn accumulates from +0 even for one sample. Multiplication
+    // alone preserves a negative zero target and changes the leaf bits.
+    static double singleton_sum(double w, double y) noexcept {
+        return std::fma(w, y, 0.);
+    }
+
     bool process_one_frame(const Workspace::Frame& fr, std::size_t frame_at, bool grouped, bool carry,
                            bool store_weight, std::size_t value_stride, int root_size, bool& first,
                            bool allow_mini, GenTree& out, Workspace::Frame& out_left,
@@ -2920,12 +2926,13 @@ private:
             out.counts.resize(base + value_stride, 0.);
             if (packed_reg_) {
                 const double w0 = double(src[0].y);
-                out.counts[base] = w0 * src[0].w;
+                out.counts[base] = ds_.exact_parity ? singleton_sum(w0, src[0].w) : w0 * src[0].w;
                 out.counts.back() = w0;
             } else {
                 const double w0 = src[0].w;
                 const double* __restrict yr = ds_.target + std::size_t(src[0].row) * std::size_t(ds_.outputs);
-                for (int o = 0; o < ds_.outputs; ++o) out.counts[base + std::size_t(o)] = w0 * yr[o];
+                for (int o = 0; o < ds_.outputs; ++o)
+                    out.counts[base + std::size_t(o)] = ds_.exact_parity ? singleton_sum(w0, yr[o]) : w0 * yr[o];
                 out.counts.back() = w0;
             }
             return false;
@@ -3869,7 +3876,22 @@ private:
 
     void run_dfs_loop(bool grouped, bool carry, bool store_weight, std::size_t value_stride,
                       int root_size, bool& first, GenTree& out) {
+        // A deep regression tree can have one leaf per row. Wait until
+        // the tree has reached an eighth of its bound before reserving
+        // the rest, so early stops do not allocate a full tree.
+        std::size_t capacity = 0;
+        if (reg_ && root_size > 0 && p_.min_decrease == 0. && p_.min_weight_leaf == 0.) {
+            const std::size_t leaves = std::min<std::size_t>(
+                std::max(1, root_size / p_.min_leaf), std::size_t(1) << std::min(31, p_.max_depth));
+            capacity = 2 * leaves - 1;
+        }
         while (!ws_.stack.empty()) {
+            if (capacity && out.nodes.size() >= capacity / 8) {
+                out.nodes.reserve(capacity);
+                out.counts.reserve(capacity * value_stride);
+                out.missing_left.reserve(capacity);
+                capacity = 0;
+            }
             const std::size_t frame_at = ws_.stack.size() - 1u;
             const Workspace::Frame fr = ws_.stack.back();
             ws_.stack.pop_back();
@@ -7665,12 +7687,21 @@ private:
             int res = split_node_presort_exact4(m, wt, n_known, best);
             if (res >= 0) return res;
         }
-        // Bit-parallel NEON exact-parity ExtraTrees/ExtraTree splitter for m > 256 (d <= 24):
-        // replaces K random column gathers + K 16-byte Sample partitions with 2 rowx NEON passes + 8-byte slot64 partitions.
+        // Unit-weight rows need only their global row ID to recover all
+        // targets. Leave up to eight rows to the small-node splitter.
+        if (ds_.random_splitter && faithful_ && reg_ && unit_w_ && !ds_.sparse && ds_.rowx != nullptr &&
+            !p_.legacy_splitter && !ds_.any_nan && (ds_.outputs == 2 || ds_.outputs == 3) &&
+            m >= 9 && ds_.d <= 24 && p_.max_features * 2 >= ds_.d) {
+            const int res = ds_.outputs == 2 ? split_node_et_exact_bitpar<24, 2>(src, m, wt, n_known, best)
+                                             : split_node_et_exact_bitpar<24, 3>(src, m, wt, n_known, best);
+            if (res >= 0) return res;
+        }
+        // Pack exact Extra Trees decisions in draw order, 32 thresholds per pass.
         if (ds_.random_splitter && faithful_ && packed_reg_ && !ds_.sparse && ds_.rowx != nullptr &&
-            !p_.legacy_splitter && !ds_.any_nan && ds_.outputs == 1 && m > 256 && ds_.d <= 24 &&
+            !p_.legacy_splitter && !ds_.any_nan && ds_.outputs == 1 && m > 256 && ds_.d <= 64 &&
             p_.max_features * 2 >= ds_.d) {
-            int res = split_node_et_exact_bitpar(src, m, wt, n_known, best);
+            int res = ds_.d <= 24 ? split_node_et_exact_bitpar<24>(src, m, wt, n_known, best)
+                                  : split_node_et_exact_bitpar<64>(src, m, wt, n_known, best);
             if (res >= 0) return res;
         }
 #endif
@@ -10857,8 +10888,12 @@ private:
         return nl;
     }
 
-    // 100% bit-exact bit-parallel ExtraTrees / ExtraTree splitter for m > 256 (d <= 24, !any_nan, !any_nz).
+    // The low 32 bits hold an index into the current samples, or a global
+    // row ID for unit-weight multi-output splits. Refill the high bits
+    // in the current sample order after the first 32 candidate draws.
+    template <int MaxD, int Outputs = 1>
     int split_node_et_exact_bitpar(Sample* __restrict s, int m, double wt, int n_known, Best& best) {
+        static_assert(Outputs == 1 || MaxD <= 32, "Only local indices support repacking");
         const int d = ds_.d;
         for (int f = 0; f < d; ++f) {
             if (ds_.has_neg_zero[std::size_t(f)] != 0u) return -1;
@@ -10872,16 +10907,16 @@ private:
         const int n_vec = d >> 2;
         const int d_rem = d & ~3;
 
-        // Step 1: Compute [lo_a[f], hi_a[f]] for ALL d features in ONE NEON pass over ds_.rowx!
-        alignas(16) float lo_a[24], hi_a[24];
+        // Get feature ranges from the row-major data in one pass.
+        alignas(16) float lo_a[MaxD], hi_a[MaxD];
         if (tree_workers_ > 1 && m >= 2048) {
             const int nc = std::min(tree_workers_, std::max(2, m / 1024));
-            struct MinMaxChunk { alignas(16) float lo[24], hi[24]; };
+            struct MinMaxChunk { alignas(16) float lo[MaxD], hi[MaxD]; };
             std::vector<MinMaxChunk> chunks(static_cast<std::size_t>(nc));
             parallel_for(std::size_t(nc), tree_workers_, double(m) * double(d) * 2., [&](std::size_t ci) {
                 const int a = int(ci) * m / nc, b = (int(ci) + 1) * m / nc;
                 const float* __restrict r0 = rx + std::size_t(s[a].row) * sd;
-                float32x4_t vlo[6], vhi[6];
+                float32x4_t vlo[MaxD / 4], vhi[MaxD / 4];
                 for (int v = 0; v < n_vec; ++v) vlo[v] = vhi[v] = vld1q_f32(r0 + (v << 2));
                 float tlo[4], thi[4];
                 for (int f = d_rem; f < d; ++f) tlo[f - d_rem] = thi[f - d_rem] = r0[f];
@@ -10916,7 +10951,7 @@ private:
             }
         } else {
             const float* __restrict r0 = rx + std::size_t(s[0].row) * sd;
-            float32x4_t vlo[6], vhi[6];
+            float32x4_t vlo[MaxD / 4], vhi[MaxD / 4];
             for (int v = 0; v < n_vec; ++v) vlo[v] = vhi[v] = vld1q_f32(r0 + (v << 2));
             float tlo[4], thi[4];
             for (int f = d_rem; f < d; ++f) tlo[f - d_rem] = thi[f - d_rem] = r0[f];
@@ -10950,11 +10985,10 @@ private:
         int n_total = n_known;
         int last_feature = -1;
         int K = 0;
-        int step_f[24];
-        double step_lo[24], step_hi[24], step_dr[24], step_thr[24];
-        alignas(16) float f_cut[24];
-        alignas(16) std::uint32_t f_bit[24];
-        for (int f = 0; f < 24; ++f) { f_cut[f] = 0.f; f_bit[f] = 0u; }
+        int step_f[MaxD];
+        double step_lo[MaxD], step_hi[MaxD], step_dr[MaxD], step_thr[MaxD];
+        alignas(16) float f_cut[MaxD]{};
+        alignas(16) std::uint32_t f_bits[(MaxD + 31) / 32][MaxD]{};
 
         while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
             ++n_visited;
@@ -11004,26 +11038,28 @@ private:
             for (int t = 0; t < K; ++t) {
                 const int f = step_f[t];
                 f_cut[f] = gathered_partition::float_floor(step_thr[t]);
-                f_bit[f] = std::uint32_t(1) << t;
+                f_bits[t / 32][f] = std::uint32_t(1) << (t % 32);
             }
         }
 
-        // Step 3: Build uint64_t et_slots64[0..m-1] = (orig_idx | (right_mask << 32)) in ONE NEON pass!
+        // Step 3: Pack decisions for a block of thresholds in one NEON pass.
         if (int(ws_.et_slots64.size()) < m) ws_.et_slots64.resize(std::size_t(m));
         const int nw = (m + 63) >> 6;
         if (int(ws_.et_rwords.size()) < nw) ws_.et_rwords.resize(std::size_t(nw));
         std::uint64_t* __restrict slots = ws_.et_slots64.data();
         std::uint64_t* __restrict rwords = ws_.et_rwords.data();
 
-        auto pack_range = [&](int a, int b) noexcept {
-            float32x4_t vF[6];
-            uint32x4_t vB[6];
+        auto pack_range = [&](int a, int b, int block) noexcept {
+            const std::uint32_t* f_bit = f_bits[block];
+            float32x4_t vF[MaxD / 4];
+            uint32x4_t vB[MaxD / 4];
             for (int v = 0; v < n_vec; ++v) {
                 vF[v] = vld1q_f32(f_cut + (v << 2));
                 vB[v] = vld1q_u32(f_bit + (v << 2));
             }
             for (int i = a; i < b; ++i) {
-                const float* __restrict ri = rx + std::size_t(s[i].row) * sd;
+                const auto id = block == 0 ? std::uint32_t(i) : std::uint32_t(slots[i]);
+                const float* __restrict ri = rx + std::size_t(s[id].row) * sd;
                 std::uint32_t mask = 0u;
                 if (n_vec > 0) {
                     uint32x4_t acc = vandq_u32(vcgtq_f32(vld1q_f32(ri), vF[0]), vB[0]);
@@ -11036,19 +11072,20 @@ private:
                 for (int f = d_rem; f < d; ++f) {
                     if (ri[f] > f_cut[f]) mask |= f_bit[f];
                 }
-                slots[i] = std::uint64_t(std::uint32_t(i)) | (std::uint64_t(mask) << 32);
+                const auto row = Outputs == 1 ? id : std::uint32_t(s[id].row);
+                slots[i] = std::uint64_t(row) | (std::uint64_t(mask) << 32);
             }
         };
         if (tree_workers_ > 1 && m >= 2048) {
             const int nc = std::min(tree_workers_, std::max(2, m / 1024));
             parallel_for(std::size_t(nc), tree_workers_, double(m) * double(d) * 2., [&](std::size_t ci) {
-                pack_range(int(ci) * m / nc, (int(ci) + 1) * m / nc);
+                pack_range(int(ci) * m / nc, (int(ci) + 1) * m / nc, 0);
             });
         } else {
-            pack_range(0, m);
+            pack_range(0, m, 0);
         }
 
-        // Step 4: Evaluate all K features on contiguous 8-byte slots[] with exact centered safe_gain screen!
+        // Score in draw order. The centered gain screen is single-output only.
         const double t0 = ws_.t[0];
         const double mu0 = t0 / wt;
         const double base_p = (t0 * t0) / wt;
@@ -11063,9 +11100,41 @@ private:
         int best_step = -1, best_nl = 0;
 
         for (int t = 0; t < K; ++t) {
-            const int nl = partition_slots_u64(slots, m, 32 + t, rwords);
+            if constexpr (MaxD > 32) {
+                if (t == 32) pack_range(0, m, 1);
+            }
+            const int nl = partition_slots_u64(slots, m, 32 + t % 32, rwords);
             const int nr = m - nl;
             if (nl >= min_leaf && nr >= min_leaf) {
+                if constexpr (Outputs > 1) {
+                    if (double(nl) < mwl || double(nr) < mwl) continue;
+                    // Adding or subtracting a target is an exact replacement
+                    // for fma(+/-1, target, sum). Preserve sklearn's walk.
+                    const double* total = ws_.t.data();
+                    double sums[Outputs]{};
+                    auto target = [&](int i) {
+                        return ds_.target + std::size_t(std::uint32_t(slots[i])) * Outputs;
+                    };
+                    if (nl <= nr) {
+                        for (int k = 0; k < nl; ++k) {
+                            const double* y = target(k);
+                            for (int o = 0; o < Outputs; ++o) sums[o] += y[o];
+                        }
+                    } else {
+                        for (int o = 0; o < Outputs; ++o) sums[o] = total[o];
+                        for (int k = m - 1; k >= nl; --k) {
+                            const double* y = target(k);
+                            for (int o = 0; o < Outputs; ++o) sums[o] -= y[o];
+                        }
+                    }
+                    const double sc = Criterion::mse_proxy(sums, total, nl, nr, Outputs, ds_.exact_parity);
+                    if (sc > best_proxy) {
+                        best_proxy = sc;
+                        best_step = t;
+                        best_nl = nl;
+                    }
+                    continue;
+                }
                 double sl0, wl;
                 if (nl <= nr) {
                     if (unit) {
@@ -11125,11 +11194,28 @@ private:
         }
 
         if (best_step >= 0) {
-            if (last_feature != step_f[best_step]) partition_slots_u64(slots, m, 32 + best_step, rwords);
-            if (int(ws_.bank[1].size()) < m) ws_.bank[1].resize(std::size_t(m));
-            Sample* __restrict scratch = ws_.bank[1].data();
-            for (int i = 0; i < m; ++i) scratch[i] = s[std::uint32_t(slots[i])];
-            std::memcpy(s, scratch, std::size_t(m) * sizeof(Sample));
+            if (last_feature != step_f[best_step]) {
+                if constexpr (MaxD > 32) {
+                    if (K > 32 && best_step < 32) {
+                        // Only the winning threshold needs to be restored.
+                        const int f = step_f[best_step];
+                        for (int i = 0; i < m; ++i) {
+                            const auto id = std::uint32_t(slots[i]);
+                            const float value = rx[std::size_t(s[id].row) * sd + f];
+                            slots[i] = id | (std::uint64_t(value > f_cut[f]) << (32 + best_step));
+                        }
+                    }
+                }
+                partition_slots_u64(slots, m, 32 + best_step % 32, rwords);
+            }
+            if constexpr (Outputs > 1) {
+                for (int i = 0; i < m; ++i) s[i] = {std::int32_t(std::uint32_t(slots[i])), 0, 1.};
+            } else {
+                if (int(ws_.bank[1].size()) < m) ws_.bank[1].resize(std::size_t(m));
+                Sample* __restrict scratch = ws_.bank[1].data();
+                for (int i = 0; i < m; ++i) scratch[i] = s[std::uint32_t(slots[i])];
+                std::memcpy(s, scratch, std::size_t(m) * sizeof(Sample));
+            }
             best = {best_proxy, step_f[best_step], step_thr[best_step], best_nl > m - best_nl, best_nl, 0, true};
         }
         return n_total;
@@ -11156,16 +11242,15 @@ private:
         alignas(16) MiniWY l_wy[kM];
         for (int i = 0; i < root_m; ++i) l_wy[i] = {double(root_src[i].y), root_src[i].w};
 
-        // Check if we can use the NEON bit-parallel row-major path (d <= 24, no -0.0f):
-        // computes [lo, hi] for ALL d features in ONE NEON pass, draws all thresholds in 2-wide
-        // NEON f64, packs all d right-bits per sample into a single uint32_t slot, and runs all
-        // feature partitions completely branch-free with ZERO float gathers!
+        // Mini-tree slots use eight bits for the local ID and 24 bits for
+        // split decisions. Rescan the row tile between blocks of 24 draws.
         bool any_nz = false;
         for (int f = 0; f < d; ++f) any_nz = any_nz || (ds_.has_neg_zero[std::size_t(f)] != 0u);
 #if defined(__aarch64__)
-        if (!any_nz && d <= 24) {
-            const int d_pad = (d + 3) & ~3;  // <= 24
-            alignas(16) float rtile[kM * 24];
+        auto packed_tile = [&](auto width) {
+            constexpr int MaxD = decltype(width)::value;
+            const int d_pad = (d + 3) & ~3;
+            alignas(16) float rtile[kM * MaxD];
             const float* __restrict rx = ds_.rowx;
             const std::size_t sd = std::size_t(d);
             for (int i = 0; i < root_m; ++i) {
@@ -11174,7 +11259,7 @@ private:
                 std::memcpy(dst_r, src_r, std::size_t(d) * sizeof(float));
                 for (int f = d; f < d_pad; ++f) dst_r[f] = 0.f;
             }
-            const int n_vec = d_pad >> 2;  // 1..6
+            const int n_vec = d_pad >> 2;
 
             std::uint8_t ord[kM];
             for (int i = 0; i < root_m; ++i) ord[i] = std::uint8_t(i);
@@ -11218,7 +11303,7 @@ private:
 
                 if (m == 1) {
                     const MiniWY e0 = l_wy[sub_ord[0]];
-                    emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, e0.w * e0.y);
+                    emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, singleton_sum(e0.w, e0.y));
                     continue;
                 }
 
@@ -11361,8 +11446,8 @@ private:
                                 out.counts[base] = t0;
                                 out.counts.back() = wt;
                             }
-                            emit_leaf(nid, true, fr.depth + 1, 1, il, wl, wl * el.y);
-                            emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, er.w * er.y);
+                            emit_leaf(nid, true, fr.depth + 1, 1, il, wl, singleton_sum(wl, el.y));
+                            emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, singleton_sum(er.w, er.y));
                             continue;
                         }
                     }
@@ -11546,7 +11631,7 @@ private:
                     mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
                     if (nl == 1) {
                         const MiniWY el0 = l_wy[u0];
-                        emit_leaf(nid, true, cdepth, 1, il, el0.w, el0.w * el0.y);
+                        emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
                     } else {
                         mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, false, il, wl, sq_left, cl0};
                     }
@@ -11554,10 +11639,10 @@ private:
                 }
 
                 // Step 1: Compute [lo[f], hi[f]] for ALL d features in ONE branch-free NEON pass over rtile!
-                alignas(16) float lo_a[24], hi_a[24];
+                alignas(16) float lo_a[MaxD], hi_a[MaxD];
                 {
                     const float* __restrict r0 = rtile + std::size_t(sub_ord[0]) * std::size_t(d_pad);
-                    float32x4_t vlo[6], vhi[6];
+                    float32x4_t vlo[MaxD / 4], vhi[MaxD / 4];
                     for (int v = 0; v < n_vec; ++v) {
                         vlo[v] = vhi[v] = vld1q_f32(r0 + (v << 2));
                     }
@@ -11580,11 +11665,10 @@ private:
                 int n_total = fr.known;
                 int last_feature = -1;
                 int K = 0;
-                int step_f[24];
-                double step_lo[24], step_hi[24], step_dr[24], step_thr[24];
-                alignas(16) float f_cut[24];
-                alignas(16) std::uint32_t f_bit[24];
-                for (int f = 0; f < d_pad; ++f) { f_cut[f] = 0.f; f_bit[f] = 0u; }
+                int step_f[MaxD];
+                double step_lo[MaxD], step_hi[MaxD], step_dr[MaxD], step_thr[MaxD];
+                alignas(16) float f_cut[MaxD]{};
+                alignas(16) std::uint32_t f_bits[(MaxD + 23) / 24][MaxD]{};
 
                 while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
                     ++n_visited;
@@ -11637,20 +11721,22 @@ private:
                     for (int t = 0; t < K; ++t) {
                         const int f = step_f[t];
                         f_cut[f] = gathered_partition::float_floor(step_thr[t]);
-                        f_bit[f] = std::uint32_t(1) << (8 + t);
+                        f_bits[t / 24][f] = std::uint32_t(1) << (8 + t % 24);
                     }
                 }
 
-                // Step 3: Build uint32_t slots[0..m) in ONE NEON pass over rtile (bits 0..7=id, bits 8..8+K-1=right masks)!
-                {
-                    float32x4_t vF[6];
-                    uint32x4_t vB[6];
+                // Step 3: The first block starts in sub_ord order. Later
+                // blocks keep the permutation left by every preceding draw.
+                auto pack_block = [&](int block) {
+                    const std::uint32_t* f_bit = f_bits[block];
+                    float32x4_t vF[MaxD / 4];
+                    uint32x4_t vB[MaxD / 4];
                     for (int v = 0; v < n_vec; ++v) {
                         vF[v] = vld1q_f32(f_cut + (v << 2));
                         vB[v] = vld1q_u32(f_bit + (v << 2));
                     }
                     for (int i = 0; i < m; ++i) {
-                        const std::uint8_t id = sub_ord[i];
+                        const auto id = block == 0 ? sub_ord[i] : std::uint8_t(slots[i]);
                         const float* __restrict ri = rtile + std::size_t(id) * std::size_t(d_pad);
                         uint32x4_t acc = vandq_u32(vcgtq_f32(vld1q_f32(ri), vF[0]), vB[0]);
                         for (int v = 1; v < n_vec; ++v) {
@@ -11660,7 +11746,8 @@ private:
                         const std::uint32_t mask = vget_lane_u32(p, 0) | vget_lane_u32(p, 1);
                         slots[i] = std::uint32_t(id) | mask;
                     }
-                }
+                };
+                pack_block(0);
 
                 // Step 4: Evaluate all K features branch-free on contiguous uint32_t slots[] (ZERO float gathers!).
                 double best_proxy = -std::numeric_limits<double>::infinity();
@@ -11676,7 +11763,10 @@ private:
                 double safe_gain = -1.;
 
                 for (int t = 0; t < K; ++t) {
-                    const int nl = partition_slots_u32(slots, m, 8 + t);
+                    if constexpr (MaxD > 24) {
+                        if (t && t % 24 == 0) pack_block(t / 24);
+                    }
+                    const int nl = partition_slots_u32(slots, m, 8 + t % 24);
                     const int nr = m - nl;
                     if (nl >= min_leaf && nr >= min_leaf) {
                         double sl0, wl;
@@ -11741,7 +11831,20 @@ private:
                 }
 
                 const int nl = best_nl, nr = m - nl;
-                if (last_feature != step_f[best_step]) partition_slots_u32(slots, m, 8 + best_step);
+                if (last_feature != step_f[best_step]) {
+                    const int shift = 8 + best_step % 24;
+                    if constexpr (MaxD > 24) {
+                        if (best_step / 24 != (K - 1) / 24) {
+                            const int f = step_f[best_step];
+                            for (int i = 0; i < m; ++i) {
+                                const auto id = std::uint8_t(slots[i]);
+                                const float value = rtile[std::size_t(id) * d_pad + f];
+                                slots[i] = id | (std::uint32_t(value > f_cut[f]) << shift);
+                            }
+                        }
+                    }
+                    partition_slots_u32(slots, m, shift);
+                }
                 for (int i = 0; i < m; ++i) sub_ord[i] = std::uint8_t(slots[i]);
 
                 // Exact sklearn update_faithful + sum_squares on post-partition sub_ord.
@@ -11821,11 +11924,15 @@ private:
                 mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
                 if (nl == 1) {
                     const MiniWY el0 = l_wy[sub_ord[0]];
-                    emit_leaf(nid, true, cdepth, 1, il, el0.w, el0.w * el0.y);
+                    emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
                 } else {
                     mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, l_carried, il, wl, sq_left, cl0};
                 }
             }
+        };
+        if (!any_nz && d <= 64) {
+            if (d <= 24) packed_tile(std::integral_constant<int, 24>{});
+            else packed_tile(std::integral_constant<int, 64>{});
             return;
         }
 #endif
@@ -11920,7 +12027,7 @@ private:
 
             if (m == 1) {
                 const MiniWY e0 = l_wy[sub_ord[0]];
-                emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, e0.w * e0.y);
+                emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, singleton_sum(e0.w, e0.y));
                 continue;
             }
 
@@ -12052,8 +12159,8 @@ private:
                         out.counts.resize(base + value_stride, 0.);
                         out.counts[base] = t0;
                         out.counts.back() = wt;
-                        emit_leaf(nid, true, fr.depth + 1, 1, il, wl, wl * el.y);
-                        emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, er.w * er.y);
+                        emit_leaf(nid, true, fr.depth + 1, 1, il, wl, singleton_sum(wl, el.y));
+                        emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, singleton_sum(er.w, er.y));
                         continue;
                     }
                 }
@@ -12295,7 +12402,7 @@ private:
             mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
             if (nl == 1) {
                 const MiniWY el0 = l_wy[sub_ord[0]];
-                emit_leaf(nid, true, cdepth, 1, il, el0.w, el0.w * el0.y);
+                emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
             } else {
                 mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, l_carried, il, wl, sq_left, cl0};
             }
@@ -12426,7 +12533,7 @@ private:
 
             if (m == 1) {
                 const MiniWY e0 = l_wy[sub_ord[0]];
-                emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, e0.w * e0.y);
+                emit_leaf(fr.parent, fr.left, fr.depth, 1, fr.impurity, e0.w, singleton_sum(e0.w, e0.y));
                 continue;
             }
 
@@ -12547,8 +12654,8 @@ private:
                         out.counts.resize(base + value_stride, 0.);
                         out.counts[base] = t0;
                         out.counts.back() = wt;
-                        emit_leaf(nid, true, fr.depth + 1, 1, il, wl, wl * el.y);
-                        emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, er.w * er.y);
+                        emit_leaf(nid, true, fr.depth + 1, 1, il, wl, singleton_sum(wl, el.y));
+                        emit_leaf(nid, false, fr.depth + 1, 1, ir, er.w, singleton_sum(er.w, er.y));
                         continue;
                     }
                 }
@@ -12742,7 +12849,7 @@ private:
                 mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
                 if (nl == 1) {
                     const MiniWY el0 = l_wy[sub_ord[0]];
-                    emit_leaf(nid, true, cdepth, 1, il, el0.w, el0.w * el0.y);
+                    emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
                 } else {
                     mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, false, il, wl, sq_left, cl0};
                 }
@@ -13297,7 +13404,7 @@ private:
             mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
             if (nl == 1) {
                 const MiniWY el0 = l_wy[sub_ord[0]];
-                emit_leaf(nid, true, cdepth, 1, il, el0.w, el0.w * el0.y);
+                emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
             } else {
                 mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, l_carried, il, wl, sq_left, cl0};
             }
@@ -15550,33 +15657,21 @@ private:
                 if (nn == 0) return false;
                 return faithful_scan(f, s, m, nn, m - nn, wt, best);
             }
-            // Missing values: scikit-learn swaps them to the end, then sorts the
-            // non-missing prefix, which the list holds already. Its swaps pair
-            // the k-th missing row before position nn (ascending) with the k-th
-            // non-missing slot at or after nn (descending); missing rows already
-            // there stay. So the missing block follows from their positions.
+            // sklearn pairs missing prefix rows in ascending order with
+            // non-missing tail rows in descending order. We only need to
+            // write the tail since the presorted list replaces the prefix.
             int nn = m;
-            while (nn > 0 && seg[nn - 1].v != seg[nn - 1].v) --nn;
-            n_missing = m - nn;
-            std::int32_t* __restrict at = ws_.pos_of_row.data();
-            for (int i = 0; i < m; ++i) at[s[i].row] = i;
-            auto& miss = ws_.miss;
-            miss.resize(std::size_t(n_missing));
-            for (int k = nn; k < m; ++k) miss[std::size_t(k - nn)] = at[seg[k].pos];
-            std::sort(miss.begin(), miss.end());
-            const int front = int(std::lower_bound(miss.begin(), miss.end(), nn) - miss.begin());
-            Sample* __restrict block = ws_.bank[1].data();
-            for (int q = m - 1, tail = n_missing - 1, j = 0; q >= nn; --q) {
-                if (tail >= front && miss[std::size_t(tail)] == q) {
-                    block[q - nn] = s[q];
-                    --tail;
-                } else {
-                    block[q - nn] = s[miss[std::size_t(j++)]];
-                }
-            }
-            std::memcpy(s + nn, block, std::size_t(n_missing) * sizeof(Sample));
-            fill_from_list(f, s, items, nn);
+            while (nn > 0 && std::isnan(seg[nn - 1].v)) --nn;
             if (nn == 0) return false;
+            n_missing = m - nn;
+            int head = 0;
+            for (int tail = m - 1; tail >= nn; --tail) {
+                if (std::isnan(col[s[tail].row])) continue;
+                while (head < nn && !std::isnan(col[s[head].row])) ++head;
+                if (head == nn) throw std::runtime_error("inconsistent presorted missing values");
+                s[tail] = s[head++];
+            }
+            fill_from_list(f, s, items, nn);
             return faithful_scan(f, s, m, nn, n_missing, wt, best);
         }
         if (presort_ && ds_.listed[std::size_t(f)] && !ds_.order_free && m > 32) {
@@ -15637,7 +15732,18 @@ private:
             const bool missing_left = pass == 1;
             const int off = missing_left ? n_missing : 0;
             // shift_missing_to_the_left: the missing block moves to the front.
-            if (missing_left) std::rotate(s, s + nn, s + m);
+            if (missing_left) {
+                // The faithful presort path keeps its samples in bank zero.
+                // Rotate with a bulk move and the unused bank as scratch.
+                if (presort_ && m >= 32) {
+                    Sample* tmp = ws_.bank[1].data();
+                    std::memcpy(tmp, s + nn, n_missing * sizeof(Sample));
+                    std::memmove(s + n_missing, s, nn * sizeof(Sample));
+                    std::memcpy(s, tmp, n_missing * sizeof(Sample));
+                } else {
+                    std::rotate(s, s + nn, s + m);
+                }
+            }
             double sl[kMax];
             for (int o = 0; o < outs; ++o) sl[o] = 0.;
             double wl = 0.;
