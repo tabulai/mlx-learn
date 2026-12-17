@@ -40,8 +40,8 @@ All notable changes to this project are documented here. The format follows
   [benchmarks](README.md#forest-regression)
 - `exact_parity`, a configuration option (default `True`). Inside
   `mlxlearn.config_context(exact_parity=False)`, or after
-  `mlxlearn.set_config(exact_parity=False)`, `RandomForestRegressor` and
-  `ExtraTreesRegressor` trade their bit-identical trees for speed on float
+  `mlxlearn.set_config(exact_parity=False)`, `DecisionTreeRegressor`,
+  `RandomForestRegressor` and `ExtraTreesRegressor` trade bit-identical trees for speed on float
   targets: the builder adds `sample_weight * y` in any order and uses
   order-free searches, namely histograms for features with few distinct
   values, presorted lists without replays of scikit-learn's sort, and extra-trees

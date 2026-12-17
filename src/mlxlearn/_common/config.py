@@ -2,10 +2,10 @@
 
 Two layers, on purpose.
 
-:class:`Config` is public and deliberately tiny — six options that change what a
+:class:`Config` exposes options that change what a
 user observes: which device to use, what to do when mlxlearn cannot serve a
-request, what array type comes back, whether results are reproducible, the seed,
-and whether diagnostics are recorded. It is thread-local and scoped, so a library
+request, what array type comes back, reproducibility, the seed, diagnostics,
+and whether regression trees preserve exact parity. It is thread-local and scoped, so a library
 that sets a policy inside :func:`config_context` cannot leak it into a caller's
 thread.
 
@@ -76,30 +76,35 @@ class Config:
         When true, mlxlearn takes reproducible paths — fixed reduction orders,
         seeded initialization, stable tie-breaking — even where a faster
         nondeterministic path exists.
-    exact_parity : bool
-        When true, estimators that reproduce scikit-learn's floating-point
-        results bit for bit keep doing so, even where that costs speed. Today
-        it changes only ``RandomForestRegressor`` and ``ExtraTreesRegressor``:
-        with ``False`` they add ``sample_weight * y`` in whichever order is
-        fastest instead of scikit-learn's sample order, and their trees then
-        match scikit-learn's statistically rather than bit for bit. Fits read
-        it when they start; fitted estimators keep the trees they built.
-        Fits stay deterministic either way.
     random_state : int or None
         Seed for the library-level RNG. Estimator-level ``random_state``
         parameters take precedence over this.
     diagnostics : bool
         Whether backend events are recorded. Recording is cheap and it is what
         makes a fallback debuggable after the fact, so it defaults on.
+    exact_parity : bool
+        By default, ``DecisionTreeRegressor``, ``RandomForestRegressor`` and
+        ``ExtraTreesRegressor`` preserve scikit-learn's order of floating-point
+        sums for bit-for-bit parity on supported fits. With ``False``, the
+        native splitter can sum values in a faster order. Floating-point
+        rounding can then change the winner of a close split. The setting is
+        read at fit time, and fits stay deterministic in either mode.
     """
 
     device: Device = "auto"
     fallback_policy: FallbackPolicy = "warn"
     output_type: OutputType = "numpy"
     deterministic: bool = True
-    exact_parity: bool = True
     random_state: int | None = None
     diagnostics: bool = True
+    exact_parity: bool = True
+
+    def __setstate__(self, state: list[Any]) -> None:
+        # Pickles through 0.1.11 contain the six original slots in field order.
+        if len(state) == 6:
+            state = [*state, True]
+        for config_field, value in zip(fields(self), state, strict=False):
+            object.__setattr__(self, config_field.name, value)
 
     def __post_init__(self) -> None:
         _validate_choice("device", self.device, get_args(Device))
