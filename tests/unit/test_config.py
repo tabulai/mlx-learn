@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import threading
 
 import pytest
@@ -44,6 +45,20 @@ def test_defaults():
     assert config.deterministic is True
     assert config.exact_parity is True
     assert config.diagnostics is True
+
+
+def test_config_preserves_legacy_slots():
+    state = ["cpu", "warn", "numpy", True, 42, False]
+    config = mlxlearn.Config(*state)
+    assert config.random_state == 42
+    assert config.diagnostics is False
+    assert config.exact_parity is True
+
+    restored = mlxlearn.Config.__new__(mlxlearn.Config)
+    restored.__setstate__(state)
+    assert restored == config
+    fast = mlxlearn.Config(*state, exact_parity=False)
+    assert pickle.loads(pickle.dumps(fast)) == fast
 
 
 @pytest.mark.parametrize(

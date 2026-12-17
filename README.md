@@ -38,7 +38,7 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 
 ## Status
 
-**`0.1.11` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
+**`0.1.12` — alpha.** The API may change. See [CHANGELOG.md](CHANGELOG.md).
 
 | Estimator | Status |
 |---|---|
@@ -53,9 +53,10 @@ stock inheritance. See the [compatibility details](docs/support_matrix.md).
 | `mlxlearn.linear_model.Lasso`, `mlxlearn.linear_model.ElasticNet` | 0.1.9, dense CPU and Metal fits with dual-gap checks |
 | `mlxlearn.svm.SVC` (exact) | 0.1.0 |
 | `mlxlearn.tree.DecisionTreeClassifier` | 0.1.10, exact dense Gini trees on CPU and Metal |
+| `mlxlearn.tree.DecisionTreeRegressor` | 0.1.12, [squared-error trees](#decision-tree-regression) with native CPU training and prediction |
 | `mlxlearn.ensemble.RandomForestClassifier` | 0.1.11, exact CART forests with Gini, entropy and log loss, missing values, sparse inputs and multi-output targets |
 | `mlxlearn.ensemble.ExtraTreesClassifier` | 0.1.11, randomized thresholds with multithreaded CPU and hybrid Metal training |
-| `mlxlearn.ensemble.RandomForestRegressor`, `mlxlearn.ensemble.ExtraTreesRegressor` | unreleased, [squared-error forests](#forest-regression) identical to scikit-learn's node for node, with missing values, sparse inputs and multi-output targets; [faster with `exact_parity=False`](#faster-trees-for-float-targets) |
+| `mlxlearn.ensemble.RandomForestRegressor`, `mlxlearn.ensemble.ExtraTreesRegressor` | 0.1.12, [squared-error forests](#forest-regression) identical to scikit-learn's node for node, with missing values, sparse inputs and multi-output targets. [Faster fits with `exact_parity=False`](#faster-trees-for-float-targets) |
 | `mlxlearn.decomposition.PCA` | 0.1.2 |
 | `mlxlearn.cluster.EMeans` | 0.1.3; Metal GPU, paper/Faiss recipes |
 | `mlxlearn.cluster.KMeans` | 0.1.3; Metal GPU, Lloyd clustering; Metal k-means++ seeding since 0.1.6 |
@@ -447,6 +448,20 @@ and [byte conversion for both forests](benchmarks/results/forest-byte-training-m
 python -m benchmarks.random_forest_mnist --estimator extra-trees --include-gpu --skip-sk1 --repeats 5 --predict-repeats 9
 ```
 
+## Decision tree regression
+
+```python
+from mlxlearn.tree import DecisionTreeRegressor
+
+tree = DecisionTreeRegressor(random_state=42).fit(X_train, y_train)
+predictions = tree.predict(X_test)
+```
+
+The standalone regressor uses the native CPU splitter and packed prediction
+engine. It supports dense inputs with missing values, finite SciPy sparse
+inputs, sample weights, and single- or multi-output targets.
+[Support matrix](docs/support_matrix.md#decision-tree-regression)
+
 ## Forest regression
 
 ```python
@@ -752,7 +767,7 @@ CI tests only valid pairs — see [`docs/support_matrix.md`](docs/support_matrix
 pip install mlx-learn
 ```
 
-Version `0.1.11` provides Apple silicon wheels for Python 3.10–3.13 with Metal
+Version `0.1.12` provides Apple silicon wheels for Python 3.10–3.13 with Metal
 and C++ CPU extensions. Source builds can also include these optional extensions.
 The KNN CPU extension handles small workloads and is compiled at build time;
 fitting or querying never invokes the C++ compiler. A compatible wheel includes
