@@ -2145,6 +2145,59 @@ inline std::uint64_t low_bits(int n) noexcept {  // n in [0, 64]
     return n >= 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << n) - 1;
 }
 
+// memmove(a, a + 1, count * sizeof(T)) without a library call. The exact
+// partitions shift the tail of a node by one element for every candidate,
+// mostly a few dozen bytes, where the call costs more than the copy. Every
+// load precedes the store that could overwrite it: the destination trails the
+// source, the forward loop stores below what it loads next, and the last
+// chunk is loaded before the loop.
+template <class T>
+__attribute__((always_inline)) inline void shift_down_one(T* a, std::size_t count) noexcept {
+    unsigned char* const d = reinterpret_cast<unsigned char*>(a);
+    const unsigned char* const s = d + sizeof(T);
+    const std::size_t n = count * sizeof(T);
+    if (n > 1024) {
+        std::memmove(d, s, n);
+        return;
+    }
+#if defined(__aarch64__)
+    if (n >= 16) {
+        const uint8x16_t last = vld1q_u8(s + n - 16);
+        std::size_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            const uint8x16_t v0 = vld1q_u8(s + i);
+            const uint8x16_t v1 = vld1q_u8(s + i + 16);
+            vst1q_u8(d + i, v0);
+            vst1q_u8(d + i + 16, v1);
+        }
+        if (i + 16 <= n) vst1q_u8(d + i, vld1q_u8(s + i));
+        vst1q_u8(d + n - 16, last);
+        return;
+    }
+#endif
+    if (n >= 8) {
+        std::uint64_t lo, hi;
+        std::memcpy(&lo, s, 8);
+        std::memcpy(&hi, s + n - 8, 8);
+        std::memcpy(d, &lo, 8);
+        std::memcpy(d + n - 8, &hi, 8);
+    } else if (n >= 4) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, s, 4);
+        std::memcpy(&hi, s + n - 4, 4);
+        std::memcpy(d, &lo, 4);
+        std::memcpy(d + n - 4, &hi, 4);
+    } else if (n >= 2) {
+        std::uint16_t lo;
+        const unsigned char hi = s[n - 1];
+        std::memcpy(&lo, s, 2);
+        std::memcpy(d, &lo, 2);
+        d[n - 1] = hi;
+    } else if (n == 1) {
+        d[0] = s[0];
+    }
+}
+
 inline std::uint64_t reverse_bits(std::uint64_t x) noexcept {
 #if defined(__clang__)
     return __builtin_bitreverse64(x);
@@ -2315,7 +2368,7 @@ __attribute__((always_inline)) inline int partition_chain(Sample* __restrict s, 
     if (nr == 0) return m;
     const Sample saved = s[nl];
     const bool b = (word(nl >> 6) >> (nl & 63)) & 1;
-    std::memmove(s + nl, s + nl + 1, sizeof(Sample) * std::size_t(m - nl - 1));
+    shift_down_one(s + nl, std::size_t(m - nl - 1));
     Sample* dst = s + (m - 1);
     const long hw_end = (long(nl) + 63) >> 6;
     const long g_first = (long(nl) + 1) >> 6;
@@ -2471,6 +2524,261 @@ inline int partition_u8(Sample* __restrict s, const std::uint8_t* __restrict bv,
 }
 
 }  // namespace gathered_partition
+
+#if defined(__aarch64__)
+// scikit-learn's partition of a node with at most 16 samples, on an order
+// held in one NEON register (lane = position, byte = sample). Each candidate
+// split's partition depends on the order the previous one left, so a node's
+// partitions form one dependency chain. In memory, each link stores the
+// order and loads it back; here a link is a few table lookups. Every
+// candidate's decisions are known beforehand as a mask over the samples, and
+// the right bits by position are one TBL away.
+//
+// The partition depends only on which positions go right (R). With
+// nl = m - popcount(R), a position below nl keeps its element unless that
+// element goes right (a hole); a position from nl on takes the element above
+// it. The k-th hole from the bottom takes the k-th left element above nl from
+// the top (a gap). The holes' elements fill m - 1 and then the position under
+// each gap, in order. The element at nl takes the last of those positions if
+// it goes right, and the last hole if it goes left.
+namespace small_partition {
+
+struct Tables8 {
+    // perm[base(m) + R]: source position of each lane after partitioning m <= 8 lanes.
+    std::uint8_t perm[511][8];
+    static constexpr int base(int m) noexcept { return (1 << m) - 1; }
+    constexpr Tables8() : perm{} {
+        for (int m = 0; m <= 8; ++m)
+            for (int R = 0; R < (1 << m); ++R) {
+                std::uint8_t a[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                int p = 0, e = m;
+                while (p < e) {
+                    if (((R >> a[p]) & 1) == 0) {
+                        ++p;
+                    } else {
+                        --e;
+                        const std::uint8_t t = a[p];
+                        a[p] = a[e];
+                        a[e] = t;
+                    }
+                }
+                for (int i = 0; i < 8; ++i) perm[base(m) + R][i] = a[i];
+            }
+    }
+};
+
+struct Tables16 {
+    std::uint8_t compress[256][8];  // set-bit positions of a byte, ascending, padded with 0
+    std::uint8_t rank[256][8];      // rank of each set bit among the set bits, 0xFF for clear bits
+    std::uint8_t join[9][9][16];    // lanes [0, a) <- [0, a), [a, a + b) <- [8, 8 + b), the rest 0xFF
+    std::uint8_t cnt[256];
+    constexpr Tables16() : compress{}, rank{}, join{}, cnt{} {
+        for (int v = 0; v < 256; ++v) {
+            int c = 0;
+            for (int i = 0; i < 8; ++i) rank[v][i] = 0xFF;
+            for (int i = 0; i < 8; ++i)
+                if ((v >> i) & 1) {
+                    compress[v][c] = std::uint8_t(i);
+                    rank[v][i] = std::uint8_t(c);
+                    ++c;
+                }
+            cnt[v] = std::uint8_t(c);
+        }
+        for (int a = 0; a <= 8; ++a)
+            for (int b = 0; b <= 8; ++b)
+                for (int i = 0; i < 16; ++i)
+                    join[a][b][i] = i < a ? std::uint8_t(i) : (i < a + b ? std::uint8_t(8 + i - a) : std::uint8_t(0xFF));
+    }
+};
+
+// m <= 5: a node's order is one of m! permutations (state 0 = entry order),
+// and a partition is one table step: next[state][right samples] -> state.
+struct TablesTiny {
+    static constexpr int kPermOff[6] = {0, 0, 0, 2, 8, 32};      // states of m = 2, 3, 4, 5
+    static constexpr int kNextOff[6] = {0, 0, 0, 8, 56, 440};
+    std::uint8_t perm[152][8];  // sample at each position, by state
+    std::uint8_t next[4280];
+    static constexpr int factorial(int n) noexcept { return n <= 1 ? 1 : n * factorial(n - 1); }
+    static constexpr int rank(const std::uint8_t* p, int m) noexcept {  // Lehmer code
+        int r = 0;
+        for (int i = 0; i < m; ++i) {
+            int c = 0;
+            for (int j = i + 1; j < m; ++j) c += p[j] < p[i];
+            r += c * factorial(m - 1 - i);
+        }
+        return r;
+    }
+    constexpr TablesTiny() : perm{}, next{} {
+        for (int m = 2; m <= 5; ++m) {
+            const int states = factorial(m);
+            for (int s = 0; s < states; ++s) {
+                std::uint8_t avail[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                int n = m, r = s;
+                for (int i = 0; i < m; ++i) {  // unrank
+                    const int f = factorial(m - 1 - i), k = r / f;
+                    r -= k * f;
+                    perm[kPermOff[m] + s][i] = avail[k];
+                    for (int j = k; j + 1 < n; ++j) avail[j] = avail[j + 1];
+                    --n;
+                }
+                for (int i = m; i < 8; ++i) perm[kPermOff[m] + s][i] = std::uint8_t(i);
+            }
+            for (int s = 0; s < states; ++s)
+                for (int rm = 0; rm < (1 << m); ++rm) {
+                    std::uint8_t a[8] = {};
+                    for (int i = 0; i < m; ++i) a[i] = perm[kPermOff[m] + s][i];
+                    int p = 0, e = m;
+                    while (p < e) {
+                        if (((rm >> a[p]) & 1) == 0) {
+                            ++p;
+                        } else {
+                            --e;
+                            const std::uint8_t t = a[p];
+                            a[p] = a[e];
+                            a[e] = t;
+                        }
+                    }
+                    next[kNextOff[m] + (s << m) + rm] = std::uint8_t(rank(a, m));
+                }
+        }
+    }
+};
+
+inline constexpr Tables8 kTables8{};
+inline constexpr Tables16 kTables16{};
+inline constexpr TablesTiny kTablesTiny{};
+alignas(16) inline constexpr std::uint8_t kLane[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+alignas(16) inline constexpr std::uint8_t kBit[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+
+// Lanes of a sample mask: 0xFF where sample (lane) i has bit i set.
+__attribute__((always_inline)) inline uint8x8_t expand8(unsigned mask) noexcept {
+    return vtst_u8(vdup_n_u8(std::uint8_t(mask)), vld1_u8(kBit));
+}
+__attribute__((always_inline)) inline uint8x16_t expand16(unsigned mask) noexcept {
+    return vtstq_u8(vcombine_u8(vdup_n_u8(std::uint8_t(mask)), vdup_n_u8(std::uint8_t(mask >> 8))), vld1q_u8(kBit));
+}
+__attribute__((always_inline)) inline unsigned movemask8(uint8x8_t v) noexcept {
+    return vaddv_u8(vand_u8(v, vld1_u8(kBit)));
+}
+__attribute__((always_inline)) inline unsigned movemask16(uint8x16_t v) noexcept {
+    const uint8x16_t t = vandq_u8(v, vld1q_u8(kBit));
+    return unsigned(vaddv_u8(vget_low_u8(t))) | (unsigned(vaddv_u8(vget_high_u8(t))) << 8);
+}
+
+// Right bits by position of the samples in `ord` whose bit is set in `dec` lanes.
+__attribute__((always_inline)) inline unsigned right8(uint8x8_t dec, uint8x8_t ord) noexcept {
+    return movemask8(vtbl1_u8(dec, ord));
+}
+__attribute__((always_inline)) inline unsigned right16(uint8x16_t dec, uint8x16_t ord, unsigned lowm) noexcept {
+    return movemask16(vqtbl1q_u8(dec, ord)) & lowm;  // lanes from m on hold stale samples
+}
+
+// m <= 8: one table lookup. Lanes from m on stay in place.
+__attribute__((always_inline)) inline uint8x8_t partition8(uint8x8_t ord, const std::uint8_t* perm_m,
+                                                           unsigned R) noexcept {
+    return vtbl1_u8(ord, vld1_u8(perm_m + 8u * R));
+}
+
+__attribute__((always_inline)) inline unsigned rbit16(unsigned x) noexcept {
+    return __builtin_bitreverse32(x) >> 16;
+}
+// Set-bit positions of a 16-bit mask, ascending; lanes past the count hold `pad`.
+__attribute__((always_inline)) inline uint8x16_t compress16(unsigned mask, std::uint8_t pad) noexcept {
+    const unsigned lo = mask & 255u, hi = mask >> 8;
+    const uint8x8_t a = vld1_u8(kTables16.compress[lo]);
+    const uint8x8_t b = vadd_u8(vld1_u8(kTables16.compress[hi]), vdup_n_u8(8));
+    const uint8x16_t j = vld1q_u8(kTables16.join[kTables16.cnt[lo]][kTables16.cnt[hi]]);
+    return vqtbx1q_u8(vdupq_n_u8(pad), vcombine_u8(a, b), j);
+}
+// Each lane's rank among the set lanes of a 16-bit mask; 0xFF (outside TBL range) for clear lanes.
+__attribute__((always_inline)) inline uint8x16_t rank16(unsigned mask) noexcept {
+    const unsigned lo = mask & 255u, hi = mask >> 8;
+    return vcombine_u8(vld1_u8(kTables16.rank[lo]),
+                       vqadd_u8(vld1_u8(kTables16.rank[hi]), vdup_n_u8(kTables16.cnt[lo])));
+}
+__attribute__((always_inline)) inline uint8x16_t reverse16(uint8x16_t v) noexcept {
+    const uint8x16_t r = vrev64q_u8(v);
+    return vextq_u8(r, r, 8);
+}
+
+// m <= 16, R = right bits by position (none from m on), nl = m - popcount(R).
+__attribute__((always_inline)) inline uint8x16_t partition16(uint8x16_t ord, unsigned R, int m, int nl) noexcept {
+    const uint8x16_t lane = vld1q_u8(kLane);
+    const unsigned lowm = (1u << m) - 1u;
+    const unsigned holes = R & ((1u << nl) - 1u);
+    const unsigned gaps = ~R & lowm & ~((2u << nl) - 1u);
+    // Lanes j whose j + 1 is a gap, and m - 1 when anything goes right: they take holes, counting down.
+    const unsigned takers = (gaps | (unsigned(R != 0u) << m)) >> 1;
+    uint8x16_t idx = vsubq_u8(lane, vcgeq_u8(lane, vdupq_n_u8(std::uint8_t(nl))));  // j + (j >= nl)
+    const uint8x16_t gap_down = vsubq_u8(vdupq_n_u8(15), compress16(rbit16(gaps), std::uint8_t(15 - nl)));
+    const uint8x16_t hole_up = compress16(holes, std::uint8_t(nl));
+    idx = vqtbx1q_u8(idx, gap_down, rank16(holes));
+    idx = vqtbx1q_u8(idx, hole_up, reverse16(rank16(rbit16(takers))));
+    return vqtbl1q_u8(ord, idx);
+}
+
+}  // namespace small_partition
+#endif
+
+// The 32nd power of the xorshift32 map, which is linear over GF(2), as XORs
+// of four byte-table lookups.
+struct DrawJump {
+    std::uint32_t t[4][256];
+    static constexpr std::uint32_t step(std::uint32_t s) noexcept {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    }
+    constexpr DrawJump() : t{} {
+        for (int b = 0; b < 4; ++b)
+            for (int v = 0; v < 256; ++v) {
+                std::uint32_t s = std::uint32_t(v) << (8 * b);
+                for (int i = 0; i < 32; ++i) s = step(s);
+                t[b][v] = s;
+            }
+    }
+    std::uint32_t operator()(std::uint32_t s) const noexcept {
+        return t[0][s & 255u] ^ t[1][(s >> 8) & 255u] ^ t[2][(s >> 16) & 255u] ^ t[3][s >> 24];
+    }
+};
+inline constexpr DrawJump kDrawJump{};
+
+// scikit-learn's splitter draws come from one xorshift32 state, so inline
+// draws form a chain of dependent shift-and-xor steps, and a small node
+// spends much of its time waiting on it. The stream does not depend on the
+// data, only on how many draws each node takes, so it can be generated ahead:
+// eight lanes each produce 32 consecutive states, lane L starting 32 L steps
+// on (kDrawJump). Reads then follow the stream with no chain between draws.
+struct DrawStream {
+    static constexpr int kLanes = 8, kSteps = 32, kSize = kLanes * kSteps;
+
+    alignas(16) std::uint32_t buf[kSize];
+    int pos = kSize;
+    bool used = false;
+    std::uint32_t state;  // raw state after the last generated value
+
+    // forest_draw replaces a zero seed with 1 before its first step.
+    explicit DrawStream(std::uint32_t seed) noexcept : state(seed ? seed : 1u) {}
+
+    // Readers take buf[pos++] & 0x7fffffff as the next forest_draw result,
+    // calling refill() first when pos reaches kSize.
+    void refill() noexcept {
+        std::uint32_t lane[kLanes];
+        lane[0] = state;
+        for (int l = 1; l < kLanes; ++l) lane[l] = kDrawJump(lane[l - 1]);
+        for (int i = 0; i < kSteps; ++i)
+            for (int l = 0; l < kLanes; ++l) {
+                lane[l] = DrawJump::step(lane[l]);
+                buf[l * kSteps + i] = lane[l];
+            }
+        state = lane[kLanes - 1];
+        pos = 0;
+        used = true;
+    }
+    // The seed forest_draw would hold after the same draws.
+    std::uint32_t seed_after(std::uint32_t seed) const noexcept { return used ? buf[pos - 1] : seed; }
+};
 
 class Builder {
 public:
@@ -7692,8 +8000,12 @@ private:
         if (ds_.random_splitter && faithful_ && reg_ && unit_w_ && !ds_.sparse && ds_.rowx != nullptr &&
             !p_.legacy_splitter && !ds_.any_nan && (ds_.outputs == 2 || ds_.outputs == 3) &&
             m >= 9 && ds_.d <= 24 && p_.max_features * 2 >= ds_.d) {
-            const int res = ds_.outputs == 2 ? split_node_et_exact_bitpar<24, 2>(src, m, wt, n_known, best)
-                                             : split_node_et_exact_bitpar<24, 3>(src, m, wt, n_known, best);
+            const bool narrow = ds_.d <= 16 && ds_.n <= 65536;
+            const int res = ds_.outputs == 2
+                                ? (narrow ? split_node_et_exact_bitpar<16, 2, true>(src, m, wt, n_known, best)
+                                          : split_node_et_exact_bitpar<24, 2>(src, m, wt, n_known, best))
+                                : (narrow ? split_node_et_exact_bitpar<16, 3, true>(src, m, wt, n_known, best)
+                                          : split_node_et_exact_bitpar<24, 3>(src, m, wt, n_known, best));
             if (res >= 0) return res;
         }
         // Pack exact Extra Trees decisions in draw order, 32 thresholds per pass.
@@ -7703,8 +8015,9 @@ private:
             !p_.legacy_splitter && !ds_.any_nan && ds_.outputs == 1 && m > 256 && ds_.d <= 64 &&
             (ds_.d <= 24 || ds_.codes.size() < std::size_t(ds_.n) * ds_.d) &&
             p_.max_features * 2 >= ds_.d) {
-            int res = ds_.d <= 24 ? split_node_et_exact_bitpar<24>(src, m, wt, n_known, best)
-                                  : split_node_et_exact_bitpar<64>(src, m, wt, n_known, best);
+            int res = ds_.d <= 16 && m <= 65536 ? split_node_et_exact_bitpar<16, 1, true>(src, m, wt, n_known, best)
+                      : ds_.d <= 24           ? split_node_et_exact_bitpar<24>(src, m, wt, n_known, best)
+                                              : split_node_et_exact_bitpar<64>(src, m, wt, n_known, best);
             if (res >= 0) return res;
         }
 #endif
@@ -10636,7 +10949,7 @@ private:
             std::uint64_t pairs = b ? holes : holes & ~(kTop >> top);
             std::uint64_t gaps = ~R & gathered_partition::low_bits(m) & ~gathered_partition::low_bits(nl + 1);
             const std::uint32_t saved = slots[nl];
-            std::memmove(slots + nl, slots + nl + 1, std::size_t(m - nl - 1) * sizeof(std::uint32_t));
+            gathered_partition::shift_down_one(slots + nl, std::size_t(m - nl - 1));
             std::uint32_t* dst = slots + (m - 1);
             while (pairs) {
                 const int p = __builtin_ctzll(pairs);
@@ -10666,7 +10979,7 @@ private:
         if (nr == 0) return m;
         const std::uint32_t saved = slots[nl];
         const bool b = ((words[nl >> 6] >> (nl & 63)) & 1u) != 0u;
-        std::memmove(slots + nl, slots + nl + 1, std::size_t(m - nl - 1) * sizeof(std::uint32_t));
+        gathered_partition::shift_down_one(slots + nl, std::size_t(m - nl - 1));
         std::uint32_t* dst = slots + (m - 1);
         const long hw_end = (long(nl) + 63) >> 6;
         const long g_first = (long(nl) + 1) >> 6;
@@ -10741,7 +11054,7 @@ private:
             std::uint64_t pairs = b ? holes : holes & ~(kTop >> top);
             std::uint64_t gaps = ~R & gathered_partition::low_bits(m) & ~gathered_partition::low_bits(nl + 1);
             const std::uint8_t saved = ord[nl];
-            std::memmove(ord + nl, ord + nl + 1, std::size_t(m - nl - 1));
+            gathered_partition::shift_down_one(ord + nl, std::size_t(m - nl - 1));
             std::uint8_t* dst = ord + (m - 1);
             while (pairs) {
                 const int p = __builtin_ctzll(pairs);
@@ -10772,7 +11085,7 @@ private:
         if (nr == 0) return m;
         const std::uint8_t saved = ord[nl];
         const bool b = ((words[nl >> 6] >> (nl & 63)) & 1u) != 0u;
-        std::memmove(ord + nl, ord + nl + 1, std::size_t(m - nl - 1));
+        gathered_partition::shift_down_one(ord + nl, std::size_t(m - nl - 1));
         std::uint8_t* dst = ord + (m - 1);
         const long hw_end = (long(nl) + 63) >> 6;
         const long g_first = (long(nl) + 1) >> 6;
@@ -10850,7 +11163,7 @@ private:
         if (nr == 0) return m;
         const std::uint64_t saved = slots[nl];
         const bool b = ((words[nl >> 6] >> (nl & 63)) & 1u) != 0u;
-        std::memmove(slots + nl, slots + nl + 1, std::size_t(m - nl - 1) * sizeof(std::uint64_t));
+        gathered_partition::shift_down_one(slots + nl, std::size_t(m - nl - 1));
         std::uint64_t* dst = slots + (m - 1);
         const long hw_end = (long(nl) + 63) >> 6;
         const long g_first = (long(nl) + 1) >> 6;
@@ -10891,11 +11204,83 @@ private:
         return nl;
     }
 
+    // partition_slots_u64 on 32-bit slots, any m. right_bits_slots_u32 reads
+    // up to 15 slots past m, which the slot buffer (sized for 64-bit slots) holds.
+    static inline int partition_slots_u32_big(std::uint32_t* __restrict slots, int m, int sh,
+                                              std::uint64_t* __restrict words) noexcept {
+        const int nw = (m + 63) >> 6;
+        int nr = 0;
+        for (int w = 0; w < nw; ++w) {
+            const int cnt = std::min(64, m - (w << 6));
+            words[w] = right_bits_slots_u32(slots + (w << 6), cnt, sh);
+            nr += __builtin_popcountll(words[w]);
+        }
+        const int nl = m - nr;
+        if (nr == 0) return m;
+        const std::uint32_t saved = slots[nl];
+        const bool b = ((words[nl >> 6] >> (nl & 63)) & 1u) != 0u;
+        gathered_partition::shift_down_one(slots + nl, std::size_t(m - nl - 1));
+        std::uint32_t* dst = slots + (m - 1);
+        const long hw_end = (long(nl) + 63) >> 6;
+        const long g_first = (long(nl) + 1) >> 6;
+        const long g_last = (long(m) - 1) >> 6;
+        long gw = g_last;
+        std::uint64_t rg = 0;
+        long gtop = 0;
+        for (long hw = 0; hw < hw_end; ++hw) {
+            std::uint64_t hbits = words[hw];
+            if (hw == hw_end - 1) hbits &= gathered_partition::low_bits(nl - int(hw << 6));
+            std::uint32_t* const hs = slots + (hw << 6);
+            while (hbits) {
+                const long kp = __builtin_ctzll(hbits);
+                hbits &= hbits - 1;
+                *dst = hs[kp];
+                if (__builtin_expect(rg == 0, 0)) {
+                    while (rg == 0 && gw >= g_first) {
+                        std::uint64_t bits = ~words[gw];
+                        const long gb = gw << 6;
+                        if (gw == g_last) bits &= gathered_partition::low_bits(m - int(gb));
+                        if (gb < nl + 1) bits &= ~gathered_partition::low_bits(nl + 1 - int(gb));
+                        rg = gathered_partition::reverse_bits(bits);
+                        gtop = gb + 63;
+                        --gw;
+                    }
+                    if (rg == 0) {
+                        hs[kp] = saved;
+                        continue;
+                    }
+                }
+                const long j = gtop - __builtin_ctzll(rg);
+                rg &= rg - 1;
+                hs[kp] = slots[j - 1];
+                dst = slots + (j - 1);
+            }
+        }
+        if (b) *dst = saved;
+        return nl;
+    }
+    static inline int partition_slots_big(std::uint64_t* slots, int m, int sh, std::uint64_t* words) noexcept {
+        return partition_slots_u64(slots, m, sh, words);
+    }
+    static inline int partition_slots_big(std::uint32_t* slots, int m, int sh, std::uint64_t* words) noexcept {
+        return partition_slots_u32_big(slots, m, sh, words);
+    }
+
     // The low 32 bits hold an index into the current samples, or a global
     // row ID for unit-weight multi-output splits. Refill the high bits
     // in the current sample order after the first 32 candidate draws.
-    template <int MaxD, int Outputs = 1>
+    // Narrow: 32-bit slots, a 16-bit sample index and 16 decisions, for at
+    // most 65,536 samples and 16 candidates. Every partition reads and moves
+    // half the bytes of the 64-bit layout.
+    template <int MaxD, int Outputs = 1, bool Narrow = false>
     int split_node_et_exact_bitpar(Sample* __restrict s, int m, double wt, int n_known, Best& best) {
+        // Single-output slots hold an index into the node's samples, multi-output
+        // slots a training row (at most 65,536 of them when narrow).
+        static_assert(!Narrow || MaxD <= 16, "narrow slots hold 16 decisions");
+        using Slot = std::conditional_t<Narrow, std::uint32_t, std::uint64_t>;
+        constexpr int kIdBits = Narrow ? 16 : 32;  // decisions start here
+        constexpr int kBlock = Narrow ? 16 : 32;   // decisions per pass over the rows
+        constexpr std::uint32_t kIdMask = Narrow ? 0xFFFFu : 0xFFFFFFFFu;
         static_assert(Outputs == 1 || MaxD <= 32, "Only local indices support repacking");
         const int d = ds_.d;
         for (int f = 0; f < d; ++f) {
@@ -10991,7 +11376,7 @@ private:
         int step_f[MaxD];
         double step_lo[MaxD], step_hi[MaxD], step_dr[MaxD], step_thr[MaxD];
         alignas(16) float f_cut[MaxD]{};
-        alignas(16) std::uint32_t f_bits[(MaxD + 31) / 32][MaxD]{};
+        alignas(16) std::uint32_t f_bits[(MaxD + kBlock - 1) / kBlock][MaxD]{};
 
         while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
             ++n_visited;
@@ -11041,7 +11426,7 @@ private:
             for (int t = 0; t < K; ++t) {
                 const int f = step_f[t];
                 f_cut[f] = gathered_partition::float_floor(step_thr[t]);
-                f_bits[t / 32][f] = std::uint32_t(1) << (t % 32);
+                f_bits[t / kBlock][f] = std::uint32_t(1) << (t % kBlock);
             }
         }
 
@@ -11049,7 +11434,7 @@ private:
         if (int(ws_.et_slots64.size()) < m) ws_.et_slots64.resize(std::size_t(m));
         const int nw = (m + 63) >> 6;
         if (int(ws_.et_rwords.size()) < nw) ws_.et_rwords.resize(std::size_t(nw));
-        std::uint64_t* __restrict slots = ws_.et_slots64.data();
+        Slot* __restrict slots = reinterpret_cast<Slot*>(ws_.et_slots64.data());
         std::uint64_t* __restrict rwords = ws_.et_rwords.data();
 
         auto pack_range = [&](int a, int b, int block) noexcept {
@@ -11061,7 +11446,7 @@ private:
                 vB[v] = vld1q_u32(f_bit + (v << 2));
             }
             for (int i = a; i < b; ++i) {
-                const auto id = block == 0 ? std::uint32_t(i) : std::uint32_t(slots[i]);
+                const auto id = block == 0 ? std::uint32_t(i) : std::uint32_t(slots[i]) & kIdMask;
                 const float* __restrict ri = rx + std::size_t(s[id].row) * sd;
                 std::uint32_t mask = 0u;
                 if (n_vec > 0) {
@@ -11076,7 +11461,7 @@ private:
                     if (ri[f] > f_cut[f]) mask |= f_bit[f];
                 }
                 const auto row = Outputs == 1 ? id : std::uint32_t(s[id].row);
-                slots[i] = std::uint64_t(row) | (std::uint64_t(mask) << 32);
+                slots[i] = Slot(row) | (Slot(mask) << kIdBits);
             }
         };
         if (tree_workers_ > 1 && m >= 2048) {
@@ -11101,12 +11486,13 @@ private:
         double best_proxy = best.proxy;
         double safe_gain = calc_safe_gain(best_proxy);
         int best_step = -1, best_nl = 0;
+        constexpr int kScreenMin = 32;  // shorter sums are cheaper to take exactly
 
         for (int t = 0; t < K; ++t) {
             if constexpr (MaxD > 32) {
                 if (t == 32) pack_range(0, m, 1);
             }
-            const int nl = partition_slots_u64(slots, m, 32 + t % 32, rwords);
+            const int nl = partition_slots_big(slots, m, kIdBits + t % kBlock, rwords);
             const int nr = m - nl;
             if (nl >= min_leaf && nr >= min_leaf) {
                 if constexpr (Outputs > 1) {
@@ -11116,7 +11502,7 @@ private:
                     const double* total = ws_.t.data();
                     double sums[Outputs]{};
                     auto target = [&](int i) {
-                        return ds_.target + std::size_t(std::uint32_t(slots[i])) * Outputs;
+                        return ds_.target + std::size_t(std::uint32_t(slots[i]) & kIdMask) * Outputs;
                     };
                     if (nl <= nr) {
                         for (int k = 0; k < nl; ++k) {
@@ -11138,16 +11524,48 @@ private:
                     }
                     continue;
                 }
+                // sklearn's sum of the smaller child is one chain of dependent
+                // additions in sample order. Most candidates cannot beat the
+                // best split so far, and the gain screen below proves it from
+                // the sum. With unit weights, first bound the sum by adding in
+                // four lanes: the error of either order is at most
+                // n u sum|terms| (u = 2^-53), so if no value within twice that
+                // passes the screen, the exact sum would not pass it either.
+                if (unit && safe_gain > 0. && std::min(nl, nr) >= kScreenMin) {
+                    double a0 = 0., a1 = 0., a2 = 0., a3 = 0., b0 = 0., b1 = 0., b2 = 0., b3 = 0.;
+                    const int lo = nl <= nr ? 0 : nl, hi = nl <= nr ? nl : m;
+                    int k = lo;
+                    for (; k + 4 <= hi; k += 4) {
+                        const double y0 = s[std::uint32_t(slots[k]) & kIdMask].w, y1 = s[std::uint32_t(slots[k + 1]) & kIdMask].w;
+                        const double y2 = s[std::uint32_t(slots[k + 2]) & kIdMask].w, y3 = s[std::uint32_t(slots[k + 3]) & kIdMask].w;
+                        a0 += y0; a1 += y1; a2 += y2; a3 += y3;
+                        b0 += std::abs(y0); b1 += std::abs(y1); b2 += std::abs(y2); b3 += std::abs(y3);
+                    }
+                    for (; k < hi; ++k) {
+                        const double y = s[std::uint32_t(slots[k]) & kIdMask].w;
+                        a0 += y;
+                        b0 += std::abs(y);
+                    }
+                    const double part = (a0 + a1) + (a2 + a3);
+                    const double mass = (b0 + b1) + (b2 + b3) + (nl <= nr ? 0. : std::abs(t0));
+                    const double sa = nl <= nr ? part : t0 - part;
+                    const double wl_s = double(nl), wr_s = wt - wl_s;
+                    const double da = std::fma(-wl_s, mu0, sa);
+                    // |sl0 - sa| <= 2 (n + 4) u mass; d0 adds one rounding of each.
+                    const double err = 2.5e-16 * double(m + 8) * mass + 4.5e-16 * std::abs(da);
+                    const double bound = (std::abs(da) + err) * (1. + 1e-15);
+                    if (wl_s >= mwl && wr_s >= mwl && bound * bound <= safe_gain * (wl_s * wr_s)) continue;
+                }
                 double sl0, wl;
                 if (nl <= nr) {
                     if (unit) {
                         sl0 = 0.;
-                        for (int k = 0; k < nl; ++k) sl0 += s[std::uint32_t(slots[k])].w;
+                        for (int k = 0; k < nl; ++k) sl0 += s[std::uint32_t(slots[k]) & kIdMask].w;
                         wl = double(nl);
                     } else {
                         sl0 = 0.; wl = 0.;
                         for (int k = 0; k < nl; ++k) {
-                            const Sample& e = s[std::uint32_t(slots[k])];
+                            const Sample& e = s[std::uint32_t(slots[k]) & kIdMask];
                             const double wk = double(e.y);
                             sl0 = std::fma(wk, e.w, sl0);
                             wl += wk;
@@ -11156,12 +11574,12 @@ private:
                 } else {
                     sl0 = t0;
                     if (unit) {
-                        for (int k = m - 1; k >= nl; --k) sl0 = std::fma(-1., s[std::uint32_t(slots[k])].w, sl0);
+                        for (int k = m - 1; k >= nl; --k) sl0 -= s[std::uint32_t(slots[k]) & kIdMask].w;
                         wl = wt - double(nr);
                     } else {
                         wl = wt;
                         for (int k = m - 1; k >= nl; --k) {
-                            const Sample& e = s[std::uint32_t(slots[k])];
+                            const Sample& e = s[std::uint32_t(slots[k]) & kIdMask];
                             const double wk = double(e.y);
                             sl0 = std::fma(-wk, e.w, sl0);
                             wl -= wk;
@@ -11209,14 +11627,14 @@ private:
                         }
                     }
                 }
-                partition_slots_u64(slots, m, 32 + best_step % 32, rwords);
+                partition_slots_big(slots, m, kIdBits + best_step % kBlock, rwords);
             }
             if constexpr (Outputs > 1) {
-                for (int i = 0; i < m; ++i) s[i] = {std::int32_t(std::uint32_t(slots[i])), 0, 1.};
+                for (int i = 0; i < m; ++i) s[i] = {std::int32_t(std::uint32_t(slots[i]) & kIdMask), 0, 1.};
             } else {
                 if (int(ws_.bank[1].size()) < m) ws_.bank[1].resize(std::size_t(m));
                 Sample* __restrict scratch = ws_.bank[1].data();
-                for (int i = 0; i < m; ++i) scratch[i] = s[std::uint32_t(slots[i])];
+                for (int i = 0; i < m; ++i) scratch[i] = s[std::uint32_t(slots[i]) & kIdMask];
                 std::memcpy(s, scratch, std::size_t(m) * sizeof(Sample));
             }
             best = {best_proxy, step_f[best_step], step_thr[best_step], best_nl > m - best_nl, best_nl, 0, true};
@@ -11239,7 +11657,6 @@ private:
         const int min_split = p_.min_split;
         const double mwl = p_.min_weight_leaf;
         const bool unit = unit_w_;
-        const bool fast_bounds = (min_leaf == 1 && mwl == 0.);
 
         struct MiniWY { double w, y; };
         alignas(16) MiniWY l_wy[kM];
@@ -11251,6 +11668,37 @@ private:
         for (int f = 0; f < d; ++f) any_nz = any_nz || (ds_.has_neg_zero[std::size_t(f)] != 0u);
 #if defined(__aarch64__)
         auto packed_tile = [&](auto width) {
+            DrawStream rs(seed_);
+            // Copies the compiler can keep in registers: stores through
+            // `features` could otherwise alias the captured originals.
+            const float tol_ = tol;
+            const int min_leaf_ = min_leaf, min_split_ = min_split;
+            const double mwl_ = mwl;
+            const bool unit_ = unit;
+            const int max_features_ = p_.max_features, max_depth_ = p_.max_depth;
+            const std::uint8_t* __restrict is_constant_ = ds_.constant.data();
+            const std::uint64_t* __restrict fm_mult = ds_.fm.mult.data();
+            const std::uint32_t fm_size = std::uint32_t(ds_.fm.mult.size());
+            const std::uint32_t* __restrict draws = rs.buf;
+            int draw_pos = rs.pos;
+            auto next_draw = [&]() __attribute__((always_inline)) -> std::uint32_t {
+                if (__builtin_expect(draw_pos == DrawStream::kSize, 0)) {
+                    rs.refill();
+                    draw_pos = 0;
+                }
+                return draws[draw_pos++] & 0x7fffffffu;
+            };
+            // rand_int(low, high) on the next draw (FastModTable::mod).
+            auto rand_below = [&](int low, int high) __attribute__((always_inline)) -> int {
+                const std::uint32_t span = std::uint32_t(high - low);
+                const std::uint32_t r = next_draw();
+                if (__builtin_expect(span < fm_size, 1)) {
+                    if (span <= 1u) return low;
+                    return low + int(r - std::uint32_t((static_cast<unsigned __int128>(r) *
+                                                        static_cast<unsigned __int128>(fm_mult[span])) >> 64) * span);
+                }
+                return low + int(r % span);
+            };
             constexpr int MaxD = decltype(width)::value;
             const int d_pad = (d + 3) & ~3;
             alignas(16) float rtile[kM * MaxD];
@@ -11313,7 +11761,7 @@ private:
                 double t0, sq, wt;
                 if (fr.carried) {
                     t0 = fr.t0; sq = fr.sq; wt = fr.wt;
-                } else if (unit) {
+                } else if (unit_) {
                     t0 = 0.; sq = 0.;
                     for (int i = 0; i < m; ++i) {
                         const double yi = l_wy[sub_ord[i]].y;
@@ -11333,8 +11781,8 @@ private:
                 }
 
                 const double impurity = fr.impurity;
-                if (fr.depth >= p_.max_depth || m < min_split || m / 2 < min_leaf ||
-                    wt < 2. * mwl || impurity <= eps) {
+                if (fr.depth >= max_depth_ || m < min_split_ || m / 2 < min_leaf_ ||
+                    wt < 2. * mwl_ || impurity <= eps) {
                     emit_leaf(fr.parent, fr.left, fr.depth, m, impurity, wt, t0);
                     continue;
                 }
@@ -11349,12 +11797,12 @@ private:
                     const double wr0 = wt - e0.w, wr1 = wt - e1.w;
                     double sc0 = -std::numeric_limits<double>::infinity();
                     double sc1 = -std::numeric_limits<double>::infinity();
-                    if (e0.w >= mwl && wr0 >= mwl) {
+                    if (e0.w >= mwl_ && wr0 >= mwl_) {
                         const double sl = std::fma(e0.w, e0.y, 0.);
                         const double sr = t0 - sl;
                         sc0 = (sl * sl) / e0.w + (sr * sr) / wr0;
                     }
-                    if (e1.w >= mwl && wr1 >= mwl) {
+                    if (e1.w >= mwl_ && wr1 >= mwl_) {
                         const double sl = std::fma(e1.w, e1.y, 0.);
                         const double sr = t0 - sl;
                         sc1 = (sl * sl) / e1.w + (sr * sr) / wr1;
@@ -11367,9 +11815,9 @@ private:
                     unsigned best_draw = 0u;
                     std::uint8_t best_lid = orig0, best_rid = orig1;
 
-                    while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
+                    while (f_i > n_total && (n_visited < max_features_ || n_visited <= n_found + n_drawn)) {
                         ++n_visited;
-                        int f_j = int(rand_int(n_drawn, f_i - n_found));
+                        int f_j = int(rand_below(n_drawn, f_i - n_found));
                         if (f_j < fr.known) {
                             std::swap(features[n_drawn], features[f_j]);
                             ++n_drawn;
@@ -11377,19 +11825,19 @@ private:
                         }
                         f_j += n_found;
                         const int f = features[f_j];
-                        if (ds_.constant[std::size_t(f)]) {
+                        if (is_constant_[std::size_t(f)]) {
                             std::swap(features[f_j], features[n_total]);
                             ++n_found; ++n_total;
                             continue;
                         }
                         const float a0 = r0[f], a1 = r1[f];
                         const float lo = a1 < a0 ? a1 : a0, hi = a1 > a0 ? a1 : a0;
-                        if (hi <= lo + tol) {
+                        if (hi <= lo + tol_) {
                             std::swap(features[f_j], features[n_total]);
                             ++n_found; ++n_total;
                             continue;
                         }
-                        const unsigned dr = forest_draw(seed_);
+                        const unsigned dr = next_draw();
                         // At the inclusive RNG endpoint, cancellation can put the
                         // computed threshold above hi. Reject the empty right child
                         // without changing the draw count or feature permutation.
@@ -11458,189 +11906,6 @@ private:
                     continue;
                 }
 
-                // Ultra-fast 100% bit-exact m == 3 path (fast_bounds): precomputes the 3 left-singleton
-                // and 3 right-singleton scores ONCE, defers threshold fdiv to the winner only (except
-                // <1e-9 boundary), and maintains exact sklearn 3-element order in registers!
-                if (m == 3 && fast_bounds) {
-                    const std::uint8_t o0 = sub_ord[0], o1 = sub_ord[1], o2 = sub_ord[2];
-                    const MiniWY ew[3] = {l_wy[o0], l_wy[o1], l_wy[o2]};
-                    auto idx3 = [o0, o1](std::uint8_t id) noexcept -> int {
-                        return (id == o0) ? 0 : ((id == o1) ? 1 : 2);
-                    };
-                    double sc1[3], sc2[3];
-                    for (int a = 0; a < 3; ++a) {
-                        const double wl1 = ew[a].w, wr1 = wt - wl1;
-                        const double sl1 = std::fma(wl1, ew[a].y, 0.);
-                        const double sr1 = t0 - sl1;
-                        sc1[a] = (sl1 * sl1) / wl1 + (sr1 * sr1) / wr1;
-                        // nl == 2 (nr == 1, reverse walk subtracts single right element a):
-                        const double sl2 = std::fma(-ew[a].w, ew[a].y, t0);
-                        const double wl2 = wt - ew[a].w, wr2 = wt - wl2;
-                        const double sr2 = t0 - sl2;
-                        sc2[a] = (sl2 * sl2) / wl2 + (sr2 * sr2) / wr2;
-                    }
-                    std::uint8_t u0 = o0, u1 = o1, u2 = o2;
-                    const float* __restrict r0 = rtile + std::size_t(u0) * std::size_t(d_pad);
-                    const float* __restrict r1 = rtile + std::size_t(u1) * std::size_t(d_pad);
-                    const float* __restrict r2 = rtile + std::size_t(u2) * std::size_t(d_pad);
-                    int f_i = d, n_visited = 0, n_found = 0, n_drawn = 0;
-                    int n_total = fr.known;
-                    int last_feature = -1;
-                    double best_proxy = -std::numeric_limits<double>::infinity();
-                    int best_f = -1, best_nl = 0;
-                    float best_lo = 0.f, best_hi = 0.f;
-                    unsigned best_draw = 0u;
-                    bool best_mid_left = false;
-
-                    while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
-                        ++n_visited;
-                        int f_j = int(rand_int(n_drawn, f_i - n_found));
-                        if (f_j < fr.known) {
-                            std::swap(features[n_drawn], features[f_j]);
-                            ++n_drawn;
-                            continue;
-                        }
-                        f_j += n_found;
-                        const int f = features[f_j];
-                        last_feature = f;
-                        if (ds_.constant[std::size_t(f)]) {
-                            std::swap(features[f_j], features[n_total]);
-                            ++n_found; ++n_total;
-                            continue;
-                        }
-                        const float v0 = r0[f], v1 = r1[f], v2 = r2[f];
-                        const float lo01 = v0 < v1 ? v0 : v1, hi01 = v0 > v1 ? v0 : v1;
-                        const float lo = lo01 < v2 ? lo01 : v2;
-                        const float hi = hi01 > v2 ? hi01 : v2;
-                        if (hi <= lo + tol) {
-                            std::swap(features[f_j], features[n_total]);
-                            ++n_found; ++n_total;
-                            continue;
-                        }
-                        const unsigned dr = forest_draw(seed_);
-                        // At the inclusive RNG endpoint, cancellation can put the
-                        // computed threshold above hi. Reject the empty right child
-                        // without changing the draw count or feature permutation.
-                        if (__builtin_expect(dr == 2147483647u, 0) &&
-                            forest_random_threshold(lo, hi, dr) >= double(hi)) {
-                            --f_i;
-                            std::swap(features[f_i], features[f_j]);
-                            continue;
-                        }
-                        const float v_mid = (hi01 < v2) ? hi01 : (lo01 > v2 ? lo01 : v2);
-                        bool mid_left;
-                        if (v_mid == lo) {
-                            mid_left = true;
-                        } else if (v_mid == hi) {
-                            mid_left = false;
-                        } else {
-                            const double b = double(hi) - double(lo);
-                            const double p = b * double(dr);
-                            const double q = (double(v_mid) - double(lo)) * 2147483647.;
-                            const double margin = 1e-9 * (b * 2147483647. + 1.);
-                            if (__builtin_expect(dr < 2147483646u && std::abs(p - q) > margin, 1)) mid_left = (q < p);
-                            else mid_left = (double(v_mid) <= forest_random_threshold(lo, hi, dr));
-                        }
-                        bool l0 = (v0 == lo) || (v0 != hi && mid_left);
-                        bool l1 = (v1 == lo) || (v1 != hi && mid_left);
-                        bool l2 = (v2 == lo) || (v2 != hi && mid_left);
-                        const int nl = int(l0) + int(l1) + int(l2);
-                        // Exact 3-element sklearn two-pointer partition in registers:
-                        if (!l0) {
-                            std::swap(u0, u2); std::swap(r0, r2); std::swap(l0, l2);
-                            if (!l0) { std::swap(u0, u1); std::swap(r0, r1); }
-                        } else if (!l1) {
-                            std::swap(u1, u2); std::swap(r1, r2);
-                        }
-                        const double sc = (nl == 1) ? sc1[idx3(u0)] : sc2[idx3(u2)];
-                        if (sc > best_proxy) {
-                            best_proxy = sc;
-                            best_f = f;
-                            best_nl = nl;
-                            best_lo = lo;
-                            best_hi = hi;
-                            best_draw = dr;
-                            best_mid_left = mid_left;
-                        }
-                        --f_i;
-                        std::swap(features[f_i], features[f_j]);
-                    }
-                    std::memcpy(features, constants, sizeof(std::int32_t) * std::size_t(fr.known));
-                    std::memcpy(constants + fr.known, features + fr.known, sizeof(std::int32_t) * std::size_t(n_found));
-
-                    if (best_f < 0) {
-                        emit_leaf(fr.parent, fr.left, fr.depth, 3, impurity, wt, t0);
-                        continue;
-                    }
-                    if (last_feature != best_f) {
-                        const float v0 = r0[best_f], v1 = r1[best_f], v2 = r2[best_f];
-                        bool l0 = (v0 == best_lo) || (v0 != best_hi && best_mid_left);
-                        bool l1 = (v1 == best_lo) || (v1 != best_hi && best_mid_left);
-                        bool l2 = (v2 == best_lo) || (v2 != best_hi && best_mid_left);
-                        if (!l0) {
-                            std::swap(u0, u2); std::swap(l0, l2);
-                            if (!l0) std::swap(u0, u1);
-                        } else if (!l1) {
-                            std::swap(u1, u2);
-                        }
-                    }
-                    sub_ord[0] = u0; sub_ord[1] = u1; sub_ord[2] = u2;
-                    const int nl = best_nl, nr = 3 - nl;
-                    double cl0, wl, sq_left;
-                    if (nl == 1) {
-                        const MiniWY el = l_wy[u0];
-                        cl0 = std::fma(el.w, el.y, 0.);
-                        sq_left = std::fma(el.w * el.y, el.y, 0.);
-                        wl = el.w;
-                    } else {
-                        const MiniWY er = l_wy[u2];
-                        cl0 = std::fma(-er.w, er.y, t0);
-                        wl = wt - er.w;
-                        const MiniWY e0_l = l_wy[u0], e1_l = l_wy[u1];
-                        sq_left = std::fma(e1_l.w * e1_l.y, e1_l.y, std::fma(e0_l.w * e0_l.y, e0_l.y, 0.));
-                    }
-                    const double wr = wt - wl;
-                    double il = 0., ir = 0.;
-                    crit_.mse_children(&cl0, &t0, sq_left, sq, wl, wr, il, ir);
-                    double gain = std::fma(-(wr / wt), ir, impurity);
-                    gain = std::fma(-(wl / wt), il, gain);
-                    gain *= wt / total_w_;
-                    if (gain + eps < p_.min_decrease) {
-                        emit_leaf(fr.parent, fr.left, fr.depth, 3, impurity, wt, t0);
-                        continue;
-                    }
-                    const double best_thr = forest_random_threshold(best_lo, best_hi, best_draw);
-                    const int nid = int(out.nodes.size());
-                    if (fr.parent >= 0)
-                        (fr.left ? out.nodes[std::size_t(fr.parent)].left : out.nodes[std::size_t(fr.parent)].right) = nid;
-                    out.depth = std::max(out.depth, fr.depth);
-                    Node node;
-                    node.samples = 3;
-                    node.impurity = impurity;
-                    node.feature = best_f;
-                    node.threshold = best_thr;
-                    out.nodes.push_back(node);
-                    out.missing_left.push_back((nl > nr) ? 1u : 0u);
-                    if (value_stride == 2u) {
-                        out.counts.push_back(t0);
-                        out.counts.push_back(wt);
-                    } else {
-                        const std::size_t base = out.counts.size();
-                        out.counts.resize(base + value_stride, 0.);
-                        out.counts[base] = t0;
-                        out.counts.back() = wt;
-                    }
-                    const int cdepth = fr.depth + 1;
-                    mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
-                    if (nl == 1) {
-                        const MiniWY el0 = l_wy[u0];
-                        emit_leaf(nid, true, cdepth, 1, il, el0.w, singleton_sum(el0.w, el0.y));
-                    } else {
-                        mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, false, il, wl, sq_left, cl0};
-                    }
-                    continue;
-                }
-
                 // Step 1: Compute [lo[f], hi[f]] for ALL d features in ONE branch-free NEON pass over rtile!
                 alignas(16) float lo_a[MaxD], hi_a[MaxD];
                 {
@@ -11673,9 +11938,9 @@ private:
                 alignas(16) float f_cut[MaxD]{};
                 alignas(16) std::uint32_t f_bits[(MaxD + 23) / 24][MaxD]{};
 
-                while (f_i > n_total && (n_visited < p_.max_features || n_visited <= n_found + n_drawn)) {
+                while (f_i > n_total && (n_visited < max_features_ || n_visited <= n_found + n_drawn)) {
                     ++n_visited;
-                    int f_j = int(rand_int(n_drawn, f_i - n_found));
+                    int f_j = int(rand_below(n_drawn, f_i - n_found));
                     if (f_j < fr.known) {
                         std::swap(features[n_drawn], features[f_j]);
                         ++n_drawn;
@@ -11685,7 +11950,7 @@ private:
                     const int f = features[f_j];
                     const std::size_t fs = std::size_t(f);
                     last_feature = f;
-                    if (ds_.constant[fs] || hi_a[f] <= lo_a[f] + tol) {
+                    if (is_constant_[fs] || hi_a[f] <= lo_a[f] + tol_) {
                         std::swap(features[f_j], features[n_total]);
                         ++n_found; ++n_total;
                         continue;
@@ -11693,7 +11958,7 @@ private:
                     step_f[K] = f;
                     step_lo[K] = double(lo_a[f]);
                     step_hi[K] = double(hi_a[f]);
-                    step_dr[K] = double(forest_draw(seed_));
+                    step_dr[K] = double(next_draw());
                     ++K;
                     --f_i;
                     std::swap(features[f_i], features[f_j]);
@@ -11721,40 +11986,19 @@ private:
                         double thr = (step_hi[k] - step_lo[k]) * step_dr[k] / 2147483647. + step_lo[k];
                         step_thr[k] = (thr == step_hi[k]) ? step_lo[k] : thr;
                     }
-                    for (int t = 0; t < K; ++t) {
-                        const int f = step_f[t];
-                        f_cut[f] = gathered_partition::float_floor(step_thr[t]);
-                        f_bits[t / 24][f] = std::uint32_t(1) << (8 + t % 24);
+                    for (int t = 0; t < K; ++t) f_cut[step_f[t]] = gathered_partition::float_floor(step_thr[t]);
+                    if (m > 16) {
+                        for (int t = 0; t < K; ++t) f_bits[t / 24][step_f[t]] = std::uint32_t(1) << (8 + t % 24);
                     }
                 }
 
-                // Step 3: The first block starts in sub_ord order. Later
-                // blocks keep the permutation left by every preceding draw.
-                auto pack_block = [&](int block) {
-                    const std::uint32_t* f_bit = f_bits[block];
-                    float32x4_t vF[MaxD / 4];
-                    uint32x4_t vB[MaxD / 4];
-                    for (int v = 0; v < n_vec; ++v) {
-                        vF[v] = vld1q_f32(f_cut + (v << 2));
-                        vB[v] = vld1q_u32(f_bit + (v << 2));
-                    }
-                    for (int i = 0; i < m; ++i) {
-                        const auto id = block == 0 ? sub_ord[i] : std::uint8_t(slots[i]);
-                        const float* __restrict ri = rtile + std::size_t(id) * std::size_t(d_pad);
-                        uint32x4_t acc = vandq_u32(vcgtq_f32(vld1q_f32(ri), vF[0]), vB[0]);
-                        for (int v = 1; v < n_vec; ++v) {
-                            acc = vorrq_u32(acc, vandq_u32(vcgtq_f32(vld1q_f32(ri + (v << 2)), vF[v]), vB[v]));
-                        }
-                        const uint32x2_t p = vorr_u32(vget_low_u32(acc), vget_high_u32(acc));
-                        const std::uint32_t mask = vget_lane_u32(p, 0) | vget_lane_u32(p, 1);
-                        slots[i] = std::uint32_t(id) | mask;
-                    }
-                };
-                pack_block(0);
-
-                // Step 4: Evaluate all K features branch-free on contiguous uint32_t slots[] (ZERO float gathers!).
+                // Every candidate is scored on the order its own partition
+                // leaves. wy_at(k) is the sample at position k of that order.
                 double best_proxy = -std::numeric_limits<double>::infinity();
                 int best_step = -1, best_nl = 0;
+                // Sums of the best split so far: a candidate with the same sums
+                // has the same proxy, which does not replace it.
+                double best_sl0 = std::numeric_limits<double>::quiet_NaN(), best_wl = 0.;
                 const double mu0 = t0 / wt;
                 const double base_p = (t0 * t0) / wt;
                 const bool wt_screen_ok = (wt < 1e100) && std::isfinite(base_p);
@@ -11764,44 +12008,39 @@ private:
                     return (g > 1e-100) ? (g / wt) : -1.;
                 };
                 double safe_gain = -1.;
-
-                for (int t = 0; t < K; ++t) {
-                    if constexpr (MaxD > 24) {
-                        if (t && t % 24 == 0) pack_block(t / 24);
-                    }
-                    const int nl = partition_slots_u32(slots, m, 8 + t % 24);
+                auto score = [&](int t, int nl, auto&& wy_at) __attribute__((always_inline)) {
                     const int nr = m - nl;
-                    if (nl >= min_leaf && nr >= min_leaf) {
+                    if (nl >= min_leaf_ && nr >= min_leaf_) {
                         double sl0, wl;
                         if (nl <= nr) {
-                            if (unit) {
+                            if (unit_) {
                                 sl0 = 0.;
-                                for (int k = 0; k < nl; ++k) sl0 += l_wy[slots[k] & 0xFFu].y;
+                                for (int k = 0; k < nl; ++k) sl0 += wy_at(k).y;
                                 wl = double(nl);
                             } else {
                                 sl0 = 0.; wl = 0.;
                                 for (int k = 0; k < nl; ++k) {
-                                    const MiniWY e = l_wy[slots[k] & 0xFFu];
+                                    const MiniWY e = wy_at(k);
                                     sl0 = std::fma(e.w, e.y, sl0);
                                     wl += e.w;
                                 }
                             }
                         } else {
                             sl0 = t0;
-                            if (unit) {
-                                for (int k = m - 1; k >= nl; --k) sl0 = std::fma(-1., l_wy[slots[k] & 0xFFu].y, sl0);
+                            if (unit_) {
+                                for (int k = m - 1; k >= nl; --k) sl0 -= wy_at(k).y;
                                 wl = wt - double(nr);
                             } else {
                                 wl = wt;
                                 for (int k = m - 1; k >= nl; --k) {
-                                    const MiniWY e = l_wy[slots[k] & 0xFFu];
+                                    const MiniWY e = wy_at(k);
                                     sl0 = std::fma(-e.w, e.y, sl0);
                                     wl -= e.w;
                                 }
                             }
                         }
                         const double wr = wt - wl;
-                        if (wl >= mwl && wr >= mwl) {
+                        if (wl >= mwl_ && wr >= mwl_ && !(sl0 == best_sl0 && wl == best_wl)) {
                             if (__builtin_expect(safe_gain > 0., 1)) {
                                 const double d0 = std::fma(-wl, mu0, sl0);
                                 if (__builtin_expect(!(d0 * d0 <= safe_gain * (wl * wr)), 0)) {
@@ -11811,6 +12050,8 @@ private:
                                         best_proxy = sc;
                                         best_step = t;
                                         best_nl = nl;
+                                        best_sl0 = sl0;
+                                        best_wl = wl;
                                         safe_gain = calc_safe_gain(best_proxy);
                                     }
                                 }
@@ -11821,39 +12062,212 @@ private:
                                     best_proxy = sc;
                                     best_step = t;
                                     best_nl = nl;
+                                    best_sl0 = sl0;
+                                    best_wl = wl;
                                     safe_gain = calc_safe_gain(best_proxy);
                                 }
                             }
                         }
                     }
-                }
+                };
 
-                if (best_step < 0) {
-                    emit_leaf(fr.parent, fr.left, fr.depth, m, impurity, wt, t0);
-                    continue;
-                }
+                if (m <= 16) {
+                    // Step 3: which samples each drawn feature sends right, as a
+                    // mask over the node's samples in their order at entry.
+                    alignas(16) std::uint32_t right_of[MaxD];
+                    {
+                        float32x4_t vF[MaxD / 4];
+                        uint32x4_t acc[MaxD / 4];
+                        for (int v = 0; v < n_vec; ++v) {
+                            vF[v] = vld1q_f32(f_cut + (v << 2));
+                            acc[v] = vdupq_n_u32(0u);
+                        }
+                        for (int i = 0; i < m; ++i) {
+                            const float* __restrict ri = rtile + std::size_t(sub_ord[i]) * std::size_t(d_pad);
+                            const uint32x4_t bit = vdupq_n_u32(std::uint32_t(1) << i);
+                            for (int v = 0; v < n_vec; ++v)
+                                acc[v] = vorrq_u32(acc[v], vandq_u32(vcgtq_f32(vld1q_f32(ri + (v << 2)), vF[v]), bit));
+                        }
+                        for (int v = 0; v < n_vec; ++v) vst1q_u32(right_of + (v << 2), acc[v]);
+                    }
+                    std::uint8_t entry_ids[16];
+                    MiniWY entry_wy[16];
+                    for (int i = 0; i < m; ++i) {
+                        entry_ids[i] = sub_ord[i];
+                        entry_wy[i] = l_wy[sub_ord[i]];
+                    }
+                    const unsigned lowm = (1u << m) - 1u;
 
-                const int nl = best_nl, nr = m - nl;
-                if (last_feature != step_f[best_step]) {
-                    const int shift = 8 + best_step % 24;
-                    if constexpr (MaxD > 24) {
-                        if (best_step / 24 != (K - 1) / 24) {
-                            const int f = step_f[best_step];
-                            for (int i = 0; i < m; ++i) {
-                                const auto id = std::uint8_t(slots[i]);
-                                const float value = rtile[std::size_t(id) * d_pad + f];
-                                slots[i] = id | (std::uint32_t(value > f_cut[f]) << shift);
+                    // Step 4: replay the K partitions, then score each candidate
+                    // on the order its partition produced.
+                    alignas(16) std::uint8_t order_after[MaxD][16];
+                    const std::uint8_t* order_of[MaxD];
+                    int nl_of[MaxD];
+                    if (m <= 5) {
+                        // One table step per partition: the order is a state.
+                        const std::uint8_t* __restrict next_m =
+                            small_partition::kTablesTiny.next + small_partition::TablesTiny::kNextOff[m];
+                        const std::uint8_t(*perm_m)[8] =
+                            small_partition::kTablesTiny.perm + small_partition::TablesTiny::kPermOff[m];
+                        unsigned st = 0u;
+                        for (int t = 0; t < K; ++t) {
+                            const unsigned rm = right_of[step_f[t]] & lowm;
+                            nl_of[t] = m - __builtin_popcount(rm);
+                            st = next_m[(st << m) | rm];
+                            order_of[t] = perm_m[st];
+                        }
+                        // The smaller child has one or two samples here. Take both
+                        // terms without branches; a missing second term adds -0.0
+                        // (as a product for the weighted sums), which changes no sum.
+                        for (int t = 0; t < K; ++t) {
+                            const std::uint8_t* __restrict o = order_of[t];
+                            const int nl = nl_of[t], nr = m - nl;
+                            if (nl < min_leaf_ || nr < min_leaf_) continue;
+                            const bool fwd = nl <= nr;
+                            const bool two = (fwd ? nl : nr) == 2;
+                            const MiniWY e0 = entry_wy[fwd ? o[0] : o[m - 1]];
+                            const MiniWY e1 = entry_wy[fwd ? o[1] : o[m - 2]];
+                            double sl0, wl;
+                            if (unit_) {
+                                const double y1 = two ? e1.y : 0.;
+                                sl0 = fwd ? (0. + e0.y) + (two ? y1 : -0.) : (t0 - e0.y) - y1;
+                                wl = fwd ? double(nl) : wt - double(nr);
+                            } else {
+                                const double w0 = fwd ? e0.w : -e0.w;
+                                const double w1 = two ? (fwd ? e1.w : -e1.w) : -0.;
+                                sl0 = std::fma(w1, two ? e1.y : 0., std::fma(w0, e0.y, fwd ? 0. : t0));
+                                wl = ((fwd ? 0. : wt) + w0) + w1;
+                            }
+                            const double wr = wt - wl;
+                            if (!(wl >= mwl_ && wr >= mwl_)) continue;
+                            // Repeats of the best split pass the screen; skip them.
+                            if (sl0 == best_sl0 && wl == best_wl) continue;
+                            if (__builtin_expect(safe_gain > 0., 1)) {
+                                const double d0 = std::fma(-wl, mu0, sl0);
+                                if (__builtin_expect(d0 * d0 <= safe_gain * (wl * wr), 1)) continue;
+                            }
+                            const double sr0 = t0 - sl0;
+                            const double sc = (sl0 * sl0) / wl + (sr0 * sr0) / wr;
+                            if (sc > best_proxy) {
+                                best_proxy = sc;
+                                best_step = t;
+                                best_nl = nl;
+                                best_sl0 = sl0;
+                                best_wl = wl;
+                                safe_gain = calc_safe_gain(best_proxy);
                             }
                         }
+                        if (best_step < 0) {
+                            emit_leaf(fr.parent, fr.left, fr.depth, m, impurity, wt, t0);
+                            continue;
+                        }
+                        if (last_feature != step_f[best_step])
+                            st = next_m[(st << m) | (right_of[step_f[best_step]] & lowm)];
+                        for (int i = 0; i < m; ++i) sub_ord[i] = entry_ids[perm_m[st][i]];
+                    } else {
+                        uint8x16_t ord16;
+                        if (m <= 8) {
+                            const std::uint8_t* __restrict perm_m =
+                                small_partition::kTables8.perm[small_partition::Tables8::base(m)];
+                            uint8x8_t ord8 = vld1_u8(small_partition::kLane);
+                            for (int t = 0; t < K; ++t) {
+                                const unsigned rm = right_of[step_f[t]] & lowm;
+                                nl_of[t] = m - __builtin_popcount(rm);
+                                const unsigned R = small_partition::right8(small_partition::expand8(rm), ord8);
+                                ord8 = small_partition::partition8(ord8, perm_m, R);
+                                vst1_u8(order_after[t], ord8);
+                            }
+                            ord16 = vcombine_u8(ord8, vdup_n_u8(0));
+                        } else {
+                            ord16 = vld1q_u8(small_partition::kLane);
+                            for (int t = 0; t < K; ++t) {
+                                const unsigned rm = right_of[step_f[t]] & lowm;
+                                const int nl = m - __builtin_popcount(rm);
+                                nl_of[t] = nl;
+                                const unsigned R = small_partition::right16(small_partition::expand16(rm), ord16, lowm);
+                                ord16 = small_partition::partition16(ord16, R, m, nl);
+                                vst1q_u8(order_after[t], ord16);
+                            }
+                        }
+                        for (int t = 0; t < K; ++t) {
+                            const std::uint8_t* __restrict o = order_after[t];
+                            score(t, nl_of[t], [&](int k) -> const MiniWY& { return entry_wy[o[k]]; });
+                        }
+
+                        if (best_step < 0) {
+                            emit_leaf(fr.parent, fr.left, fr.depth, m, impurity, wt, t0);
+                            continue;
+                        }
+                        if (last_feature != step_f[best_step]) {
+                            const unsigned rm = right_of[step_f[best_step]] & lowm;
+                            const unsigned R = small_partition::right16(small_partition::expand16(rm), ord16, lowm);
+                            ord16 = small_partition::partition16(ord16, R, m, best_nl);
+                        }
+                        alignas(16) std::uint8_t fin[16];
+                        vst1q_u8(fin, ord16);
+                        for (int i = 0; i < m; ++i) sub_ord[i] = entry_ids[fin[i]];
                     }
-                    partition_slots_u32(slots, m, shift);
+                } else {
+                    // Step 3: The first block starts in sub_ord order. Later
+                    // blocks keep the permutation left by every preceding draw.
+                    auto pack_block = [&](int block) {
+                        const std::uint32_t* f_bit = f_bits[block];
+                        float32x4_t vF[MaxD / 4];
+                        uint32x4_t vB[MaxD / 4];
+                        for (int v = 0; v < n_vec; ++v) {
+                            vF[v] = vld1q_f32(f_cut + (v << 2));
+                            vB[v] = vld1q_u32(f_bit + (v << 2));
+                        }
+                        for (int i = 0; i < m; ++i) {
+                            const auto id = block == 0 ? sub_ord[i] : std::uint8_t(slots[i]);
+                            const float* __restrict ri = rtile + std::size_t(id) * std::size_t(d_pad);
+                            uint32x4_t acc = vandq_u32(vcgtq_f32(vld1q_f32(ri), vF[0]), vB[0]);
+                            for (int v = 1; v < n_vec; ++v) {
+                                acc = vorrq_u32(acc, vandq_u32(vcgtq_f32(vld1q_f32(ri + (v << 2)), vF[v]), vB[v]));
+                            }
+                            const uint32x2_t p = vorr_u32(vget_low_u32(acc), vget_high_u32(acc));
+                            const std::uint32_t mask = vget_lane_u32(p, 0) | vget_lane_u32(p, 1);
+                            slots[i] = std::uint32_t(id) | mask;
+                        }
+                    };
+                    pack_block(0);
+
+                    // Step 4: Evaluate all K features on contiguous uint32_t slots[].
+                    for (int t = 0; t < K; ++t) {
+                        if constexpr (MaxD > 24) {
+                            if (t && t % 24 == 0) pack_block(t / 24);
+                        }
+                        const int nl = partition_slots_u32(slots, m, 8 + t % 24);
+                        score(t, nl, [&](int k) -> const MiniWY& { return l_wy[slots[k] & 0xFFu]; });
+                    }
+
+                    if (best_step < 0) {
+                        emit_leaf(fr.parent, fr.left, fr.depth, m, impurity, wt, t0);
+                        continue;
+                    }
+
+                    if (last_feature != step_f[best_step]) {
+                        const int shift = 8 + best_step % 24;
+                        if constexpr (MaxD > 24) {
+                            if (best_step / 24 != (K - 1) / 24) {
+                                const int f = step_f[best_step];
+                                for (int i = 0; i < m; ++i) {
+                                    const auto id = std::uint8_t(slots[i]);
+                                    const float value = rtile[std::size_t(id) * d_pad + f];
+                                    slots[i] = id | (std::uint32_t(value > f_cut[f]) << shift);
+                                }
+                            }
+                        }
+                        partition_slots_u32(slots, m, shift);
+                    }
+                    for (int i = 0; i < m; ++i) sub_ord[i] = std::uint8_t(slots[i]);
                 }
-                for (int i = 0; i < m; ++i) sub_ord[i] = std::uint8_t(slots[i]);
+                const int nl = best_nl, nr = m - nl;
 
                 // Exact sklearn update_faithful + sum_squares on post-partition sub_ord.
                 double cl0 = 0., wl = 0., sq_left = 0.;
                 if (nl <= nr) {
-                    if (unit) {
+                    if (unit_) {
                         for (int k = 0; k < nl; ++k) {
                             const double yk = l_wy[sub_ord[k]].y;
                             cl0 += yk;
@@ -11871,8 +12285,8 @@ private:
                 } else {
                     cl0 = t0;
                     wl = wt;
-                    if (unit) {
-                        for (int k = m - 1; k >= nl; --k) cl0 = std::fma(-1., l_wy[sub_ord[k]].y, cl0);
+                    if (unit_) {
+                        for (int k = m - 1; k >= nl; --k) cl0 -= l_wy[sub_ord[k]].y;
                         wl -= double(nr);
                         for (int k = 0; k < nl; ++k) {
                             const double yk = l_wy[sub_ord[k]].y;
@@ -11923,7 +12337,7 @@ private:
                 }
 
                 const int cdepth = fr.depth + 1;
-                const bool l_carried = unit && (nl <= nr);
+                const bool l_carried = unit_ && (nl <= nr);
                 mstack[sp++] = {fr.begin + nl, nr, cdepth, nid, n_total, false, false, ir, 0., 0., 0.};
                 if (nl == 1) {
                     const MiniWY el0 = l_wy[sub_ord[0]];
@@ -11932,6 +12346,8 @@ private:
                     mstack[sp++] = {fr.begin, nl, cdepth, nid, n_total, true, l_carried, il, wl, sq_left, cl0};
                 }
             }
+            rs.pos = draw_pos;
+            seed_ = rs.seed_after(seed_);
         };
         if (!any_nz && d <= 64) {
             if (d <= 24) packed_tile(std::integral_constant<int, 24>{});
@@ -12260,7 +12676,7 @@ private:
                     } else {
                         sl0 = t0;
                         if (unit) {
-                            for (int k = m - 1; k >= nl; --k) sl0 = std::fma(-1., l_wy[sub_ord[k]].y, sl0);
+                            for (int k = m - 1; k >= nl; --k) sl0 -= l_wy[sub_ord[k]].y;
                             wl = wt - double(nr);
                         } else {
                             wl = wt;
@@ -12355,7 +12771,7 @@ private:
                 cl0 = t0;
                 wl = wt;
                 if (unit) {
-                    for (int k = m - 1; k >= nl; --k) cl0 = std::fma(-1., l_wy[sub_ord[k]].y, cl0);
+                    for (int k = m - 1; k >= nl; --k) cl0 -= l_wy[sub_ord[k]].y;
                     wl -= double(nr);
                     for (int k = 0; k < nl; ++k) {
                         const double yk = l_wy[sub_ord[k]].y;
@@ -13264,7 +13680,7 @@ private:
             if (last_listed == best_f) {
                 if (nr > 1) {
                     const std::uint8_t first_r = sub_ord[nl];
-                    std::memmove(sub_ord + nl, sub_ord + nl + 1, std::size_t(nr - 1));
+                    gathered_partition::shift_down_one(sub_ord + nl, std::size_t(nr - 1));
                     sub_ord[m - 1] = first_r;
                 }
             } else {
@@ -13307,7 +13723,7 @@ private:
                 cl0 = t0;
                 wl = wt;
                 if (unit) {
-                    for (int k = m - 1; k >= nl; --k) cl0 = std::fma(-1., l_wy[sub_ord[k]].y, cl0);
+                    for (int k = m - 1; k >= nl; --k) cl0 -= l_wy[sub_ord[k]].y;
                     wl -= double(nr);
                     for (int k = 0; k < nl; ++k) {
                         const double yk = l_wy[sub_ord[k]].y;
@@ -15919,7 +16335,7 @@ private:
                             } else {
                                 sl0 = tot0;
                                 wl = wt;
-                                for (int k = m - 1; k >= p; --k) sl0 = std::fma(-1., y[seg[k].pos], sl0);
+                                for (int k = m - 1; k >= p; --k) sl0 -= y[seg[k].pos];
                                 wl -= double(m - p);
                             }
                             pos = p;
@@ -15961,7 +16377,7 @@ private:
                             } else {
                                 sl0 = tot0;
                                 wl = wt;
-                                for (int k = m - 1; k >= p; --k) sl0 = std::fma(-1., y[seg[k].pos], sl0);
+                                for (int k = m - 1; k >= p; --k) sl0 -= y[seg[k].pos];
                                 wl -= double(m - p);
                             }
                             pos = p;

@@ -1,0 +1,358 @@
+{
+  "description": "ExtraTreesRegressor, exact parity, 100 trees, n_jobs=-1, scikit-learn n_jobs=-1. One process per case and build after 45 s idle; within a process mlx-learn and scikit-learn alternate over 5 rounds after a warm-up. 'baseline' is f786066 (codex/tree-regression-speed); 'this_change' is this branch.",
+  "this_change": [
+    {
+      "estimator": "extra-trees",
+      "case": "continuous",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 74.217334,
+        "sk-all": 528.511625,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.178959,
+        "sk-all": 30.134292
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "continuous-wide",
+      "train_shape": [
+        20000,
+        64
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 275.047791,
+        "sk-all": 1515.702708,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.244875,
+        "sk-all": 30.905
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "depth-8",
+      "train_shape": [
+        100000,
+        16
+      ],
+      "max_depth": 8,
+      "n_estimators": 100,
+      "nodes": 50986,
+      "fit_ms": {
+        "mlx": 111.8615,
+        "sk-all": 539.96175,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 1.279125,
+        "sk-all": 16.558
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "max_depth": 10,
+      "n_estimators": 100,
+      "nodes": 202128,
+      "fit_ms": {
+        "mlx": 278.795833,
+        "sk-all": 1383.771167,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 2.222333,
+        "sk-all": 16.757875
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "integer-target",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3822034,
+      "fit_ms": {
+        "mlx": 73.326959,
+        "sk-all": 440.476042,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.021291,
+        "sk-all": 27.775542
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "missing",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 165.408625,
+        "sk-all": 468.048334,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 11.038125,
+        "sk-all": 31.641375
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "multi-output",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 154.335083,
+        "sk-all": 431.5705,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 12.769041,
+        "sk-all": 30.841584
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "diabetes",
+      "train_shape": [
+        342,
+        10
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 67638,
+      "fit_ms": {
+        "mlx": 2.70825,
+        "sk-all": 22.00775,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 0.87925,
+        "sk-all": 12.874542
+      },
+      "trees_identical": true
+    }
+  ],
+  "baseline": [
+    {
+      "estimator": "extra-trees",
+      "case": "continuous",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 95.086541,
+        "sk-all": 496.609625,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.264625,
+        "sk-all": 24.995125
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "continuous-wide",
+      "train_shape": [
+        20000,
+        64
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 359.989875,
+        "sk-all": 1890.264625,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.366625,
+        "sk-all": 26.070125
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "depth-8",
+      "train_shape": [
+        100000,
+        16
+      ],
+      "max_depth": 8,
+      "n_estimators": 100,
+      "nodes": 50986,
+      "fit_ms": {
+        "mlx": 121.53575,
+        "sk-all": 529.319791,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 1.254792,
+        "sk-all": 15.305417
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "quantized",
+      "train_shape": [
+        100000,
+        32
+      ],
+      "max_depth": 10,
+      "n_estimators": 100,
+      "nodes": 202128,
+      "fit_ms": {
+        "mlx": 285.960417,
+        "sk-all": 1407.082833,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 2.26875,
+        "sk-all": 16.245958
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "integer-target",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3822034,
+      "fit_ms": {
+        "mlx": 95.493875,
+        "sk-all": 516.381875,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 10.155375,
+        "sk-all": 30.810542
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "missing",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 171.0065,
+        "sk-all": 475.65675,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 11.747958,
+        "sk-all": 31.238833
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "multi-output",
+      "train_shape": [
+        20000,
+        16
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 3999900,
+      "fit_ms": {
+        "mlx": 158.071334,
+        "sk-all": 424.155667,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 13.029375,
+        "sk-all": 31.650125
+      },
+      "trees_identical": true
+    },
+    {
+      "estimator": "extra-trees",
+      "case": "diabetes",
+      "train_shape": [
+        342,
+        10
+      ],
+      "max_depth": null,
+      "n_estimators": 100,
+      "nodes": 67638,
+      "fit_ms": {
+        "mlx": 2.008375,
+        "sk-all": 21.962083,
+        "sk-1": NaN
+      },
+      "predict_ms": {
+        "mlx": 0.894958,
+        "sk-all": 13.854792
+      },
+      "trees_identical": true
+    }
+  ],
+  "environment": {
+    "python": "3.14.2 (main, Dec  9 2025, 19:29:30) [Clang 21.1.4 ]",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "mlx": "0.32.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "sklearn": "1.9.1",
+    "cpu": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "cores": 16,
+    "device": "mlx 0.32.4 on gpu (128 GiB)",
+    "mlxlearn": "0.1.11"
+  }
+}
