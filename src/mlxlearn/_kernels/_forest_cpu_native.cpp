@@ -586,6 +586,15 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
             ds.kt = outputs;
             ds.max_k = 1;
             ds.target = y.data<const double>();
+            if (ds.exact_parity) {
+                const std::size_t n_tot = std::size_t(n_rows) * std::size_t(outputs);
+                double mx = 0.;
+                for (std::size_t i = 0; i < n_tot; ++i) {
+                    const double a = std::abs(ds.target[i]);
+                    if (!(a <= mx)) mx = a;
+                }
+                ds.y_max_abs = mx;
+            }
         } else {
             const std::int32_t* kp = kbuf.data<const std::int32_t>();
             for (int o = 0; o < outputs; ++o) {
@@ -680,14 +689,12 @@ PyObject* fit_forest_general(PyObject*, PyObject* args) {
                 ds.presort = general::build_presorted(ds, workers, smallest_node);
 
 #if defined(__aarch64__)
-            // Exact sums may use either order. For continuous dense data,
-            // prefer the ordered vector scans and packed small subtrees.
-            // Keep histogram paths for low-cardinality features. For one
-            // tree, repeated targets can invalidate the predicted subtree
-            // sizes and force a second, serial build on the ordered path.
-            if (n_estimators > 1 && ds.exact_parity && ds.order_free && regression && outputs == 1 &&
+            // Exact sums may use either order. For continuous dense RF,
+            // prefer the ordered presort scans. Exact-sum ExtraTrees now has its
+            // own order-free NEON exact-sum kernel (zero candidate partitions!).
+            if (ds.exact_parity && ds.order_free && regression && outputs == 1 &&
                 !legacy_splitter && !ds.any_nan && n_features <= 2. * max_features &&
-                (ds.presort || (ds.random_splitter && n_features <= 64)) &&
+                ds.presort &&
                 std::none_of(ds.n_codes.begin(), ds.n_codes.end(), [](int u) { return u != 0; }))
                 ds.order_free = false;
 #endif
