@@ -99,13 +99,6 @@ class Config:
     diagnostics: bool = True
     exact_parity: bool = True
 
-    def __setstate__(self, state: list[Any]) -> None:
-        # Pickles through 0.1.11 contain the six original slots in field order.
-        if len(state) == 6:
-            state = [*state, True]
-        for config_field, value in zip(fields(self), state, strict=False):
-            object.__setattr__(self, config_field.name, value)
-
     def __post_init__(self) -> None:
         _validate_choice("device", self.device, get_args(Device))
         _validate_choice("fallback_policy", self.fallback_policy, get_args(FallbackPolicy))
@@ -126,6 +119,18 @@ class Config:
             )
         if not isinstance(self.diagnostics, bool):
             raise TypeError(f"diagnostics must be a bool, got {type(self.diagnostics).__name__}")
+
+
+def _restore_config(config: Config, state: list[Any]) -> None:
+    # Pickles through 0.1.11 contain the six original slots in field order.
+    if len(state) == 6:
+        state = [*state, True]
+    for config_field, value in zip(fields(config), state, strict=False):
+        object.__setattr__(config, config_field.name, value)
+
+
+# Python 3.10 generates its own __setstate__ when creating frozen slots.
+Config.__setstate__ = _restore_config
 
 
 def _validate_choice(name: str, value: object, allowed: tuple[Any, ...]) -> None:
