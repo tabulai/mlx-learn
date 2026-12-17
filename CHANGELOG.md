@@ -62,6 +62,13 @@ All notable changes to this project are documented here. The format follows
   faster exact replica of scikit-learn's introsort, and partition samples with
   a closed form of scikit-learn's two-pointer loop that places them from NEON
   comparison masks. The trees are unchanged.
+- Exact-parity `ExtraTreesRegressor` fits keep the order of nodes with at most
+  16 samples in a NEON register and replay scikit-learn's partitions there by
+  table lookup, draw the splitter's random numbers from a stream generated
+  eight lanes at a time, and use 32-bit slots for larger nodes with at most 16
+  features. With 100 trees on 20,000 × 16 continuous data, fits took 22.5% less
+  time on 16 cores of an M4 Max. The trees are unchanged.
+  [Benchmarks](docs/extra-trees-regression-exact-speed-2026-12-16.md)
 
 ## [0.1.11] — 2026-12-14
 
