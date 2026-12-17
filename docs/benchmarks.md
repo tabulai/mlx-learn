@@ -1,5 +1,16 @@
 # Benchmarks
 
+## 0.1.12 regression trees and forests
+
+Decision Tree, Random Forest, and Extra Trees regression share a native CPU
+builder. The release includes faster exact split searches on dense, quantized,
+and sparse data. The final optimization used bit-for-bit checks against
+scikit-learn 1.9.1. [Final benchmarks and parity results](https://github.com/tabulai/mlx-learn/pull/59)
+
+[Paired Apple M4 Max measurements](tree-regression-m4-max-2026-12-16.md)
+cover an earlier revision of the release, including standalone tree prediction
+and comparisons of exact and order-free fitting.
+
 ## 0.1.7 release measurements (2026-11-23)
 
 The full profile compared patched mlxlearn 0.1.7 with stock scikit-learn 1.9.1

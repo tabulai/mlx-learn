@@ -73,8 +73,9 @@ The latest release benchmarks use MLX 0.32.4.
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
 | `ensemble.RandomForestClassifier` | 0.1.11 | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
 | `ensemble.ExtraTreesClassifier` | 0.1.11 | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
-| `ensemble.RandomForestRegressor` | unreleased | exact CART forests with `squared_error`; missing values; sparse input; multi-output targets; CPU training and prediction | other criteria, `max_leaf_nodes`, `monotonic_cst` |
-| `ensemble.ExtraTreesRegressor` | unreleased | randomized splits with `squared_error`, same inputs as the random forest regressor | other criteria, `max_leaf_nodes`, `monotonic_cst` |
+| `tree.DecisionTreeRegressor` | 0.1.12 | native CPU trees with `squared_error`, dense inputs with NaN, finite sparse inputs, and multi-output targets | other criteria, `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.RandomForestRegressor` | 0.1.12 | exact CART forests with `squared_error`; missing values; sparse input; multi-output targets; CPU training and prediction | other criteria, `max_leaf_nodes`, `monotonic_cst` |
+| `ensemble.ExtraTreesRegressor` | 0.1.12 | randomized splits with `squared_error`, same inputs as the random forest regressor | other criteria, `max_leaf_nodes`, `monotonic_cst` |
 
 `radius_neighbors` and `radius_neighbors_graph` are exact for the float32 training
 and query coordinates: a training row is returned iff its exact squared distance is at
@@ -146,6 +147,17 @@ range or has a fractional part. Sparse input, missing feature values, feature
 subsampling, best-first growth with `max_leaf_nodes`, and monotonic constraints
 are unsupported.
 [Apple M5 Ultra measurements](../README.md#decision-tree-classification)
+
+#### Decision tree regression
+
+`mlxlearn.tree.DecisionTreeRegressor` fits squared-error trees on the CPU with
+`splitter="best"` or `"random"`. It accepts dense features with NaN, finite
+SciPy sparse features, sample weights, and single- or multi-output targets.
+It supports cost-complexity pruning, leaf indices, and decision paths. It uses
+the [same exact-parity setting and missing-value partition](#forest-regressors)
+as the forest regressors. Training requires the native CPU extension and
+`device="auto"` or `device="cpu"`. Other criteria, `max_leaf_nodes`, and
+`monotonic_cst` are unsupported.
 
 ### Random forests
 

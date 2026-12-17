@@ -6,8 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.12] — 2026-12-17
+
 ### Added
 
+- `mlxlearn.tree.DecisionTreeRegressor` exposes standalone squared-error
+  trees with native CPU fits and packed prediction. It supports dense input
+  with NaN, finite SciPy sparse input, sample weights, and single- or
+  multi-output targets. [Support matrix](docs/support_matrix.md#decision-tree-regression)
 - `mlxlearn.ensemble.RandomForestRegressor` and
   `mlxlearn.ensemble.ExtraTreesRegressor` train squared-error forests on dense
   input with missing values, SciPy sparse input and single- or multi-output
@@ -55,6 +61,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Decision Tree, Random Forest, and Extra Trees regression fits use faster
+  exact split searches on dense, quantized, and sparse data. The native CPU
+  builder can parallelize split searches within a standalone decision tree.
+  [Performance and parity results](https://github.com/tabulai/mlx-learn/pull/59)
 - The forest classifiers and regressors share one base class for training,
   warm starts, query plans and tree inspection. Classifier results are unchanged.
 - Forest fits that keep scikit-learn's sample order (classifiers with
@@ -1104,7 +1114,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/tabulai/mlx-learn/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/tabulai/mlx-learn/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/tabulai/mlx-learn/compare/v0.1.8...v0.1.9

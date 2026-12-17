@@ -81,8 +81,13 @@ jobs:
           from mlxlearn._kernels import _forest_cpu_native, _forest_metal
           from mlxlearn.cluster import EMeans, KMeans, OMeans
           from mlxlearn.decomposition import PCA
-          from mlxlearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
-          from mlxlearn.tree import DecisionTreeClassifier
+          from mlxlearn.ensemble import (
+              ExtraTreesClassifier, ExtraTreesRegressor, RandomForestClassifier, RandomForestRegressor,
+          )
+          from mlxlearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+          from sklearn.ensemble import ExtraTreesRegressor as StockExtraTreesRegressor
+          from sklearn.ensemble import RandomForestRegressor as StockRandomForestRegressor
+          from sklearn.tree import DecisionTreeRegressor as StockDecisionTreeRegressor
 
           version = re.search(r'^version = "([^"]+)"', pathlib.Path("pyproject.toml").read_text(), re.M).group(1)
           assert mlxlearn.__version__ == importlib.metadata.version("mlx-learn") == version
@@ -127,6 +132,16 @@ jobs:
                   forest = estimator(n_estimators=4, bootstrap=False, random_state=0).fit(pixels, labels)
                   assert mlxlearn.get_last_backend_event().extra["solver"] in ("quantile-native", "random-byte-native")
                   np.testing.assert_array_equal(forest.predict(pixels), labels)
+              targets = np.column_stack((y, X[:, 2] ** 2))
+              for estimator, stock, options in (
+                  (DecisionTreeRegressor, StockDecisionTreeRegressor, {}),
+                  (RandomForestRegressor, StockRandomForestRegressor, {"n_estimators": 4, "n_jobs": 1}),
+                  (ExtraTreesRegressor, StockExtraTreesRegressor, {"n_estimators": 4, "n_jobs": 1}),
+              ):
+                  model = estimator(random_state=0, **options).fit(X, targets)
+                  reference = stock(random_state=0, **options).fit(X, targets)
+                  assert model.execution_backend_ == "cpu"
+                  np.testing.assert_array_equal(model.predict(X), reference.predict(X))
               classifier = sklearn.neighbors.RadiusNeighborsClassifier(radius=0.5).fit(points, [0, 0, 1, 1])
               regressor = sklearn.neighbors.RadiusNeighborsRegressor(radius=0.5).fit(points, [0, 2, 4, 6])
               np.testing.assert_array_equal(classifier.predict(queries), [0, 1])
