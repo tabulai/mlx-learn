@@ -251,11 +251,14 @@ A one-epoch fit gains most from following every split, because its closing
 pass is the whole fit: with the first later split alone (releases 0.1.8 to
 0.1.12) the one-epoch changes were −0.88%, −1.39%, −0.35%, −1.38% and −0.84%
 in the order of the table. All 15 one-epoch fits are lower now, by 0.03–0.31%
-and 0.15% on average; 14 of them made as many moves as before, so that the
-closing is what differs. From two epochs up few rows of the closing pass
-have more than one split to follow: the 18 of 30 fits that made as many
-moves as before changed by 0.001% at most, and the others by up to 0.06% in
-either direction, as repeated fits do.
+and 0.15% on average. Two fits with one seed can end a few hundredths of a
+percent apart, so one such difference measures little; that all fifteen went
+one way does, and their average is what the two closings differ by when both
+are scored on one training run (0.15% at one epoch, lower in all ten runs).
+From two epochs up few rows of the closing pass have more than one split to
+follow: the 18 of 30 fits that made as many moves as before changed by
+0.001% at most, and the others by up to 0.06% in either direction, as
+repeated fits do.
 
 The differences are tenths of a percent. They matter because error falls so
 slowly with more epochs: the mass rule needs 1.4–1.8 epochs to match one epoch

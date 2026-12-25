@@ -479,9 +479,12 @@ With the closing of releases 0.1.8 to 0.1.12, which looked at the first later
 split alone, the one-epoch changes were −0.64%, −0.88%, +0.05%, −0.88% and
 −0.54% in the order of the table, and the cost rule won 55 of the 60
 comparisons. All 15 one-epoch fits are lower now, by 0.10% on average, each
-with as many moves as before. Fits from two epochs up are where they were:
-within 0.01% where the fit made as many moves as before (20 of 30), and
-within 0.02% elsewhere.
+with as many moves as before. Two fits with one seed can end a few
+hundredths of a percent apart, so one such difference measures little; that
+all fifteen went one way does, and their average is what the two closings
+differ by on one training run (the table of closing rules above). Fits from
+two epochs up are where they were: within 0.01% where the fit made as many
+moves as before (20 of 30), and within 0.02% elsewhere.
 
 The one-epoch gain is smaller than in `EMeans` (−0.5% to −1.5%), because
 o-means' mass rule already closes a one-epoch fit with the recency-weighted

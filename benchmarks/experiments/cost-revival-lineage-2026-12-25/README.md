@@ -252,10 +252,10 @@ that followed the first later split alone:
 | Mean | −0.58% → −0.68% | −0.45% → −0.47% | −0.38% → −0.39% | −0.41% → −0.41% |
 
 All 15 one-epoch fits are lower than before, by 0.01–0.23% (0.10% on average), and each made
-as many moves as its earlier record, so the closing is what differs. At 1.5 epochs 13 of 15
-are lower (0.02% on average). From two epochs up the 20 of 30 fits that made as many moves
-as before changed by 0.007% at most; the other 10 moved by up to 0.02% in either direction
-(see [Repeatability](#repeatability)).
+as many moves as its earlier record. The average is the difference of the two rules on one
+trajectory (0.10%, above). At 1.5 epochs 13 of 15 are lower (0.02% on average). From two
+epochs up the 20 of 30 fits that made as many moves as before changed by 0.007% at most; the
+other 10 moved by up to 0.02% in either direction (see [Repeatability](#repeatability)).
 
 BF16 operands (`results/omeans_library_bf16_cost.jsonl`); 17 of 18 seed-level comparisons
 favour the cost rule (the exception is +0.01%), and all 9 one-epoch fits are lower than
@@ -441,7 +441,9 @@ on the mixture of 16,384:
 All timings are from the M5 Ultra while other jobs loaded it (load averages above 100,
 thermal pressure level 2), so they compare the two versions with each other and are not the
 at-rest figures of the guides. The sources before and after the change ran the same commands
-in alternating runs.
+in alternating runs. The M4 Max was not at rest either: other work on the laptop held its
+thermal pressure at level 1, and an attempt to time both versions there with every call
+gated on nominal pressure was stopped during its first run.
 
 Whole fits from resident inputs, `fit_time.py --rounds 7 --settle 0`, three runs per version
 (`results/fit_time_m5_ultra_{omeans,emeans}_{before,after}.jsonl`). Cost rule / mass rule, the
@@ -547,8 +549,13 @@ distinct to seven digits:
   mixtures are lower than before, and the study loops score both rules on the same
   trajectory, where nothing but the closing differs.
 - On the M4 Max, a month apart, 47 of the 60 `OMeans` cost-rule fits and 32 of the 45
-  `EMeans` ones made as many moves as their earlier record. Those are the fits in which the
-  closing alone can differ; the texts above report them apart from the others.
+  `EMeans` ones made as many moves as their earlier record. An equal number of moves does
+  not prove an equal training run; it only sets aside the fits that visibly took another.
+  The texts above report these fits apart from the others.
+- A wider measurement of the same day on the M4 Max, 120 configurations of six fits each
+  (pull request tabulai/mlx-learn#61, not part of this change), found fits apart in about
+  half of the configurations: by up to 0.057% under the cost rule and 0.20% under the mass
+  rule.
 
 ### Tests and checks
 
