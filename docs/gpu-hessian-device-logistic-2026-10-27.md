@@ -27,8 +27,8 @@ unnecessary cancellation on shifted inputs. The native optimizer, sketch,
 compensated scoring and supported intercept refinement execute on the GPU;
 small scalar controls and status cross to the host. The path currently supports
 binary `0/1` targets, finite float32 features, a fitted intercept, positive L2
-regularization, 512–4096 features, and the tested MLX 0.32.x Metal DLPack
-bridge. See the API docstring for the exact supported dtypes and constraints.
+regularization, 512–4096 features, and the tested MLX 0.32.x and 0.33.x Metal
+DLPack bridge. See the API docstring for the exact supported dtypes and constraints.
 An explicit status and `DeviceConvergenceWarning` report unsuccessful fits.
 A NumPy/sklearn import-blocking subprocess tests this interface. The package's
 existing distribution still declares NumPy and scikit-learn as dependencies for

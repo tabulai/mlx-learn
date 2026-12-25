@@ -143,13 +143,27 @@ def test_nonfinite_warm_failure_never_enters_newton_or_passes_certificate(mocked
     assert not result.converged and result.stop_reason == "non-finite-objective"
 
 
-@pytest.mark.parametrize("version", [None, 123, "0.31.0", "0.33.0", "0.32.2rc1"])
+def _skewed_parts(d=2048):
+    """Curvature statistics whose spread of 1000 selects Newton at 2048 features."""
+    diagonal = mx.concatenate((mx.ones((d // 2,)), mx.full((d - d // 2,), 1000.0), mx.ones((1,))))
+    return mx.stack((mx.zeros((1, d + 1)), diagonal[None, :]))
+
+
+@pytest.mark.parametrize("version", [None, 123, "0.31.0", "0.32.2rc1", "0.33.0rc1", "0.34.0"])
 def test_hybrid_does_not_select_unsupported_dlpack_version(monkeypatch, version):
     monkeypatch.setattr(mx, "__version__", version)
     monkeypatch.setattr(_native_cg, "metal_loop", SimpleNamespace(run_cg=object()))
     with mx.stream(mx.cpu):
-        parts = mx.ones((2, 1, 2049))
-        assert not _newton.use_newton_for_curvature(parts, 20_000, 2048, 1.0, 1e-5)
+        assert not _newton.use_newton_for_curvature(_skewed_parts(), 20_000, 2048, 1.0, 1e-5)
+
+
+@pytest.mark.parametrize("version", ["0.32.0", "0.32.5", "0.33.0"])
+def test_hybrid_selects_supported_dlpack_version(monkeypatch, version):
+    """The refused releases above are refused for their version, not their inputs."""
+    monkeypatch.setattr(mx, "__version__", version)
+    monkeypatch.setattr(_native_cg, "metal_loop", SimpleNamespace(run_cg=object()))
+    with mx.stream(mx.cpu):
+        assert _newton.use_newton_for_curvature(_skewed_parts(), 20_000, 2048, 1.0, 1e-5)
 
 
 @pytest.mark.parametrize(

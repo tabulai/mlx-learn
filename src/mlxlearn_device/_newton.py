@@ -37,7 +37,7 @@ def use_newton_for_curvature(parts, n, d, denominator, l2):
     if (parts is None or n < 4096 or not 512 <= d <= 4096
         or not math.isfinite(l2) or l2 < _MIN_RESOLVED_REGULARIZATION
         or not _workspace_supported(n, d)
-        or not isinstance(version, str) or re.fullmatch(r"0\.32\.(?:0|[1-9]\d{0,2})", version) is None
+        or not isinstance(version, str) or re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is None
         or metal_loop is None or not hasattr(metal_loop, "run_cg")):
         return False
     diagonal = mx.sum(parts[1, :, :d], axis=0) / denominator + l2

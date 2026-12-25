@@ -888,8 +888,8 @@ python -m benchmarks.logistic_wide \
 The [previous wide comparison](docs/wide-logistic-benchmarks.md) records the matrix
 kernel changes and the pre-existing 4,096-feature objective-parity limitation.
 The development version also includes an optional native Metal command loop for
-prepared wide binary fits on MLX 0.32.x. It retains input buffers through GPU
-completion and falls back to the established solver when unavailable. See the
+prepared wide binary fits on MLX 0.32.x and 0.33.x. It retains input buffers
+through GPU completion and falls back to the established solver when unavailable. See the
 [native loop results](docs/native-loop-optimization-2026-10-26.md) for warm and
 first-fit timings, numerical checks, supported inputs, and limitations.
 The [preceding native comparison](docs/native-logistic-benchmarks.md) records the

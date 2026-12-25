@@ -202,10 +202,11 @@ def fit_logistic(
 
     Parameters are binary 0/1 targets, finite nonnegative weights, and a fitted
     intercept. The current native path requires nonempty float32 ``X`` with
-    512–4096 features and MLX 0.32.x on Apple silicon. ``sketch_size=0`` disables
-    the GPU Hessian-sketch warm start. The default four sketch directions stay
-    in the centered feature row space in exact arithmetic. Positive L2
-    regularization is required; a single-class target is rejected.
+    512–4096 features and MLX 0.32.x or 0.33.x on Apple silicon.
+    ``sketch_size=0`` disables the GPU Hessian-sketch warm start. The default
+    four sketch directions stay in the centered feature row space in exact
+    arithmetic. Positive L2 regularization is required; a single-class target
+    is rejected.
 
     A tightened internal gradient tolerance and the native loss-progress check
     reduce early stopping. The final compensated GPU check uses the original
@@ -244,8 +245,8 @@ def fit_logistic(
     if not isinstance(sketch_size, int) or isinstance(sketch_size, bool) or not 0 <= sketch_size <= 10:
         raise ValueError("sketch_size must be an integer between 0 and 10")
     version = getattr(mx, "__version__", "")
-    if not isinstance(version, str) or re.fullmatch(r"0\.32\.(?:0|[1-9]\d{0,2})", version) is None:
-        raise RuntimeError("The native device bridge currently supports MLX 0.32.x only")
+    if not isinstance(version, str) or re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is None:
+        raise RuntimeError("The native device bridge currently supports MLX 0.32.x and 0.33.x only")
     if metal_loop is None:
         raise RuntimeError("The native Apple Metal extension is unavailable")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:

@@ -33,12 +33,16 @@ DLPack format is unavailable. Currently the command loop is limited to prepared
 binary intercept fits with 512–4,096 features, history size 10 and a search budget
 of at least eight. Normal estimator preparation supplies such inputs for matrices
 with at least 4,194,304 elements. The command-loop path is enabled only for stable
-MLX 0.32.x releases: MLX 0.29–0.31 can report a Metal device while exporting a
-host pointer, so those versions and unknown, prerelease or later versions use the
+MLX 0.32.x and 0.33.x releases: MLX 0.29–0.31 can report a Metal device while
+exporting a host pointer, so those versions and unknown, prerelease or later versions use the
 existing solver. This is a conservative format gate, not a change to the package's
 MLX dependency range. The distinction is visible in the
 [MLX 0.31 DLPack export](https://github.com/ml-explore/mlx/blob/v0.31.0/python/src/convert.cpp#L103-L160)
 and [MLX 0.32 export](https://github.com/ml-explore/mlx/blob/v0.32.2/python/src/convert.cpp#L327-L349).
+MLX 0.33.x was admitted on 2026-12-25: its
+[export](https://github.com/ml-explore/mlx/blob/v0.33.0/python/src/convert.cpp#L336-L382)
+is the 0.32.5 function unchanged, and a test now checks on every admitted release
+that the capsule holds a Metal buffer.
 
 Each submission registers the six exported DLPack capsules **and** the six source
 MLX arrays. The module-instance registry publishes a strong reference to the command
