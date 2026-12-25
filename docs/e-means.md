@@ -322,7 +322,8 @@ take 6–11% longer at one epoch and 1–6% longer at two.
   plain Metal and are not gated by device. On an M1 Ultra with MLX 0.32.4 the
   tests pass. With MLX 0.29.0 and 0.31.1 the float32 and float16 tests pass
   (run on the M4 Max); native BF16 assignment needs MLX 0.32, with either
-  revival rule. Fits were not timed on M1-generation GPUs.
+  revival rule. With MLX 0.33.0 the tests pass on the M4 Max; nothing was
+  timed with it. Fits were not timed on M1-generation GPUs.
 - The gains above are for dense embeddings at 16,384 to 65,536 centroids.
   The reference's reviewers report much larger gains on heavy-tailed tabular
   data, where the mass rule fails; that was not measured here.

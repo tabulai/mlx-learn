@@ -571,6 +571,11 @@ distinct to seven digits:
   0.32.4. The whole suite on the M4 Max: 7,227 passed, 13 skipped. With MLX 0.29.0 and 0.31.1
   (Python 3.10, M4 Max) the tests that fail are the BF16 ones that fail at the parent
   commit, 28 and 9, and two BF16 cases of a new test: native BF16 assignment needs MLX 0.32.
+  With MLX 0.33.0 the six e-means and o-means test files pass on the M4 Max: 559 tests,
+  each file with the count it has on MLX 0.32.4 in an environment that is otherwise the
+  same (`results/tests_m4_max_mlx_0_33_0.log`). That was run by hand, because CI's test
+  jobs stopped before these files on MLX 0.33.0 when this was written. The first run on a
+  new MLX release compiles every kernel again, which is the 27 s against 4 s in that log.
 - **Mutations.** 27 mutations of the new source (the walk's time boundary, tie rule, list
   reset and restart, the order and offsets of the split table, the read-back, the stale and
   expired-split rules, the centroid values the walk compares with) are all caught by the
@@ -589,6 +594,11 @@ distinct to seven digits:
 - **The study loop.** `closing_study.py --check-library` reproduces `OMeans(revival="cost").fit`
   (see above), and its host walk agrees with the kernel but for rows a rounding apart.
 - **Exactness.** `exactness.py` (`results/omeans_exactness_m4_max.log`): with over a million
-  closing rows on one centroid every closing mean is within 7·10⁻⁵ of the float64 mean of
+  closing rows on one centroid every closing mean is within 10⁻⁴ of the float64 mean of
   its rows at coordinates near 100; a centroid that keeps one row of ten thousand it was
-  counted with is off by up to 0.4, and one of a hundred by 0.005.
+  counted with is off by up to 0.4, and one of a hundred by 0.005. Fits do not repeat
+  bit for bit, and the largest error of the first kind went from 2·10⁻⁵ to 7·10⁻⁵ over
+  five runs of the two fits, three on MLX 0.32.4 and two on MLX 0.33.0
+  (`results/omeans_exactness_m4_max_mlx_0_33_0.log`,
+  `results/omeans_exactness_m4_max_repeats.log`); the runs on 0.33.0 lie inside the range
+  of those on 0.32.4.

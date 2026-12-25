@@ -541,8 +541,9 @@ the cost rule is worth 1.1 epochs with the mass rule and costs 17–18% more.
     0.3–3.3% lower on every seed.
 - **Corrected sums.** The closing corrects the float32 sums built during
   training where `EMeans` forms them again. With over a million closing rows
-  on one centroid, every closing mean was within 7·10⁻⁵ of the float64 mean
-  of its rows at coordinates near 100. A centroid that ends with a small
+  on one centroid, every closing mean was within 10⁻⁴ of the float64 mean
+  of its rows at coordinates near 100 (2·10⁻⁵ to 7·10⁻⁵ over five runs, on
+  MLX 0.32.4 and 0.33.0). A centroid that ends with a small
   share of the rows it was counted with keeps the rounding of the sums they
   were part of: one row kept of ten thousand with unit spread around 100, and
   its mean was off by up to 0.4; one in a hundred kept, by 0.005.
@@ -552,7 +553,8 @@ the cost rule is worth 1.1 epochs with the mass rule and costs 17–18% more.
   embeddings at 16,384 and 65,536 centroids and on synthetic mixtures. On an
   M1 Ultra with MLX 0.32.4 the tests pass; fits were not timed there. With
   MLX 0.29.0 and 0.31.1, where the search uses the scalar scan, the float32
-  tests pass (run on the M4 Max).
+  tests pass (run on the M4 Max). With MLX 0.33.0 the tests pass on the
+  M4 Max; nothing was timed with it.
 
 Scripts and raw results are in the
 [experiment folder](../benchmarks/experiments/omeans-cost-revival-2026-11-24/README.md),
