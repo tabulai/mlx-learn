@@ -16,7 +16,7 @@ from collections import defaultdict
 
 import numpy as np
 
-RULES = ["ema", "none", "post", "mover", "twin", "handover", "searchtwin", "handover+32",
+RULES = ["ema", "none", "post", "mover", "twin", "handover", "searchtwin", "lineage", "handover+32",
          "none/ema-touched", "fresh"]
 
 
@@ -31,17 +31,19 @@ def main(path):
         if r["mode"] != "cost" or reference is None:
             continue
         for rule in RULES:
-            table[(r["epochs"], r["dataset"])][rule].append(
-                100 * (r["rules"][rule]["test_mse"] / reference - 1))
-    print(f"{'dataset':30s} {'epochs':>6s} " + " ".join(f"{rule:>16s}" for rule in RULES))
+            if rule in r["rules"]:  # records from before a rule was added do not have it
+                table[(r["epochs"], r["dataset"])][rule].append(
+                    100 * (r["rules"][rule]["test_mse"] / reference - 1))
+    rules = [rule for rule in RULES if all(rule in values for values in table.values())]
+    print(f"{'dataset':30s} {'epochs':>6s} " + " ".join(f"{rule:>16s}" for rule in rules))
     overall = defaultdict(list)
     for (epochs, dataset), values in sorted(table.items()):
-        print(f"{dataset:30s} {epochs:6g} " + " ".join(f"{np.mean(values[rule]):+16.2f}" for rule in RULES))
-        for rule in RULES:
+        print(f"{dataset:30s} {epochs:6g} " + " ".join(f"{np.mean(values[rule]):+16.2f}" for rule in rules))
+        for rule in rules:
             overall[(epochs, rule)].append(np.mean(values[rule]))
     for epochs in sorted({e for e, _ in overall}):
         print(f"{'mean over datasets':30s} {epochs:6g} "
-              + " ".join(f"{np.mean(overall[(epochs, rule)]):+16.2f}" for rule in RULES))
+              + " ".join(f"{np.mean(overall[(epochs, rule)]):+16.2f}" for rule in rules))
 
 
 if __name__ == "__main__":

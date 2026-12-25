@@ -29,7 +29,7 @@ import mlx.core as mx
 from mlxlearn_device._binary32 import matmul
 from mlxlearn_device._neighbors_fused import select_topk
 
-from .e_means import assign, batch_stats, gather_bf16
+from .e_means import LINEAGE_WALK, _check_splits, assign, batch_stats, gather_bf16
 from .e_means_bf16 import prepare_centers
 
 _UINT32_MAX = 2**32 - 1
@@ -83,43 +83,33 @@ def _kernel(name):
             """)
     if name == "reroute":
         # One SIMD group per closing row, read in place through its position.
-        # A row with a twin takes the nearer of its centroid and the twin, the
-        # distances formed as e-means' ``twin_route`` forms them. A row whose
-        # final centroid is not the one it was counted under moves: its
-        # weighted offset from the final centroid is added to that centroid's
-        # entry, and its weighted offset from the counted centroid is taken
-        # from that one's. Offsets from the centroids are sums of small terms
-        # of either sign, which one float32 accumulator per coordinate keeps
-        # well however many rows move; sums of the coordinates themselves, or
-        # of the weights, would not be. Every other row costs its labels.
+        # The row walks the later splits of its centroid as e-means'
+        # ``lineage_route`` does. A row whose final centroid is not the one it
+        # was counted under moves: its weighted offset from the final centroid
+        # is added to that centroid's entry, and its weighted offset from the
+        # counted centroid is taken from that one's. Offsets from the
+        # centroids are sums of small terms of either sign, which one float32
+        # accumulator per coordinate keeps well however many rows move; sums
+        # of the coordinates themselves, or of the weights, would not be. A
+        # row that follows no split and stays where it was counted costs its
+        # labels and two entries of the table, and is not read.
         # Every output of an atomic kernel is atomic, so the labels use atomic
         # stores.
         return mx.fast.metal_kernel(
             name="omeans_reroute",
-            input_names=["data", "order", "counted", "labels", "twins", "weights", "centers", "shape"],
+            input_names=["data", "order", "counted", "labels", "since", "weights", "offsets", "times",
+                         "children", "centers", "shape"],
             output_names=["moved", "routed"], atomic_outputs=True, source=r"""
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= uint(shape[0])) return;
             const uint before = uint(counted[row]);
-            const uint own = uint(labels[row]);
-            const int twin = int(twins[row]);
             const ulong base = ulong(order[row]) * D;
-            uint winner = own;
-            if (twin >= 0) {
-                const uint other = uint(twin);
-                float near = 0, far = 0;
-                for (uint f = lane; f < D; f += 32) {
-                    const float value = HALF ? float(bfloat16_t(data[base + f])) : float(data[base + f]);
-                    const float a = value - centers[own * D + f];
-                    const float b = value - centers[other * D + f];
-                    near += a * a;
-                    far += b * b;
-                }
-                near = metal::simd_sum(near);
-                far = metal::simd_sum(far);
-                if (far < near || (far == near && other < own)) winner = other;
-            }
+            uint own = uint(labels[row]);
+            int after = int(since[row]);
+            """ + LINEAGE_WALK.replace(
+                "VALUE", "HALF ? float(bfloat16_t(data[base + f])) : float(data[base + f])") + r"""
+            const uint winner = own;
             if (lane == 0) atomic_store_explicit(&routed[row], winner, memory_order_relaxed);
             if (winner == before) return;
             const float weight = WEIGHTED ? weights[row] : 1.0f;
@@ -849,17 +839,18 @@ _REROUTE_ROWS = 2**25
 UNCOUNTED = 2**32 - 1
 
 
-def reroute_stats(data, order, counted, labels, twins, centers, weights=None, *, half=False):
+def reroute_stats(data, order, counted, labels, since, splits, centers, weights=None, *, half=False):
     """Route closing rows to their final centroids and move those that changed centroid.
 
     ``data[order]`` are the closing rows in the order of assignment.
     ``counted`` holds the centroid whose closing sums each row is part of, or
     ``UNCOUNTED`` for a row that is part of none, and ``labels`` the centroid
-    that holds it now. A row with a non-negative entry in ``twins`` first
-    takes the nearer of ``labels`` and that twin, as
-    :func:`mlxlearn._kernels.e_means.twin_route` decides it. With ``half`` the
+    that holds it now. From there a row follows the splits of its centroid
+    that are later than its entry of ``since``, as
+    :func:`mlxlearn._kernels.e_means.lineage_route` decides them from
+    ``splits``, against the float32 ``centers``. With ``half`` the
     coordinates are those of the BF16 batch the row was trained in. Rows that
-    stay where they were counted are not read.
+    follow no split and stay where they were counted are not read.
 
     Returns ``moved`` and the final uint32 labels. For every row whose final
     centroid differs from ``counted``, ``moved`` (float32, ``(k, d)``) gains
@@ -876,11 +867,12 @@ def reroute_stats(data, order, counted, labels, twins, centers, weights=None, *,
     if data.dtype != mx.float32 or centers.dtype != mx.float32 or centers.shape != (k, d):
         raise ValueError("data and centers must be float32 matrices with the same number of columns")
     if order.dtype not in (mx.int32, mx.uint32) or counted.dtype != mx.uint32 or labels.dtype != mx.uint32 \
-            or twins.dtype != mx.int32:
-        raise ValueError("order must be a 32-bit integer vector, counted and labels uint32 and twins int32")
-    if counted.shape != (rows,) or labels.shape != (rows,) or twins.shape != (rows,) \
+            or since.dtype != mx.int32:
+        raise ValueError("order must be a 32-bit integer vector, counted and labels uint32 and since int32")
+    if counted.shape != (rows,) or labels.shape != (rows,) or since.shape != (rows,) \
             or (weights is not None and (weights.shape != (rows,) or weights.dtype != mx.float32)):
-        raise ValueError("counted, labels, twins and float32 weights must have one entry per closing row")
+        raise ValueError("counted, labels, since and float32 weights must have one entry per closing row")
+    _check_splits(splits, k)
     if k * max(d, 32) > 2**32 - 1:
         raise ValueError("centroid matrix exceeds Metal kernel indexing capacity")
     moved = mx.zeros((k, d), mx.float32)
@@ -891,8 +883,9 @@ def reroute_stats(data, order, counted, labels, twins, centers, weights=None, *,
         part = slice(start, min(start + _REROUTE_ROWS, rows))
         size = part.stop - part.start
         part_moved, part_routed = kernel(
-            inputs=[data, order[part], counted[part], labels[part], twins[part],
-                    mx.zeros((1,), mx.float32) if weights is None else weights[part], centers, _shape(size)],
+            inputs=[data, order[part], counted[part], labels[part], since[part],
+                    mx.zeros((1,), mx.float32) if weights is None else weights[part], *splits, centers,
+                    _shape(size)],
             template=[("D", d), ("HALF", bool(half)), ("WEIGHTED", weights is not None)],
             grid=(size * 32, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(k, d), (size,)],

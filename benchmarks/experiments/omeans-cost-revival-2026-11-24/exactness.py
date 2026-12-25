@@ -25,7 +25,7 @@ import math
 import mlx.core as mx
 import numpy as np
 
-from mlxlearn._kernels.e_means import batch_stats
+from mlxlearn._kernels.e_means import batch_stats, split_table
 from mlxlearn._kernels.o_means import histogram, reroute_stats
 from mlxlearn.cluster import EMeans, OMeans
 from mlxlearn.cluster._e_means import epoch_seed
@@ -89,9 +89,10 @@ def leaving():
                 part_sums, part_counts = batch_stats(mx.array(x[start:start + batch]),
                                                      mx.array(counted[start:start + batch]), 2)
                 sums, weights = sums + float(weight[start]) * part_sums, weights + float(weight[start]) * part_counts
+            # No split to follow: the rows are moved between the sums as they stand.
             moved, routed = reroute_stats(mx.array(x), mx.arange(rows).astype(mx.int32), mx.array(counted),
-                                          mx.array(final), mx.full((rows,), -1, mx.int32), mx.array(centers),
-                                          mx.array(weight))
+                                          mx.array(final), mx.full((rows,), rows, mx.int32),
+                                          split_table(2, [], [], []), mx.array(centers), mx.array(weight))
             held = mx.zeros((2,), mx.float32)
             for start in range(0, rows, batch):
                 held = held + float(weight[start]) * histogram(routed[start:start + batch], 2).astype(mx.float32)

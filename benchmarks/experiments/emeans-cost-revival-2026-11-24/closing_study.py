@@ -21,7 +21,12 @@ centroid without rows keeps its EMA position):
   twin      only the twin step: a donor's rows from before a split go to the
             nearer of the split's two centroids; stale rows are dropped
   handover  ``second`` and the twin step (upstream's default)
-  searchtwin ``search`` and the twin step (what ``EMeans`` implements)
+  searchtwin ``search`` and the twin step (what ``EMeans`` implemented first)
+  lineage   ``search``, and a donor's rows from before a split follow every
+            later split in turn: at each one they go to the nearer of the two
+            centroids and then follow the later splits of the one they went
+            to; a split whose other half moved again is passed over (what
+            ``EMeans`` implements)
   fresh     every closing-pass row is assigned again to the final EMA
             centroids (one more assignment pass: the reference)
 
@@ -51,7 +56,7 @@ from mlxlearn.cluster._e_means import revive  # noqa: E402
 from mlxlearn.cluster._recipe import resolve_recipe, scheduled_alpha  # noqa: E402
 
 CHUNK = 65536
-SHOWN = ("ema", "post", "mover", "twin", "handover", "searchtwin", "fresh", "none+8", "mover+8",
+SHOWN = ("ema", "post", "mover", "twin", "handover", "searchtwin", "lineage", "fresh", "none+8", "mover+8",
          "twin+8", "handover+8", "none/ema-moved", "none/ema-touched", "twin/ema-moved")
 
 
@@ -233,6 +238,37 @@ def fit(x, k, epochs, seed, mode):
                                      other, own)
             return result, len(index)
 
+        def lineage_rule(result):
+            """Every later split in turn, the nearer half each time; returns the labels and the rounds."""
+            if not events:
+                return result, 0
+            target = np.concatenate([[0]] + [t for t, _, _ in events]).astype(np.int64)
+            source = np.concatenate([[k]] + [s for _, s, _ in events]).astype(np.int64)
+            born = np.concatenate([[0]] + [np.full(len(t), b) for t, _, b in events]).astype(np.int64)
+            span = rows + 1
+            by = np.argsort(source * span + born, kind="stable")
+            target, source, born = target[by], source[by], born[by]
+            key = source * span + born
+            result, rounds = result.copy(), 0
+            # A row follows the splits after its assignment; a stale row follows none.
+            since = np.where(stale, span, rank)
+            while True:
+                position = np.minimum(np.searchsorted(key, result * span + since, side="right"), len(key) - 1)
+                follows = (since < span) & (source[position] == result) & (born[position] > since)
+                if not follows.any():
+                    return result, rounds
+                child = target[position]
+                index = np.flatnonzero(follows & (moved_at[child] == born[position]))
+                own, other = result[index], child[index]
+                points = x[order_last[index]].astype(np.float64)
+                near_own = np.square(points - ema[own]).sum(axis=1)
+                near_other = np.square(points - ema[other]).sum(axis=1)
+                result[index] = np.where((near_other < near_own) | ((near_other == near_own) & (other < own)),
+                                         other, own)
+                # The next round looks at the splits after this one, of whichever half the row took.
+                since = np.where(follows, born[position], span)
+                rounds += 1
+
         stats["second"] = rebuild(stale_rule("second"))
         stats["search"] = rebuild(stale_rule("search"))
         twin_labels, twins = twin_rule(labels.copy())
@@ -240,6 +276,8 @@ def fit(x, k, epochs, seed, mode):
         stats["twin"] = rebuild(twin_labels, keep=~stale)
         stats["handover"] = rebuild(twin_rule(stale_rule("second"))[0])
         stats["searchtwin"] = rebuild(twin_rule(stale_rule("search"))[0])
+        lineage_labels, detail["lineage_rounds"] = lineage_rule(stale_rule("search"))
+        stats["lineage"] = rebuild(lineage_labels)
     stats["fresh"] = rebuild(search(rank))
     for name, pair in stats.items():
         out[name] = close(*pair)

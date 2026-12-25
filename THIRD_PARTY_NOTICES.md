@@ -283,7 +283,8 @@ reference's idea of sorting out the last pass (the rows of a moved centroid
 are handed on, and a split centroid's earlier rows go to the nearer half).
 No upstream source was copied. The Metal kernels, the selection on the GPU,
 the clipping of splits and the closing step, which assigns the rows of moved
-centroids again, were written for mlxlearn; a test oracle restates the
+centroids again and lets a split centroid's earlier rows follow every later
+split in turn, were written for mlxlearn; a test oracle restates the
 reference's selection rule in NumPy. `OMeans(revival="cost")` takes each row's
 removal margin among the centroids its two-level search compared it with, as
 the reference's IVF training takes it within the probed lists (pull requests

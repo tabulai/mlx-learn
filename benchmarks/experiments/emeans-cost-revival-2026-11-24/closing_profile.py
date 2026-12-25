@@ -26,11 +26,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assess  # noqa: E402
 
 import mlxlearn.cluster._e_means as module  # noqa: E402
-from mlxlearn._kernels.e_means import batch_stats, gather_bf16, twin_route  # noqa: E402
+from mlxlearn._kernels.e_means import batch_stats, gather_bf16, lineage_route  # noqa: E402
 from mlxlearn.cluster import EMeans  # noqa: E402
 
-PARTS = ("labels and mask", "stale rows assigned again", "twins routed, sums rebuilt")
+PARTS = ("labels, mask and splits", "stale rows assigned again", "rows routed, sums rebuilt")
 measured = {}
+
+
+def following(labels, since, splits, k):
+    """Rows that have a later split of their centroid to follow."""
+    offsets, times = np.array(splits.offsets).astype(np.int64), np.array(splits.times)
+    last = np.where(offsets[1:k + 1] > offsets[:k], times[np.maximum(offsets[1:k + 1] - 1, 0)], -1)
+    return int((np.array(since) < last[np.array(labels)]).sum())
 
 
 def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
@@ -45,16 +52,17 @@ def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
 
     k, batch_size = int(self.n_clusters), self.recipe_["batch_size"]
     rows = log.done
-    labels, stale, twins = log.finish()
+    labels, stale, since, splits = log.finish()
     readout = module._normalize(centers) if self.spherical else centers
 
     def gather(batch_order):
         return gather_bf16(data, batch_order) if self.precision == "bfloat16" else data[batch_order]
 
     positions = np.flatnonzero(np.asarray(stale))
-    mx.eval(labels, twins)
+    mx.eval(labels, since, *splits)
     lap(PARTS[0])
-    measured.update(rows=rows, stale=int(positions.size), twins=int(mx.sum(twins >= 0).item()), calls=0)
+    measured.update(rows=rows, stale=int(positions.size), following=following(labels, since, splits, k),
+                    splits=int(np.array(splits.offsets)[k]), calls=0)
     clock[-1] = time.perf_counter()
     if positions.size:
         found, start = [], 0
@@ -72,7 +80,7 @@ def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
     for start in range(0, rows, batch_size):
         stop = min(start + batch_size, rows)
         batch = gather(order[start:stop])
-        final = twin_route(batch, labels[start:stop], twins[start:stop], readout)
+        final = lineage_route(batch, labels[start:stop], since[start:stop], splits, readout)
         batch_sums, batch_counts = batch_stats(batch, final, k)
         sums, counts = sums + batch_sums, counts + batch_counts
         mx.async_eval(sums, counts, final)
@@ -121,7 +129,8 @@ def main():
                           f"closing {1e3 * closing:.1f} ms ({closing / seconds['cost']:.1%} of the fit): "
                           + ", ".join(f"{part} {1e3 * measured[part]:.1f} ms" for part in PARTS)
                           + f"; {measured['stale'] / measured['rows']:.2%} of rows stale ({measured['calls']} calls), "
-                          f"{measured['twins'] / measured['rows']:.1%} with a twin", flush=True)
+                          f"{measured['following'] / measured['rows']:.1%} follow a split "
+                          f"({measured['splits']} splits listed)", flush=True)
 
 
 if __name__ == "__main__":
