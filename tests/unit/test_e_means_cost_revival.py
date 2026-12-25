@@ -388,42 +388,211 @@ def test_split_stays_inside_the_coordinate_range_and_separates_represented_copie
     assert (represented[target, 0] != represented[source, 0]).all()
 
 
+def _follow_splits(point, label, rank, splits, moved_at, centers, *, margin=0.0):
+    """Walk one closing row down the later splits of its centroid, in float64.
+
+    ``splits`` lists ``(time, {donor: child})`` of the revival checks in time
+    order and ``moved_at`` the time each centroid last moved. At every later
+    split of the centroid the row is at, it goes to the nearer of that
+    centroid and the one that took the other half, the lower index at equal
+    distance, and then looks at the splits after that one. A split whose
+    other half moved again is passed over. Returns the final centroid, the
+    centroids the row was compared with in turn, and whether every comparison
+    was decided by more than ``margin`` times the larger distance, or between
+    centroids at one position.
+    """
+    own, after, met, decided = int(label), rank, [], True
+    while True:
+        later = [(time, halves[own]) for time, halves in splits
+                 if time > after and own in halves and moved_at[halves[own]] == time]
+        if not later:
+            return own, met, decided
+        after, other = later[0]
+        met.append(other)
+        near, far = ((point - centers[own]) ** 2).sum(), ((point - centers[other]) ** 2).sum()
+        decided &= abs(far - near) > margin * max(near, far, 1e-30) or bool((centers[own] == centers[other]).all())
+        if far < near or (far == near and other < own):
+            own = other
+
+
+def _random_splits(rng, k, times):
+    """Revival checks at ``times``: ``(time, {donor: child})`` with disjoint donors and children, and ``moved_at``."""
+    splits, moved_at = [], np.full(k, -1)
+    for time in times:
+        chosen = rng.permutation(k)[:2 * int(rng.integers(0, k // 2 + 1))]
+        donors, children = chosen[:len(chosen) // 2], chosen[len(chosen) // 2:]
+        splits.append((int(time), dict(zip(donors.tolist(), children.tolist(), strict=True))))
+        moved_at[children] = time
+    return splits, moved_at
+
+
+def _split_table(k, splits, moved_at):
+    """The kernels' table of the splits whose other half has not moved since."""
+    from mlxlearn._kernels.e_means import split_table
+
+    kept = [(donor, child, time) for time, halves in splits for donor, child in halves.items()
+            if moved_at[child] == time]
+    return split_table(k, *(np.array([entry[index] for entry in kept], np.int64) for index in range(3)))
+
+
 @pytest.mark.gpu
-@pytest.mark.parametrize("n,k,d", [(1, 2, 1), (33, 5, 31), (259, 17, 96), (70, 9, 200)])
+@pytest.mark.parametrize("n,k,d,checks", [(1, 2, 1, 1), (33, 5, 31, 3), (259, 17, 96, 7), (70, 9, 200, 12),
+                                          (900, 24, 33, 20)])
 @pytest.mark.parametrize("precision", ["float32", "bfloat16", "float16"])
-def test_twin_route_keeps_the_nearer_of_a_centroid_and_its_twin(metal, n, k, d, precision):
-    from mlxlearn._kernels.e_means import twin_route
+def test_lineage_route_follows_every_later_split_to_the_nearer_half(metal, n, k, d, checks, precision):
+    from mlxlearn._kernels.e_means import lineage_route
 
     rng = np.random.default_rng(n + k + d)
     rows = rng.normal(size=(n, d)).astype(np.float32)
     centers = rng.normal(size=(k, d)).astype(np.float32)
     centers[k - 1] = centers[0]  # equal distances: the lower index wins
     labels = rng.integers(0, k, size=n).astype(np.uint32)
-    twins = rng.integers(-1, k, size=n).astype(np.int32)
+    splits, moved_at = _random_splits(rng, k, np.sort(rng.choice(np.arange(1, n + 1), size=min(checks, n),
+                                                                  replace=False)))
+    # A row follows the splits after the moment it was assigned; some rows follow none.
+    since = np.where(rng.random(n) < 0.2, n, np.arange(n)).astype(np.int32)
     if n > 2:
-        labels[:2], twins[:2] = (0, k - 1), (k - 1, 0)
+        # Two rows between duplicates, split from either side after every other check.
+        splits.append((n + 1, {0: k - 1}))
+        splits.append((n + 2, {k - 1: 0}))
+        moved_at[k - 1], moved_at[0] = n + 1, n + 2
+        labels[:2], since[:2] = (0, k - 1), (n, n + 1)
+    table = _split_table(k, splits, moved_at)
     dtype = {"float32": metal.float32, "bfloat16": metal.bfloat16, "float16": metal.float16}[precision]
     operand = metal.array(rows).astype(dtype)
-    routed = np.asarray(twin_route(operand, metal.array(labels), metal.array(twins), metal.array(centers)))
+    routed = np.asarray(lineage_route(operand, metal.array(labels), metal.array(since), table, metal.array(centers)))
     seen = np.asarray(operand.astype(metal.float32)).astype(np.float64)
-    other = np.where(twins < 0, labels, twins)
-    own_distance = ((seen - centers[labels].astype(np.float64)) ** 2).sum(1)
-    other_distance = ((seen - centers[other].astype(np.float64)) ** 2).sum(1)
-    switch = (other_distance < own_distance) | ((other_distance == own_distance) & (other < labels))
-    expected = np.where(switch, other, labels)
+    positions = centers.astype(np.float64)
     # Float32 sums may order two distances that float64 holds a rounding apart.
-    close = np.abs(other_distance - own_distance) <= 1e-5 * np.maximum(own_distance, 1e-30)
-    decided = ~close | (centers[other] == centers[labels]).all(1)
-    assert decided.sum() >= n - 1
+    walks = [_follow_splits(seen[row], labels[row], since[row], splits, moved_at, positions, margin=1e-5)
+             for row in range(n)]
+    expected, decided = np.array([walk[0] for walk in walks]), np.array([walk[2] for walk in walks])
+    assert decided.sum() >= n - 2
     np.testing.assert_array_equal(routed[decided], expected[decided])
-    assert np.isin(routed, np.stack((labels, other))).all() and routed.dtype == np.uint32
-    assert (routed[twins < 0] == labels[twins < 0]).all()
+    assert routed.dtype == np.uint32
     if n > 2:
+        # The row at centroid 0 stays there; the row at its duplicate goes to it.
         assert routed[0] == 0 and routed[1] == 0
+        hops = np.array([len(walk[1]) for walk in walks])
+        assert (hops == 0).any() and (hops == 1).any()
+    if n > 200:
+        # Rows that are compared more than once, and rows that end at a
+        # centroid a later split made, beyond the first one they follow.
+        beyond = [row for row, (final, met, _) in enumerate(walks) if final not in (labels[row], *met[:1])]
+        assert (hops >= 2).any() and len(beyond) >= 3
     with pytest.raises(ValueError, match="uint32"):
-        twin_route(operand, metal.array(labels.astype(np.int32)), metal.array(twins), metal.array(centers))
+        lineage_route(operand, metal.array(labels.astype(np.int32)), metal.array(since), table, metal.array(centers))
     with pytest.raises(ValueError, match="one entry per row"):
-        twin_route(operand, metal.array(labels), metal.array(twins[:-1]), metal.array(centers))
+        lineage_route(operand, metal.array(labels), metal.array(since[:-1]), table, metal.array(centers))
+    with pytest.raises(ValueError, match="one offset per centroid"):
+        lineage_route(operand, metal.array(labels), metal.array(since), _split_table(k - 1, [], moved_at),
+                      metal.array(np.tile(centers, (8, 1))))
+    with pytest.raises(ValueError, match="int32 times"):
+        lineage_route(operand, metal.array(labels), metal.array(since),
+                      table._replace(times=table.times.astype(metal.uint32)), metal.array(centers))
+    # A call has 32 threads per row and MLX takes grids below 2**31 threads.
+    # The arrays are never evaluated: the wrapper refuses their shapes.
+    with pytest.raises(ValueError, match="indexing capacity"):
+        lineage_route(metal.zeros((2**26, d)), metal.zeros((2**26,), metal.uint32),
+                      metal.zeros((2**26,), metal.int32), table, metal.array(centers))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("length", [1, 9, 40])
+def test_lineage_route_walks_long_chains_and_stays_on_the_branch_it_took(metal, length):
+    from mlxlearn._kernels.e_means import lineage_route, split_table
+
+    # Centroid j sits at coordinate j and row i at i + 0.25, nearest to centroid i.
+    k, half = length + 1, max(1, length // 2)
+    centers = metal.array(np.arange(k, dtype=np.float32)[:, None])
+    points = metal.array((np.arange(k) + 0.25).astype(np.float32)[:, None])
+
+    def routed(table, label, since):
+        return np.asarray(lineage_route(points, metal.full((k,), label, dtype=metal.uint32),
+                                        metal.full((k,), since, dtype=metal.int32), table, centers)).tolist()
+
+    # A chain: centroid j was split off centroid j - 1 at time j. A row walks
+    # it until the next centroid is no nearer.
+    chain = split_table(k, np.arange(length), np.arange(1, k), np.arange(1, k))
+    assert routed(chain, 0, 0) == list(range(k))
+    # Centroid 0 was not split after time 1; the rows of centroid ``half``
+    # from time ``half`` walk the rest of the chain.
+    assert routed(chain, 0, half) == [0] * k
+    assert routed(chain, half, half) == [max(row, half) for row in range(k)]
+    # A star: centroid 0 was split ``length`` times, by one centroid each
+    # time. A row that goes to the first of them follows that centroid from
+    # then on, which is not split again, and leaves the later halves of
+    # centroid 0 alone; only row 0 stays and meets them all.
+    star = split_table(k, np.zeros(length, np.int64), np.arange(1, k), np.arange(1, k))
+    assert routed(star, 0, 0) == [0] + [1] * length
+    # From time ``half`` on, the first split a row meets is the one that made
+    # centroid ``half + 1``; a chain of one split has none left by then.
+    met = half + 1
+    assert routed(star, 0, half) == [0 if met > length or row + 0.25 < met / 2 else met for row in range(k)]
+
+
+@pytest.mark.gpu
+def test_lineage_route_takes_any_number_of_rows_with_one_kernel(metal, monkeypatch):
+    from mlxlearn._kernels import e_means
+    from mlxlearn._kernels.e_means import lineage_route
+
+    rng = np.random.default_rng(4)
+    k, d = 7, 40
+    centers = metal.array(rng.normal(size=(k, d)).astype(np.float32))
+    splits, moved_at = _random_splits(rng, k, [3, 9, 20, 77])
+    kernel, templates = e_means._kernel("lineage_route"), []
+
+    def recording(**arguments):
+        templates.append(tuple(arguments["template"]))
+        return kernel(**arguments)
+
+    monkeypatch.setattr(e_means, "_kernel", lambda name: recording)
+    for rows, table in ((300, _split_table(k, splits, moved_at)), (299, _split_table(k, splits[:1], moved_at)),
+                        (65, _split_table(k, [], moved_at)), (1, _split_table(k, splits, moved_at))):
+        x = metal.array(rng.normal(size=(rows, d)).astype(np.float32))
+        labels = metal.array(rng.integers(0, k, size=rows).astype(np.uint32))
+        routed = lineage_route(x, labels, metal.arange(rows, dtype=metal.int32), table, centers)
+        assert routed.shape == (rows,)
+        if table is not None and not np.asarray(table.offsets).any():
+            # Without a split every row keeps its label.
+            np.testing.assert_array_equal(np.asarray(routed), np.asarray(labels))
+    # The numbers of rows and of splits are data, not template values: no
+    # count compiles a kernel of its own. (MLX binds an input of fewer than
+    # eight elements in another way, so a batch that short has its variant.)
+    assert len(templates) == 4 and len(set(templates)) == 1
+    empty = lineage_route(metal.zeros((0, d)), metal.zeros((0,), metal.uint32), metal.zeros((0,), metal.int32),
+                          _split_table(k, splits, moved_at), centers)
+    assert empty.shape == (0,) and len(templates) == 4
+
+
+def test_split_table_lists_splits_by_donor_and_time():
+    from mlxlearn._kernels.e_means import split_table
+
+    table = split_table(5, donors=[3, 1, 3, 0, 3], children=[2, 4, 0, 1, 4], times=[9, 4, 2, 7, 5])
+    offsets, times, children = (np.asarray(values) for values in table)
+    assert offsets[:6].tolist() == [0, 1, 2, 2, 5, 5]
+    assert times[:5].tolist() == [7, 4, 2, 5, 9] and children[:5].tolist() == [1, 4, 0, 4, 2]
+    # Short lists are padded, so that the kernels read every size from one source.
+    assert offsets.shape == (8,) and times.shape == children.shape == (8,)
+    assert offsets.dtype == np.uint32 and times.dtype == np.int32 and children.dtype == np.uint32
+    empty = split_table(20, [], [], [])
+    assert np.asarray(empty.offsets).shape == (21,) and not np.asarray(empty.offsets).any()
+    # Splits that arrive by donor are listed as they are only if every
+    # donor's times ascend too.
+    ordered = split_table(5, donors=[1, 1, 3], children=[2, 3, 0], times=[4, 9, 1])
+    assert np.asarray(ordered.times)[:3].tolist() == [4, 9, 1] and np.asarray(ordered.children)[:3].tolist() == [2, 3, 0]
+    late_first = split_table(5, donors=[1, 1, 3], children=[2, 3, 0], times=[9, 4, 1])
+    assert np.asarray(late_first.times)[:3].tolist() == [4, 9, 1]
+    assert np.asarray(late_first.children)[:3].tolist() == [3, 2, 0]
+    assert np.asarray(late_first.offsets)[:6].tolist() == [0, 0, 2, 2, 3, 3]
+    with pytest.raises(ValueError, match="one length"):
+        split_table(5, [1, 2], [3], [4, 5])
+    with pytest.raises(ValueError, match="from 0 to k - 1"):
+        split_table(5, [5], [0], [1])
+    with pytest.raises(ValueError, match="from 0 to k - 1"):
+        split_table(5, [1], [-1], [1])
+    with pytest.raises(ValueError, match="2\\*\\*31 - 1"):
+        split_table(5, [1], [2], [2**31])
 
 
 def _closing_log_case(seed, k=9, steps=37):
@@ -440,40 +609,30 @@ def _closing_log_case(seed, k=9, steps=37):
 
 
 def _closing_log_oracle(batches, checks, k):
-    """Each row by itself: is it stale, and which centroid is its twin."""
+    """Each row by itself: is it stale; and the checks, with the time each centroid last moved."""
     labels = np.concatenate(batches)
-    events, moved_at, done = [], np.full(k, -1), 0
+    splits, moved_at, done = [], np.full(k, -1), 0
     for step, batch in enumerate(batches):
         done += len(batch)
         if step in checks:
             donors, children = checks[step]
-            events.append((done, dict(zip(donors.tolist(), children.tolist(), strict=True))))
+            splits.append((done, dict(zip(donors.tolist(), children.tolist(), strict=True))))
             moved_at[children] = done
-    stale, twins = np.zeros(len(labels), bool), np.full(len(labels), -1)
-    kinds = {"expired": 0, "second_split": 0}
-    for rank, label in enumerate(labels):
-        if rank < moved_at[label]:
-            stale[rank] = True
-            continue
-        later = [(time, halves[label]) for time, halves in events if time > rank and label in halves]
-        if later and moved_at[later[0][1]] == later[0][0]:
-            twins[rank] = later[0][1]
-        elif later:
-            kinds["expired"] += 1
-        kinds["second_split"] += len(later) > 1
-    return labels, stale, twins, kinds
+    stale = np.array([rank < moved_at[label] for rank, label in enumerate(labels)])
+    return labels, stale, splits, moved_at
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("segment", [None, 1, 2, 3])
-def test_closing_log_finds_stale_rows_and_twins_as_a_row_by_row_search(metal, segment):
+def test_closing_log_finds_stale_rows_and_the_splits_the_others_follow(metal, segment):
+    from mlxlearn._kernels.e_means import lineage_route
     from mlxlearn.cluster._e_means import ClosingLog
 
     k = 9
-    seen = {"stale": 0, "twins": 0, "expired": 0, "second_split": 0}
+    seen = {"stale": 0, "followed": 0, "chained": 0, "expired": 0, "passed_over": 0, "moved": 0}
     for seed in range(6):
         batches, checks = _closing_log_case(seed, k)
-        # ``segment`` checks are kept between sweeps: four bytes per centroid each.
+        # ``segment`` checks are kept on the GPU at once: four bytes per centroid each.
         log = ClosingLog(k, stash_bytes=None if segment is None else 4 * k * segment)
         for step, batch in enumerate(batches):
             log.rows(metal.array(batch))
@@ -484,17 +643,43 @@ def test_closing_log_finds_stale_rows_and_twins_as_a_row_by_row_search(metal, se
                 is_child[children], is_donor[donors], target[donors] = True, True, children
                 metal.eval(*log.check((metal.array(is_child), metal.array(is_donor), None,
                                        metal.array(target), metal.array(len(donors), dtype=metal.int32))))
-        labels, stale, twins = (np.asarray(value) for value in log.finish())
-        expected = _closing_log_oracle(batches, checks, k)
-        np.testing.assert_array_equal(labels, expected[0])
-        np.testing.assert_array_equal(stale, expected[1])
-        np.testing.assert_array_equal(twins, expected[2])
-        assert log.done == len(labels)
+        labels, stale, since, table = log.finish()
+        expected_labels, expected_stale, splits, moved_at = _closing_log_oracle(batches, checks, k)
+        rows = len(expected_labels)
+        np.testing.assert_array_equal(np.asarray(labels), expected_labels)
+        np.testing.assert_array_equal(np.asarray(stale), expected_stale)
+        # A row follows the splits after its own assignment; a stale row follows none.
+        np.testing.assert_array_equal(np.asarray(since), np.where(expected_stale, rows, np.arange(rows)))
+        assert log.done == rows
         assert int(log.moves.item()) == sum(len(donors) for donors, _ in checks.values())
-        seen["stale"] += int(stale.sum())
-        seen["twins"] += int((twins >= 0).sum())
-        seen["expired"] += expected[3]["expired"]
-        seen["second_split"] += expected[3]["second_split"]
+        # Every centroid's splits in time order, without those whose other half moved again.
+        offsets, times, children = (np.asarray(values) for values in table)
+        for centroid in range(k):
+            listed = list(zip(times[offsets[centroid]:offsets[centroid + 1]].tolist(),
+                              children[offsets[centroid]:offsets[centroid + 1]].tolist(), strict=True))
+            assert listed == [(time, halves[centroid]) for time, halves in splits
+                              if centroid in halves and moved_at[halves[centroid]] == time]
+        # The rows walk these splits as a row-by-row search of the checks does.
+        # Integer coordinates make every distance exact.
+        rng = np.random.default_rng(seed)
+        points = rng.integers(-9, 10, size=(rows, 2)).astype(np.float32)
+        centers = rng.integers(-9, 10, size=(k, 2)).astype(np.float32)
+        routed = np.asarray(lineage_route(metal.array(points), labels, since, table, metal.array(centers)))
+        for rank in range(rows):
+            label = int(expected_labels[rank])
+            if expected_stale[rank]:
+                assert routed[rank] == label
+                continue
+            final, met, _ = _follow_splits(points[rank].astype(np.float64), label, rank, splits, moved_at,
+                                           centers.astype(np.float64))
+            assert routed[rank] == final
+            later = [moved_at[halves[label]] == time for time, halves in splits if time > rank and label in halves]
+            seen["followed"] += bool(met)
+            seen["chained"] += len(met) > 1
+            seen["expired"] += bool(later) and not later[0]
+            seen["passed_over"] += bool(later) and not later[0] and any(later)
+            seen["moved"] += final != label
+        seen["stale"] += int(expected_stale.sum())
     assert all(seen.values())
 
 
@@ -509,11 +694,12 @@ def test_closing_log_without_moves_marks_no_row(metal):
     log.rows(metal.array(np.array([0, 3, 1], np.uint32)))
     log.check(nothing)
     log.rows(metal.array(np.array([2, 2], np.uint32)))
-    labels, stale, twins = (np.asarray(value) for value in log.finish())
-    assert labels.tolist() == [0, 3, 1, 2, 2] and not stale.any() and (twins == -1).all()
+    labels, stale, since, table = log.finish()
+    assert np.asarray(labels).tolist() == [0, 3, 1, 2, 2] and not np.asarray(stale).any()
+    assert np.asarray(since).tolist() == [0, 1, 2, 3, 4] and not np.asarray(table.offsets).any()
     assert int(log.moves.item()) == 0
-    empty = ClosingLog(k).finish()
-    assert all(value.shape == (0,) for value in empty)
+    labels, stale, since, table = ClosingLog(k).finish()
+    assert labels.shape == stale.shape == since.shape == (0,) and not np.asarray(table.offsets).any()
 
 
 def test_rows_looked_up_again_are_assigned_in_recurring_call_sizes():
@@ -542,9 +728,8 @@ def _oracle_fit(x, init, axes, *, seed, passes, batch_size, peak, slow_step, ini
 
     The closing looks at every closing-pass row by itself. A row whose centroid
     was moved onto a donor afterwards is assigned again to the final centroids.
-    A row whose centroid was split afterwards goes to the nearer of that
-    centroid and the one that took the other half at the first such split,
-    unless that one moved again. Returns the EMA centroids, the closing means,
+    A row whose centroid was split afterwards follows the splits in turn
+    (:func:`_follow_splits`). Returns the EMA centroids, the closing means,
     the slow EMA centroids, the number of moves, the counts of each kind of
     row, and the closing-pass rows with their final labels.
     """
@@ -605,24 +790,23 @@ def _oracle_fit(x, init, axes, *, seed, passes, batch_size, peak, slow_step, ini
                         moved_at[target] = len(seen)
             step += 1
     final = np.array(assigned)
-    kinds = {"stale": 0, "twins": 0, "switched": 0, "expired": 0}
+    kinds = {"stale": 0, "followed": 0, "switched": 0, "expired": 0, "chained": 0, "beyond_first": 0}
     for rank, (row, label) in enumerate(zip(seen, assigned, strict=True)):
         if rank < moved_at[label]:
             final[rank] = np.argmin(((x[row] - centers) ** 2).sum(1))
             kinds["stale"] += 1
             continue
-        later = [(time, halves[label]) for time, halves in splits if time > rank and label in halves]
-        if not later:
-            continue
-        time, twin = later[0]
-        if moved_at[twin] != time:
-            kinds["expired"] += 1
-            continue
-        own, other = ((x[row] - centers[label]) ** 2).sum(), ((x[row] - centers[twin]) ** 2).sum()
-        kinds["twins"] += 1
-        if other < own or (other == own and twin < label):
-            final[rank] = twin
-            kinds["switched"] += 1
+        final[rank], met, _ = _follow_splits(x[row], label, rank, splits, moved_at, centers)
+        later = [moved_at[halves[label]] == time for time, halves in splits if time > rank and label in halves]
+        kinds["followed"] += bool(met)
+        kinds["switched"] += final[rank] != label
+        kinds["chained"] += len(met) > 1
+        # The first later split's other half moved again: the row passes over it.
+        kinds["expired"] += bool(later) and not later[0]
+        # Rows that the first later split alone would leave at another centroid.
+        first = _follow_splits(x[row], label, rank, [s for s in splits if s[0] > rank and label in s[1]][:1],
+                               moved_at, centers)[0]
+        kinds["beyond_first"] += final[rank] != first
     rows_seen = np.array(seen)
     closing = centers.copy()
     for centroid in range(k):
@@ -671,11 +855,14 @@ def test_training_with_cost_revival_matches_independent_double_oracle(metal, fin
     expected = _oracle_fit(x, init, _starting_axes(metal, *init.shape, oracle["seed"]), **oracle)
     model = EMeans(finalization=finalization, **options).fit(x)
     # The closing pass has every kind of row: stale ones, rows that stay with a
-    # split centroid and rows that go to its twin, rows whose twin moved again,
-    # a centroid split twice, and centroids left without rows.
+    # split centroid and rows that leave it, rows that pass over a split whose
+    # other half moved again, rows that follow more than one split and end
+    # where the first one alone would not leave them, a centroid split twice,
+    # and centroids left without rows.
     kinds = expected[4]
     assert expected[3] >= 6 and kinds["stale"] and kinds["expired"] and kinds["split_again"]
-    assert 0 < kinds["switched"] < kinds["twins"] and kinds["without_rows"]
+    assert 0 < kinds["switched"] < kinds["followed"] and kinds["without_rows"]
+    assert kinds["chained"] and kinds["beyond_first"]
     assert model.n_splits_ == expected[3]
     np.testing.assert_allclose(model.ema_centers_, expected[0], rtol=3e-5, atol=3e-5)
     np.testing.assert_allclose(model.last_epoch_centers_, expected[1], rtol=3e-5, atol=3e-5)
@@ -693,8 +880,8 @@ def test_captured_assignments_are_the_rows_behind_the_closing_means(metal, monke
     import mlxlearn.cluster._e_means as module
     from mlxlearn.cluster import EMeans
 
-    # One byte keeps a single revival check at a time, so that every check is
-    # swept by itself and earlier rows take their twins from later sweeps.
+    # One byte keeps a single revival check on the GPU at a time, so that
+    # every check is read back by itself while training runs.
     if stash_bytes is not None:
         monkeypatch.setattr(module, "_CLOSING_STASH_BYTES", stash_bytes)
     x, init, oracle, options = _oracle_case()
@@ -710,6 +897,42 @@ def test_captured_assignments_are_the_rows_behind_the_closing_means(metal, monke
         members = x[rows[final == centroid]].astype(np.float64)
         if len(members):
             np.testing.assert_allclose(closing[centroid], members.mean(0), rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,spherical", [("float32", True), ("bfloat16", False), ("bfloat16", True)])
+def test_closing_compares_rows_with_the_positions_the_fit_reads_out(metal, monkeypatch, precision, spherical):
+    import mlxlearn.cluster._e_means as module
+    from mlxlearn.cluster import EMeans
+
+    # The walk down the splits compares the rows with the float32 positions of
+    # the centroids, normalized for spherical clustering: neither with the
+    # running positions as they are, nor with their BF16 values.
+    x, init, _, options = _oracle_case()
+    walked, state = [], []
+    route, closing = module.lineage_route, EMeans._reroute_closing
+
+    def recording_route(batch, labels, since, splits, centers):
+        walked.append(np.array(centers))
+        return route(batch, labels, since, splits, centers)
+
+    def recording_closing(self, data, order, log, centers, **keywords):
+        state.append(np.array(centers))
+        return closing(self, data, order, log, centers, **keywords)
+
+    monkeypatch.setattr(module, "lineage_route", recording_route)
+    monkeypatch.setattr(EMeans, "_reroute_closing", recording_closing)
+    model = EMeans(precision=precision, spherical=spherical, **options).fit(x)
+    assert model.n_splits_ > 0 and walked and len(state) == 1
+    running = state[0]
+    lengths = np.linalg.norm(running, axis=1, keepdims=True)
+    expected = running / lengths if spherical else running
+    if spherical:
+        assert np.abs(lengths - 1).max() > 1e-2
+    assert (running != _bf16(running)).any() and (expected != _bf16(expected)).any()
+    for centers in walked:
+        assert centers.dtype == np.float32
+        np.testing.assert_allclose(centers, expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.gpu

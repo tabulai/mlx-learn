@@ -19,6 +19,15 @@ again on the same kind of data and replaced too: the closing rows are now sorted
 e-means, at every budget. [Closing rule](#closing-rule) has the study, and
 `results/first_closing/` the results of the first version.
 
+The closing changed once more on 2026-12-25. Here a row whose centroid was split later goes
+to the nearer half of the first such split; that is the closing of releases 0.1.8 to 0.1.12
+and of every result below. Now a row follows every later split in turn. The rule, the cost
+arms measured again and the study that compares the two are in
+[Closing rows follow every later split](../cost-revival-lineage-2026-12-25/README.md). The
+scripts of this folder follow the library: `closing_study.py` scores both rules (`reroute`
+is the one of this file, `lineage` the new one), and `closing_profile.py` and `exactness.py`
+call the current kernels.
+
 Quality numbers on the embedding datasets are held-out mean squared error on the test split
 of the e-means benchmark datasets, scored by `benchmarks.e_means.run.mse` (faiss float32
 assignment, float64 residuals), against `OMeans` with the mass rule and the same seed,
@@ -40,7 +49,7 @@ one of 16,384 centroids.
 
 | Script | What it does |
 |---|---|
-| `closing_study.py` | Trains once per configuration with the library's kernels and keeps what every closing rule needs: the closing sums of the rules that adjust them at each move, and the labels, order and moves of the closing rows. Every rule is then scored on that one trajectory. `--check-library` compares the loop's version of the implemented rule with `OMeans.fit`; `--misses` records the share of rows whose two-level label differs from a full search; `--refile check` files the centroids again after every revival check of the later passes. |
+| `closing_study.py` | Trains once per configuration with the library's kernels and keeps what every closing rule needs: the closing sums of the rules that adjust them at each move, and the labels, order and moves of the closing rows. Every rule is then scored on that one trajectory. `--check-library` compares the loop's version of the implemented rule with `OMeans.fit`; `--misses` records the share of rows whose two-level label differs from a full search; `--refile check` files the centroids again after every revival check of the later passes; `--time-walks` times the walks down the splits (added on 2026-12-25 with the rules `lineage` and `lineage/all`). |
 | `closing_summary.py` | Tabulates the closing study. |
 | `surplus.py` | The same comparison on mixtures with more centroids than separated modes, with overlapping modes and with more modes than centroids: `--rules` scores every closing rule on one trajectory, and without it the script fits `OMeans` with both revival rules. |
 | `fits.py` | Fits `OMeans` with either rule and scores it (`lib`, `libcost`); the records are the ones `analyze.py` of the e-means experiment reads. |

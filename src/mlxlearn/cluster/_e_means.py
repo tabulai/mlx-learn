@@ -27,9 +27,10 @@ from .._kernels.e_means import (
     batch_stats,
     ema_update,
     gather_bf16,
+    lineage_route,
     removal_stats,
     removal_update,
-    twin_route,
+    split_table,
 )
 from ._recipe import resolve_recipe, scheduled_alpha
 
@@ -289,8 +290,8 @@ def revive_by_cost(centers, mass, long_axis, removal, axes, lengths, plan, bound
     return centers, mass, long_axis, removal, axes, number, companion
 
 
-# A closing-pass revival check is kept as one int32 per centroid until the
-# rows before it have their twins; the checks kept at once stay below this.
+# A closing-pass revival check is kept on the GPU as one int32 per centroid
+# until its splits are read back; the checks kept at once stay below this.
 _CLOSING_STASH_BYTES = 128 << 20
 
 
@@ -303,16 +304,18 @@ class ClosingLog:
 
     stale rows
         were assigned to a centroid that was moved onto a donor afterwards;
-    twin rows
-        were assigned to a centroid that was split afterwards. The first such
-        split names the row's twin, the centroid that took the other half,
-        provided that centroid did not move again.
+    rows of a split centroid
+        were assigned to a centroid that was split afterwards. Such a row
+        follows the splits in turn: at each one it goes to the nearer of its
+        centroid and the one that took the other half, and then follows the
+        later splits of the centroid it went to. A split whose other half
+        moved again is passed over.
 
     Times count the closing-pass rows assigned so far. The pass is kept as the
-    intervals between revival checks, each with its labels. A check is kept as
-    the child of every donor until a backward sweep over the kept checks gives
-    each earlier row the first later split of its centroid; the sweep runs
-    once the kept checks reach ``stash_bytes``, and when the pass ends.
+    intervals between revival checks, each with its labels, and a check as the
+    child of every donor. When the pass ends the checks are read back and
+    listed as the splits of each centroid in time order; checks whose tables
+    reach ``stash_bytes`` on the GPU are read back while training runs.
     """
 
     def __init__(self, k, stash_bytes=None):
@@ -323,8 +326,9 @@ class ClosingLog:
         budget = _CLOSING_STASH_BYTES if stash_bytes is None else stash_bytes
         self._segment = max(1, int(budget) // (4 * self.k))
         self._batches = []      # labels assigned since the last check
-        self._intervals = []    # [labels, time of the check that follows, twin, time of that split]
-        self._stash = []        # (child of each donor or -1, time) of the checks not swept yet
+        self._intervals = []    # (labels, time of the check that follows)
+        self._stash = []        # (child of each donor or -1, time) of the checks still on the GPU
+        self._listed = []       # (donors, children, times) of the checks read back
 
     def rows(self, labels):
         """Record one batch of closing-pass labels."""
@@ -342,59 +346,49 @@ class ClosingLog:
         is_child, is_donor, _, target, number = plan
         self.moved_at = mx.where(is_child, self.done, self.moved_at)
         self.moves = self.moves + number
-        self._intervals.append([self._interval(), self.done, None, None])
+        self._intervals.append((self._interval(), self.done))
         self._stash.append((mx.where(is_donor, target.astype(mx.int32), -1), self.done))
         pending = [self.moved_at, self.moves, self._intervals[-1][0], self._stash[-1][0]]
         if len(self._stash) >= self._segment:
-            pending.extend(self._sweep())
+            self._read_back()
         return pending
 
-    def _sweep(self):
-        """Give the rows before each kept check the first later split of their centroid."""
-        child = mx.full((self.k,), -1, mx.int32)
-        born = mx.full((self.k,), -1, mx.int32)
-        first = len(self._intervals) - len(self._stash)
-        changed = []
-        for position in range(len(self._stash) - 1, -1, -1):
-            children, time = self._stash[position]
-            split = children >= 0
-            child, born = mx.where(split, children, child), mx.where(split, time, born)
-            entry = self._intervals[first + position]
-            entry[2], entry[3] = child[entry[0]], born[entry[0]]
-            changed.extend(entry[2:])
-        # Rows of earlier sweeps without a twin so far take the first split kept here.
-        for entry in self._intervals[:first]:
-            unset = entry[2] < 0
-            entry[2], entry[3] = (mx.where(unset, child[entry[0]], entry[2]),
-                                  mx.where(unset, born[entry[0]], entry[3]))
-            changed.extend(entry[2:])
+    def _read_back(self):
+        """List the splits of the checks kept on the GPU, on the host."""
+        if not self._stash:
+            return
+        # One column per check: read row by row, the splits come out by
+        # donor and then by time.
+        tables = np.stack([np.array(table) for table, _ in self._stash], axis=1).ravel()
+        times = np.array([time for _, time in self._stash], np.int64)
+        found = np.flatnonzero(tables >= 0)
+        donors, check = np.divmod(found, len(times))
+        self._listed.append((donors, tables[found], times[check]))
         self._stash = []
-        return changed
 
     def finish(self):
-        """End the pass. Returns ``labels, stale, twins`` in the order of assignment.
+        """End the pass. Returns ``labels, stale, since, splits`` for the rows in the order of assignment.
 
-        ``stale`` marks the rows whose centroid moved after they were assigned.
-        ``twins`` holds each other row's twin, or -1: a row has one when its
-        centroid was split after the row was assigned and the centroid that
-        took the other half at the first such split has not moved since.
+        ``stale`` marks the rows whose centroid moved after they were
+        assigned. ``since`` holds the time from which each other row follows
+        the splits of its centroid, the moment it was assigned; a stale row
+        holds the time the pass ended and follows none. ``splits`` lists, by
+        centroid and time, the splits whose other half has not moved since
+        (:func:`mlxlearn._kernels.e_means.split_table`).
         """
-        if self._stash:
-            self._sweep()
+        self._read_back()
         tail = self._interval()
         if tail.size or not self._intervals:
-            none = mx.full(tail.shape, -1, mx.int32)
-            self._intervals.append([tail, self.done, none, none])
-        labels, stale, twins = [], [], []
-        for index, end, twin, born in self._intervals:
-            late = self.moved_at[index] >= end
-            kept = (~late) & (twin >= 0) & (self.moved_at[mx.maximum(twin, 0)] == born)
-            labels.append(index)
-            stale.append(late)
-            twins.append(mx.where(kept, twin, -1))
-        if len(labels) == 1:
-            return labels[0], stale[0], twins[0]
-        return mx.concatenate(labels), mx.concatenate(stale), mx.concatenate(twins)
+            self._intervals.append((tail, self.done))
+        labels = [index for index, _ in self._intervals]
+        stale = [self.moved_at[index] >= end for index, end in self._intervals]
+        labels, stale = (values[0] if len(values) == 1 else mx.concatenate(values) for values in (labels, stale))
+        since = mx.where(stale, self.done, mx.arange(self.done, dtype=mx.int32))
+        listed = self._listed or [(np.zeros(0, np.int64),) * 3]
+        donors, children, times = (np.concatenate(parts) for parts in zip(*listed, strict=True))
+        # A centroid that moved again took its half along: nothing is left to follow.
+        kept = np.array(self.moved_at)[children] == times
+        return labels, stale, since, split_table(self.k, donors[kept], children[kept], times[kept])
 
 
 def _search_chunks(count, batch_size):
@@ -497,14 +491,15 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     With ``revival='cost'`` centroids keep moving during the last pass, so
     that pass assigns rows to centroids that move later. When it ends, a row
     whose centroid was moved onto a donor afterwards is assigned again to the
-    final centroids, and a row whose centroid was split afterwards goes to
-    the nearer of that centroid and the one that took the other half.
-    ``last_epoch_centers_`` holds the means of the last-pass rows under these
-    labels (the EMA position for a centroid left without rows). This keeps
-    the labels of the last pass on the GPU, four bytes per row, and reads one
-    mask of its rows back to the host. Splits are clipped to the per-feature
-    range of the rows and initial centroids, and the selection draws no
-    random numbers.
+    final centroids, and a row whose centroid was split afterwards follows
+    the splits in turn: at each one it goes to the nearer of its centroid and
+    the one that took the other half, and then follows the later splits of
+    the centroid it went to. ``last_epoch_centers_`` holds the means of the
+    last-pass rows under these labels (the EMA position for a centroid left
+    without rows). This keeps the labels of the last pass on the GPU, four
+    bytes per row, and reads its revival checks and one mask of its rows
+    back to the host. Splits are clipped to the per-feature range of the
+    rows and initial centroids, and the selection draws no random numbers.
 
     Remaining batches are kept, unlike Algorithm 1's floor notation. GPU
     float32 reductions need not be bitwise identical to the CPU reference.
@@ -741,16 +736,19 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     def _reroute_closing(self, data, order, log, centers, *, keep_labels=False):
         """Closing sums of a cost-based fit whose centroids moved during the last pass.
 
-        Stale rows are assigned again to the final centroids, and twin rows go
-        to the nearer of their centroid and its twin (see :class:`ClosingLog`).
-        The sums and counts are then rebuilt from the closing-pass rows under
-        these labels, batch by batch as in training. One host read finds the
-        stale rows. Returns ``sums, counts, labels``; ``labels`` (in the order
-        of assignment) only with ``keep_labels``.
+        Stale rows are assigned again to the final centroids, and the rows of
+        a split centroid follow its later splits, each time to the nearer of
+        the two centroids (see :class:`ClosingLog`): the rows as their batch
+        held them against the centroids' float32 positions, normalized for
+        spherical clustering. The sums and counts are then rebuilt from the
+        closing-pass rows under these labels, batch by batch as in training.
+        The host reads the checks of the pass and one row mask, which finds
+        the stale rows. Returns ``sums, counts, labels``; ``labels`` (in the
+        order of assignment) only with ``keep_labels``.
         """
         k, batch_size = int(self.n_clusters), self.recipe_["batch_size"]
         rows = log.done
-        labels, stale, twins = log.finish()
+        labels, stale, since, splits = log.finish()
         readout = _normalize(centers) if self.spherical else centers
 
         def gather(batch_order):
@@ -771,7 +769,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         for start in range(0, rows, batch_size):
             stop = min(start + batch_size, rows)
             batch = gather(order[start:stop])
-            final = twin_route(batch, labels[start:stop], twins[start:stop], readout)
+            final = lineage_route(batch, labels[start:stop], since[start:stop], splits, readout)
             batch_sums, batch_counts = batch_stats(batch, final, k)
             sums, counts = sums + batch_sums, counts + batch_counts
             if keep_labels:
@@ -787,10 +785,13 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         All epoch permutations are generated inside this call. Optional labels
         are captured during the final pass, not reassigned after training.
         With ``revival='cost'`` a final pass in which centroids moved ends by
-        sorting out its rows (see the class notes): one row mask is read back
-        to find the rows of moved centroids, their positions are sent to the
-        GPU and they are assigned again. The captured labels are then those
-        the closing means were taken over.
+        sorting out its rows (see the class notes): its revival checks and
+        one row mask are read back, the mask to find the rows of moved
+        centroids, whose positions are sent to the GPU and which are assigned
+        again. The captured labels are then those the closing means were
+        taken over. The checks are kept on the GPU until then, one int32 per
+        centroid each; where they would exceed 128 MiB they are read back
+        during the pass.
         This low-level method does not populate sklearn's host fitted attributes.
         """
         if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != self._configuration_signature():

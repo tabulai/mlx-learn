@@ -139,11 +139,13 @@ close by; the mass rule never moves it. The cost rule measures that directly.
   assigns rows to centroids that move later. When the pass ends, its rows are
   sorted out. A row whose centroid was moved onto a donor afterwards is
   assigned again to the final centroids. A row whose centroid was split
-  afterwards goes to the nearer of that centroid and the one that took the
-  other half, unless that one has moved again. `finalization="last_epoch"`
-  returns the means of the rows under these labels; a centroid left without
-  rows returns its EMA position. A closing pass without moves is closed as
-  under the mass rule.
+  afterwards follows the splits in turn: at the first one it goes to the
+  nearer of its centroid and the one that took the other half, and from
+  there it follows the later splits of the centroid it went to. A split
+  whose other half has moved again is passed over.
+  `finalization="last_epoch"` returns the means of the rows under these
+  labels; a centroid left without rows returns its EMA position. A closing
+  pass without moves is closed as under the mass rule.
 
 `unused_threshold` belongs to the mass rule and must stay `None`. `recipe_`
 records `revival`, the removal threshold and the closing rule; `n_splits_`
@@ -166,13 +168,18 @@ size of the centroid table.
 
 The closing keeps the labels of the last pass on the GPU (four bytes per row,
 and eight more while the rows are sorted out) and each revival check of that
-pass as one int32 per centroid. When the pass ends, one mask of its rows is
-read back to the host to find the rows to assign again: 2.4–3.6% of the rows
-of a one-epoch fit on the datasets below, and less than 0.2% of a two-epoch
-fit. One more pass over the closing rows then routes the rows of split
-centroids with a small kernel and rebuilds the sums with the statistics
-kernel. On an M5 Ultra the closing took 7–37 ms of one-epoch fits at 16,384
-centroids (4–6% of the fit) and 4–16 ms of two-epoch fits (1–2%).
+pass as one int32 per centroid. When the pass ends, the checks and one mask
+of its rows are read back to the host (a pass with more than 128 MiB of
+checks has the earlier ones read back while it runs). The checks become the
+list of every centroid's splits, and the mask finds the rows to assign again:
+2.4–3.6% of the rows of a one-epoch fit on the datasets below, and less than
+0.2% of a two-epoch fit. One more pass over the closing rows then walks the
+rows of split centroids down those lists with a small kernel, which reads a
+row only where it has a split to follow, and rebuilds the sums with the
+statistics kernel. On an M5 Ultra the closing took 10–42 ms of one-epoch fits
+at 16,384 centroids (5–7% of the fit) and 6.5–15 ms of two-epoch fits (1–2%),
+with other jobs loading the machine; of that, reading the checks back and
+listing the splits take 0.1–0.2 ms at one epoch.
 
 On an M4 Max, 32,768 rows against 16,384 centroids in float32
 (`second_score_bench.py` in the
@@ -204,6 +211,17 @@ On the M4 Max, five rounds with every timed call waiting for nominal thermal
 pressure, the same twelve ratios were 1.07–1.11× at one epoch and 1.01–1.06×
 at two.
 
+These fit times were taken with the closing of releases 0.1.8 to 0.1.12,
+which looked at the first later split of a row's centroid alone. Following
+every split changed them by less than they scatter. In three alternating
+runs of both versions on the M5 Ultra, under the load of other jobs at
+thermal pressure level 2, the six one-epoch ratios were 1.065–1.117× before
+and 1.060–1.128× after, and the six two-epoch ratios 1.031–1.062× and
+1.031–1.064×. The closing itself, in five such runs, took 0.4–1.6 ms longer
+at one epoch on DEEP and SPACEV and 1.1–1.4 ms less on ImageNet-CLIP, where
+3–4 ms went at two epochs: the kernel it replaces read every row of the
+pass, 512 features wide there.
+
 ### What it gains
 
 Held-out error against `revival="mass"` with the same recipe (`faiss`), seed,
@@ -213,24 +231,34 @@ error, interpolated between its results at 1, 1.5, 2, 2.5, 3 and 4 epochs.
 
 | Dataset | 1 epoch | Mass rule needs | 2 epochs | Mass rule needs | 3 epochs | Mass rule needs |
 |---|---:|---:|---:|---:|---:|---:|
-| DEEP 1M (d=96) | −0.88% | 1.55 | −0.20% | 3.59 | −0.36% | more than 4 |
-| SPACEV 1M (d=100) | −1.39% | 1.48 | −0.65% | 3.34 | −0.55% | more than 4 |
-| FB-SSNPP 1M (d=256) | −0.35% | 1.32 | −0.20% | 3.06 | −0.23% | more than 4 |
-| ImageNet-CLIP (d=512) | −1.38% | 1.65 | −0.58% | more than 4 | −0.54% | more than 4 |
-| GloVe-200 | −0.84% | 1.29 | −0.38% | 2.65 | −0.35% | more than 4 |
+| DEEP 1M (d=96) | −0.92% | 1.60 | −0.20% | 3.59 | −0.36% | more than 4 |
+| SPACEV 1M (d=100) | −1.51% | 1.55 | −0.64% | 3.33 | −0.56% | more than 4 |
+| FB-SSNPP 1M (d=256) | −0.51% | 1.47 | −0.21% | 3.11 | −0.23% | more than 4 |
+| ImageNet-CLIP (d=512) | −1.49% | 1.81 | −0.58% | more than 4 | −0.52% | more than 4 |
+| GloVe-200 | −1.13% | 1.39 | −0.39% | 2.66 | −0.35% | more than 4 |
 
 All 45 seed-level comparisons favoured the cost rule. With BF16 operands the
-changes were −0.93% to −1.46% at one epoch and −0.36% to −0.65% at two (DEEP,
+changes were −0.99% to −1.56% at one epoch and −0.36% to −0.65% at two (DEEP,
 SPACEV, ImageNet-CLIP). On SPACEV 10M with 65,536 centroids, one seed, a
 two-epoch fit was 0.65% lower and below the mass rule's three-epoch error.
 On an M5 Ultra, whose float32 assignment takes another route, DEEP, SPACEV,
-FB-SSNPP and ImageNet-CLIP gave −0.87%, −1.33%, −0.35% and −1.38% at one
-epoch, −0.22%, −0.62%, −0.17% and −0.56% at two and −0.31%, −0.55%, −0.22%
+FB-SSNPP and ImageNet-CLIP gave −0.92%, −1.45%, −0.51% and −1.49% at one
+epoch, −0.20%, −0.62%, −0.20% and −0.56% at two and −0.32%, −0.55%, −0.23%
 and −0.55% at three. There 35 of 36 seed-level comparisons favoured the cost
 rule; the other was +0.01%.
 
+A one-epoch fit gains most from following every split, because its closing
+pass is the whole fit: with the first later split alone (releases 0.1.8 to
+0.1.12) the one-epoch changes were −0.88%, −1.39%, −0.35%, −1.38% and −0.84%
+in the order of the table. All 15 one-epoch fits are lower now, by 0.03–0.31%
+and 0.15% on average; 14 of them made as many moves as before, so that the
+closing is what differs. From two epochs up few rows of the closing pass
+have more than one split to follow: the 18 of 30 fits that made as many
+moves as before changed by 0.001% at most, and the others by up to 0.06% in
+either direction, as repeated fits do.
+
 The differences are tenths of a percent. They matter because error falls so
-slowly with more epochs: the mass rule needs 1.3–1.7 epochs to match one epoch
+slowly with more epochs: the mass rule needs 1.4–1.8 epochs to match one epoch
 of the cost rule and 2.7 to more than 4 epochs to match two, against fits that
 take 6–11% longer at one epoch and 1–6% longer at two.
 
@@ -240,15 +268,21 @@ take 6–11% longer at one epoch and 1–6% longer at two.
   centroid to their second-nearest centroid, and assigns them afresh only
   where that one has moved too. It routes a split donor's earlier rows to the
   nearer of its two halves and rebuilds the means; its sharded classes close
-  from the rows after a centroid's last split instead. Here every row of a
-  moved centroid is assigned afresh, because the assignment kernels return
-  the margin to the second-nearest centroid but not its index. The routing
-  of a split donor's rows is the reference's. Scored on the same training
-  runs against a reimplementation of the reference's hand-over, assigning
-  afresh was 0.06% lower at one epoch and equal at more, on average over
-  five embedding datasets, and 0.2–2.4% lower on mixtures where most
-  centroids move. See the
-  [closing study](../benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md#closing-rule).
+  from the rows after a centroid's last split instead. Two things differ
+  here. Every row of a moved centroid is assigned afresh, because the
+  assignment kernels return the margin to the second-nearest centroid but
+  not its index. And a split donor's earlier rows follow every later split
+  in turn, where the reference's NumPy class (read on 2026-12-25) looks at
+  the first later split of a row's centroid alone, and at none where that
+  split's other half moved again. Both use the final positions. Scored on
+  the same training runs against a reimplementation of the reference's
+  hand-over, assigning afresh was 0.06% lower at one epoch and equal at
+  more, on average over five embedding datasets, and 0.2–2.4% lower on
+  mixtures where most centroids move; following every later split was a
+  further 0.15% lower at one epoch, in all ten fits, equal from 1.5 epochs
+  up, and 0.2–0.6 points lower on those mixtures. See the
+  [closing study](../benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md#closing-rule)
+  and the [later one](../benchmarks/experiments/cost-revival-lineage-2026-12-25/README.md).
 - **Splits stay inside the data's range.** The two halves are clipped to the
   per-feature range of the rows and initial centroids. EMA means never leave
   that range, so the magnitudes checked before training keep holding without
@@ -282,9 +316,10 @@ take 6–11% longer at one epoch and 1–6% longer at two.
 - Fewer than 2²¹ centroids: the selection stays inside the sort widths
   verified for MLX's Metal sort.
 - Measured on an M4 Max and an M5 Ultra with MLX 0.32.4. The kernels are
-  plain Metal and are not gated by device. On an M1 Ultra with MLX 0.31.1 the
-  float32 and float16 tests pass; native BF16 assignment needs MLX 0.32 there,
-  with either revival rule. Fits were not timed on M1-generation GPUs.
+  plain Metal and are not gated by device. On an M1 Ultra with MLX 0.32.4 the
+  tests pass. With MLX 0.29.0 and 0.31.1 the float32 and float16 tests pass
+  (run on the M4 Max); native BF16 assignment needs MLX 0.32, with either
+  revival rule. Fits were not timed on M1-generation GPUs.
 - The gains above are for dense embeddings at 16,384 to 65,536 centroids.
   The reference's reviewers report much larger gains on heavy-tailed tabular
   data, where the mass rule fails; that was not measured here.
@@ -295,14 +330,17 @@ take 6–11% longer at one epoch and 1–6% longer at two.
   centroids per mode, 41–74% of the moved centroids had their nearest
   centroid moving at the same check, and the moves did not die down. The
   outcome depended on the mixture. With 2,048 or 4,096 centroids and 100,000
-  or 200,000 rows the cost rule ended 6.7–11.3% below the mass rule at one,
+  or 200,000 rows the cost rule ended 6.9–11.6% below the mass rule at one,
   two and three epochs, on all 8 seeds. On three smaller mixtures (205 to 410
-  centroids, 20,000 to 40,000 rows) it ended between 9.8% below and 11.4%
-  above on average, and single seeds were up to 51% above, the worst of them
+  centroids, 20,000 to 40,000 rows) it ended between 10.4% below and 11.1%
+  above on average, and single seeds were up to 53% above, the worst of them
   after a check on the last step of training. The mass rule leaves such
   pairs alone. With overlapping modes, or more modes than centroids, the
   cost rule was 0.3–3.9% below on every seed. See
-  [`surplus.py` and `surplus_moves.py`](../benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md#more-centroids-than-separated-clusters).
+  [`surplus.py` and `surplus_moves.py`](../benchmarks/experiments/emeans-cost-revival-2026-11-24/README.md#more-centroids-than-separated-clusters);
+  the numbers here are those
+  [measured again](../benchmarks/experiments/cost-revival-lineage-2026-12-25/README.md#more-centroids-than-separated-clusters)
+  with the present closing.
 
 ## Metal implementation and precision
 

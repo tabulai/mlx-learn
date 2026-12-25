@@ -46,7 +46,7 @@ CASES = [
     (8192, 4096, 32, 200_000, 3.0),
 ]
 HELD_OUT = 20_000
-RULES = ("ema", "none", "post", "twin", "handover", "searchtwin", "fresh", "none/ema-touched")
+RULES = ("ema", "none", "post", "twin", "handover", "searchtwin", "lineage", "fresh", "none/ema-touched")
 
 
 def mixture(modes, d, n, spread):

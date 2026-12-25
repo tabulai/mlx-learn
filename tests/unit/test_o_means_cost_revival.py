@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from mlxlearn.cluster._e_means import REMOVAL_THRESHOLD, epoch_seed
+from tests.unit.test_e_means_cost_revival import _follow_splits, _random_splits, _split_table
 
 
 @pytest.fixture
@@ -357,7 +358,7 @@ def test_second_scan_takes_new_batch_sizes_without_new_kernels(metal, monkeypatc
 
 
 def _reroute_case(seed, n, k, d, rows, *, weighted):
-    """Closing rows with every kind of entry: counted rows, uncounted ones, twins and ties."""
+    """Closing rows with every kind of entry: counted rows, uncounted ones, rows that follow splits, and ties."""
     from mlxlearn._kernels.o_means import UNCOUNTED
 
     rng = np.random.default_rng(seed)
@@ -370,12 +371,20 @@ def _reroute_case(seed, n, k, d, rows, *, weighted):
     # A stale row is part of no sum and was found a centroid; the others are held where they were counted.
     labels = np.where(stale, rng.integers(0, k, size=rows), held).astype(np.uint32)
     counted = np.where(stale, UNCOUNTED, held).astype(np.uint32)
-    twins = np.where(stale | (rng.random(rows) < 0.4), -1, rng.integers(0, k, size=rows)).astype(np.int32)
+    splits, moved_at = _random_splits(rng, k, np.sort(rng.choice(np.arange(1, rows + 1), size=min(rows, 9),
+                                                                  replace=False)))
+    # Two last splits between the duplicates, from either side.
+    splits += [(rows + 1, {0: k - 1}), (rows + 2, {k - 1: 0})]
+    moved_at[k - 1], moved_at[0] = rows + 1, rows + 2
+    # A row follows the splits after its assignment; a stale row and some others follow none.
+    end = rows + 2
+    since = np.where(stale | (rng.random(rows) < 0.3), end, np.arange(rows)).astype(np.int32)
     if rows > 3:
+        # A tie that keeps centroid 0, a tie that leaves its duplicate for it, and a row that follows nothing.
         counted[:3] = labels[:3] = (0, k - 1, 1)
-        twins[:3] = (k - 1, 0, 1)  # two ties between duplicates, and a centroid that is its own twin
+        since[:3] = (rows, rows + 1, end)
     weights = rng.uniform(0.35, 1.0, size=rows).astype(np.float32) if weighted else None
-    return data, centers, order, counted, labels, twins, weights
+    return data, centers, order, counted, labels, since, (splits, moved_at), weights
 
 
 @pytest.mark.gpu
@@ -386,28 +395,30 @@ def _reroute_case(seed, n, k, d, rows, *, weighted):
 def test_reroute_moves_only_the_rows_whose_centroid_changed(metal, n, k, d, rows, precision, weighted):
     from mlxlearn._kernels.o_means import UNCOUNTED, reroute_stats
 
-    data, centers, order, counted, labels, twins, weights = _reroute_case(n + k + d, n, k, d, rows,
-                                                                          weighted=weighted)
+    data, centers, order, counted, labels, since, (splits, moved_at), weights = _reroute_case(
+        n + k + d, n, k, d, rows, weighted=weighted)
     half = precision == "bfloat16"
     moved, routed = (np.asarray(value) for value in reroute_stats(
-        metal.array(data), metal.array(order), metal.array(counted), metal.array(labels), metal.array(twins),
-        metal.array(centers), None if weights is None else metal.array(weights), half=half))
+        metal.array(data), metal.array(order), metal.array(counted), metal.array(labels), metal.array(since),
+        _split_table(k, splits, moved_at), metal.array(centers),
+        None if weights is None else metal.array(weights), half=half))
     seen = (_bf16(data[order]) if half else data[order]).astype(np.float64)
     positions = centers.astype(np.float64)
-    other = np.where(twins < 0, labels, twins)
-    own_distance = ((seen - positions[labels]) ** 2).sum(1)
-    other_distance = ((seen - positions[other]) ** 2).sum(1)
-    switch = (other_distance < own_distance) | ((other_distance == own_distance) & (other < labels))
-    expected = np.where(switch, other, labels)
     # Float32 sums may order two distances that float64 holds a rounding apart.
-    close = np.abs(other_distance - own_distance) <= 1e-5 * np.maximum(own_distance, 1e-30)
-    decided = ~close | (centers[other] == centers[labels]).all(1)
-    assert decided.sum() >= rows - 1
+    walks = [_follow_splits(seen[row], labels[row], since[row], splits, moved_at, positions, margin=1e-5)
+             for row in range(rows)]
+    expected, decided = np.array([walk[0] for walk in walks]), np.array([walk[2] for walk in walks])
+    hops = np.array([len(walk[1]) for walk in walks])
+    assert decided.sum() >= rows - 2
     np.testing.assert_array_equal(routed[decided], expected[decided])
-    assert routed.dtype == np.uint32 and np.isin(routed, np.stack((labels, other))).all()
-    assert (routed[twins < 0] == labels[twins < 0]).all()
+    assert routed.dtype == np.uint32
+    assert (routed[since == rows + 2] == labels[since == rows + 2]).all()
     if rows > 3:
         assert routed[0] == 0 and routed[1] == 0 and routed[2] == 1
+    if rows > 200:
+        # Rows that follow several splits, and rows that end beyond the first one they follow.
+        beyond = [row for row, (final, met, _) in enumerate(walks) if final not in (labels[row], *met[:1])]
+        assert (hops >= 2).any() and len(beyond) >= 3
     # A row that changed centroid arrives with its offset from the new centroid
     # and, if it was counted, leaves with its offset from the old one.
     weight = np.ones(rows) if weights is None else weights.astype(np.float64)
@@ -436,17 +447,29 @@ def test_reroute_reads_no_row_that_stays_and_takes_any_number_of_rows(metal, mon
     from mlxlearn._kernels import o_means
     from mlxlearn._kernels.o_means import reroute_stats
 
-    data, centers, order, counted, labels, twins, weights = _reroute_case(3, 900, 12, 40, 700, weighted=True)
-    arrays = [metal.array(value) for value in (data, order, counted, labels, twins, centers, weights)]
+    data, centers, order, counted, labels, since, (splits, moved_at), weights = _reroute_case(
+        3, 900, 12, 40, 700, weighted=True)
+    table = _split_table(12, splits, moved_at)
+    arrays = [metal.array(value) for value in (data, order, counted, labels, since)] + [
+        table, metal.array(centers), metal.array(weights)]
     whole = [np.asarray(value) for value in reroute_stats(*arrays)]
-    # Rows that are held where they were counted move nothing, whatever their coordinates.
-    stay = [arrays[0] * np.float32("nan"), arrays[1], arrays[2], arrays[2], metal.full((700,), -1, dtype=metal.int32),
-            arrays[5], arrays[6]]
-    stay[2] = stay[3] = metal.array(np.where(counted == o_means.UNCOUNTED, 0, counted).astype(np.uint32))
+    # Rows that are held where they were counted and follow no split move
+    # nothing, whatever their coordinates.
+    held = metal.array(np.where(counted == o_means.UNCOUNTED, 0, counted).astype(np.uint32))
+    stay = [arrays[0] * np.float32("nan"), arrays[1], held, held, metal.full((700,), 702, dtype=metal.int32),
+            *arrays[5:]]
     moved, routed = (np.asarray(value) for value in reroute_stats(*stay))
     assert not moved.any()
-    np.testing.assert_array_equal(routed, np.asarray(stay[2]))
-    # The number of rows is passed as data: one kernel serves every count, and long inputs go in parts.
+    np.testing.assert_array_equal(routed, np.asarray(held))
+    # So do rows whose centroid was never split.
+    stay[4], stay[5] = arrays[4], _split_table(12, [], moved_at)
+    moved, routed = (np.asarray(value) for value in reroute_stats(*stay))
+    assert not moved.any()
+    np.testing.assert_array_equal(routed, np.asarray(held))
+    # The numbers of rows and of splits are passed as data, not as template
+    # values: no count compiles a kernel of its own, and long inputs go in
+    # parts. (MLX binds an input of fewer than eight elements in another way,
+    # so a part that short has its variant.)
     kernel, templates = o_means._kernel("reroute"), []
 
     def recording(**arguments):
@@ -462,29 +485,72 @@ def test_reroute_reads_no_row_that_stays_and_takes_any_number_of_rows(metal, mon
     np.testing.assert_array_equal(parts[1], whole[1])
     np.testing.assert_allclose(parts[0], whole[0], rtol=1e-5, atol=1e-4)
     for rows in (1, 65):
-        cut = [arrays[0]] + [value[:rows] for value in arrays[1:5]] + [arrays[5], arrays[6][:rows]]
+        cut = [arrays[0]] + [value[:rows] for value in arrays[1:5]] + [
+            _split_table(12, splits[:rows % 4], moved_at), arrays[6], arrays[7][:rows]]
         assert reroute_stats(*cut)[1].shape == (rows,)
     assert len(set(templates)) == 1
-    empty = reroute_stats(arrays[0], *(value[:0] for value in arrays[1:5]), arrays[5])
+    empty = reroute_stats(arrays[0], *(value[:0] for value in arrays[1:5]), table, arrays[6])
     assert empty[1].shape == (0,) and empty[0].shape == (12, 40) and not np.asarray(empty[0]).any()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("half", [False, True])
+def test_reroute_takes_splits_at_consecutive_times_and_the_lower_index_at_a_tie(metal, half):
+    from mlxlearn._kernels.e_means import split_table
+    from mlxlearn._kernels.o_means import reroute_stats
+
+    # One feature. Centroid 0 at 0 is split three times in a row: by centroid
+    # 1 at -64, by centroid 2 at 16 and by centroid 3, which sits at 0 too.
+    # Centroid 5 at 32 is split by centroid 4, which sits at 32 too, and
+    # centroid 4 is split right afterwards by centroid 6 at 48.
+    centers = np.array([[0.0], [-64.0], [16.0], [0.0], [32.0], [32.0], [48.0]], np.float32)
+    table = split_table(7, donors=[0, 0, 0, 5, 4], children=[1, 2, 3, 4, 6], times=[11, 12, 13, 11, 12])
+    rows = np.array([[1.0], [12.0], [-40.0], [31.0], [44.0], [44.0], [44.0], [12.0], [12.0]], np.float32)
+    labels = np.array([0, 0, 0, 5, 5, 4, 4, 0, 0], np.uint32)
+    since = np.array([3, 3, 3, 3, 3, 3, 12, 12, 11], np.int32)
+    moved, routed = reroute_stats(metal.array(rows), metal.arange(9, dtype=metal.int32), metal.array(labels),
+                                  metal.array(labels), metal.array(since), table, metal.array(centers), half=half)
+    # Row 0 stays through all three splits of centroid 0: at the tie with
+    # centroid 3 the lower index keeps it. Row 1 passes the first split and
+    # takes the one right after it. Row 2 goes to centroid 1, which is not
+    # split again. Row 3 is at centroid 5 when centroid 4 takes a half at the
+    # same position: the lower index has it. Row 4 goes the same way and then
+    # follows the split of the centroid it went to. Row 5 takes that split
+    # from centroid 4 itself; row 6 was assigned after it and stays. Row 7 was
+    # assigned after the first two splits of centroid 0 and meets the tie
+    # alone; row 8 was assigned at the time of the first and takes the second.
+    assert np.asarray(routed).tolist() == [0, 2, 1, 4, 6, 6, 4, 0, 2]
+    expected = np.zeros((7, 1))
+    for row, (was, now) in enumerate(zip(labels.tolist(), np.asarray(routed).tolist(), strict=True)):
+        if was != now:
+            expected[now] += rows[row] - centers[now]
+            expected[was] -= rows[row] - centers[was]
+    np.testing.assert_allclose(np.asarray(moved), expected, rtol=0, atol=1e-6)
 
 
 @pytest.mark.gpu
 def test_reroute_checks_its_operands(metal):
     from mlxlearn._kernels.o_means import reroute_stats
 
-    data, centers, order, counted, labels, twins, weights = _reroute_case(5, 60, 6, 8, 50, weighted=True)
-    arrays = [metal.array(value) for value in (data, order, counted, labels, twins, centers, weights)]
+    data, centers, order, counted, labels, since, (splits, moved_at), weights = _reroute_case(
+        5, 60, 6, 8, 50, weighted=True)
+    table = _split_table(6, splits, moved_at)
+    arrays = [metal.array(value) for value in (data, order, counted, labels, since)] + [
+        table, metal.array(centers), metal.array(weights)]
     with pytest.raises(ValueError, match="uint32"):
         reroute_stats(arrays[0], arrays[1], arrays[2].astype(metal.int32), *arrays[3:])
     with pytest.raises(ValueError, match="one entry per closing row"):
         reroute_stats(*arrays[:4], arrays[4][:-1], *arrays[5:])
     with pytest.raises(ValueError, match="one entry per closing row"):
-        reroute_stats(*arrays[:6], arrays[6][:-1])
+        reroute_stats(*arrays[:7], arrays[7][:-1])
     with pytest.raises(ValueError, match="same number of columns"):
-        reroute_stats(*arrays[:5], arrays[5][:, :-1], arrays[6])
+        reroute_stats(*arrays[:6], arrays[6][:, :-1], arrays[7])
     with pytest.raises(ValueError, match="float32 matrices"):
         reroute_stats(arrays[0].astype(metal.bfloat16), *arrays[1:])
+    with pytest.raises(ValueError, match="one offset per centroid"):
+        reroute_stats(*arrays[:5], _split_table(4, [], moved_at), metal.array(np.tile(centers, (2, 1))), arrays[7])
+    with pytest.raises(ValueError, match="uint32 children"):
+        reroute_stats(*arrays[:5], table._replace(children=table.children.astype(metal.int32)), *arrays[6:])
 
 
 def _reference_plan(removal, usage, lengths):
@@ -517,9 +583,9 @@ def _oracle_fit(x, init, axes, *, seed, passes, batch, peak, n_cells, n_probe, r
     row whose centroid was moved onto a donor afterwards is assigned again to
     the final centroids, with the search of the probed cells once every
     centroid is filed again under its nearest cell centre, and no links. A
-    row whose centroid was split afterwards goes to the nearer of that
-    centroid and the one that took the other half at the first such split,
-    unless that one moved again. With ``cell_steps`` only that many leading
+    row whose centroid was split afterwards follows the splits in turn, at
+    each one to the nearer of its centroid and the one that took the other
+    half (``_follow_splits``). With ``cell_steps`` only that many leading
     batches search through the cells; everything after them, the closing
     included, searches every centroid, as a fit does that ``auto`` returns to
     the full search. Returns
@@ -608,7 +674,8 @@ def _oracle_fit(x, init, axes, *, seed, passes, batch, peak, n_cells, n_probe, r
                         moved_at[target] = len(seen)
             step += 1
     routed = np.array(assigned)
-    kinds = {"stale": 0, "twins": 0, "switched": 0, "expired": 0, "stale_not_nearest": 0}
+    kinds = {"stale": 0, "followed": 0, "switched": 0, "expired": 0, "chained": 0, "beyond_first": 0,
+             "stale_not_nearest": 0}
     cell = _nearest(centers, centres)
     occupied = np.bincount(cell, minlength=n_cells) > 0
     unlinked = np.full(k, -1, dtype=np.int64)
@@ -623,18 +690,17 @@ def _oracle_fit(x, init, axes, *, seed, passes, batch, peak, n_cells, n_probe, r
             kinds["stale"] += 1
             kinds["stale_not_nearest"] += routed[rank] != np.argmin(((x[row] - centers) ** 2).sum(1))
             continue
-        later = [(time, halves[label]) for time, halves in splits if time > rank and label in halves]
-        if not later:
-            continue
-        time, twin = later[0]
-        if moved_at[twin] != time:
-            kinds["expired"] += 1
-            continue
-        own, other = ((x[row] - centers[label]) ** 2).sum(), ((x[row] - centers[twin]) ** 2).sum()
-        kinds["twins"] += 1
-        if other < own or (other == own and twin < label):
-            routed[rank] = twin
-            kinds["switched"] += 1
+        routed[rank], met, _ = _follow_splits(x[row], label, rank, splits, moved_at, centers)
+        later = [moved_at[halves[label]] == time for time, halves in splits if time > rank and label in halves]
+        kinds["followed"] += bool(met)
+        kinds["switched"] += routed[rank] != label
+        kinds["chained"] += len(met) > 1
+        # The first later split's other half moved again: the row passes over it.
+        kinds["expired"] += bool(later) and not later[0]
+        # Rows that the first later split alone would leave at another centroid.
+        first = _follow_splits(x[row], label, rank, [s for s in splits if s[0] > rank and label in s[1]][:1],
+                               moved_at, centers)[0]
+        kinds["beyond_first"] += routed[rank] != first
     rows_seen, weights = np.array(seen), np.array(weights)
     closing = centers.copy()
     for centroid in range(k):
@@ -693,8 +759,12 @@ def test_training_with_cost_revival_matches_independent_double_oracle(
     rows, weights, routed, kinds = expected[4]
     assert expected[3] >= 6 and kinds["window_moves"] >= 3
     # The closing rows hold stale rows, rows that stay with a split centroid
-    # and rows that go to its twin.
-    assert kinds["stale"] and 0 < kinds["switched"] < kinds["twins"]
+    # and rows that leave it.
+    assert kinds["stale"] and 0 < kinds["switched"] < kinds["followed"]
+    if len(passes) < 3:
+        # Where the closing rows are those of the whole fit, rows follow more
+        # than one split and end where the first one alone would not leave them.
+        assert kinds["chained"] and kinds["beyond_first"]
     assert int(result.split_count.item()) == expected[3]
     np.testing.assert_array_equal(np.asarray(result.assignments), expected[2])
     np.testing.assert_allclose(np.asarray(result.ema_centers), expected[0], rtol=3e-5, atol=3e-5)
@@ -785,17 +855,19 @@ def test_closing_does_not_depend_on_how_many_checks_are_kept_at_once(
     import mlxlearn.cluster._e_means as module
     from mlxlearn.cluster import OMeans
 
-    # One byte keeps a single revival check at a time, so that every check is
-    # swept by itself and earlier rows take their twins from later sweeps.
+    # One byte keeps a single revival check on the GPU at a time, so that
+    # every check is read back by itself while training runs.
     if stash_bytes is not None:
         monkeypatch.setattr(module, "_CLOSING_STASH_BYTES", stash_bytes)
     x, expected, options = _oracle_case(metal, passes, recency, 2)
     kinds = expected[4][3]
-    assert kinds["stale"] and 0 < kinds["switched"] < kinds["twins"]
+    assert kinds["stale"] and 0 < kinds["switched"] < kinds["followed"]
     if recency:
-        # The closing rows of one and a half passes show every case: rows whose
-        # twin moved again, a centroid split twice and one left without rows.
+        # The closing rows of one and a half passes show every case: rows that
+        # pass over a split whose other half moved again, rows that follow
+        # several splits, a centroid split twice and one left without rows.
         assert kinds["expired"] and kinds["split_again"] and kinds["without_rows"]
+        assert kinds["chained"] and kinds["beyond_first"]
     model = OMeans(max_iter=epochs, assignment="two_level", **options)
     result = model.train_device(model.prepare_device(x), capture_assignments=True)
     np.testing.assert_array_equal(np.asarray(result.assignments), expected[2])
@@ -837,7 +909,7 @@ def test_a_fit_that_auto_returns_to_the_full_search_closes_with_it(metal, monkey
               "bounds": tuple(np.asarray(bound).astype(np.float64) for bound in prepared.bounds)}
     expected = _oracle_fit(x, np.asarray(prepared.initial), axes, cell_steps=1, **shared)
     kinds = expected[4][3]
-    assert kinds["stale"] > 20 and kinds["stale_not_nearest"] == 0 and 0 < kinds["switched"] < kinds["twins"]
+    assert kinds["stale"] > 20 and kinds["stale_not_nearest"] == 0 and 0 < kinds["switched"] < kinds["followed"]
     assert int(result.split_count.item()) == expected[3]
     np.testing.assert_array_equal(np.asarray(result.assignments), expected[2])
     np.testing.assert_allclose(np.asarray(result.ema_centers), expected[0], rtol=3e-5, atol=3e-5)
@@ -943,6 +1015,30 @@ def test_one_pass_closes_with_the_weighted_mean_of_the_rows_under_the_captured_l
     if precision == "bfloat16":
         # The rounded rows differ from the float32 ones by far more than the tolerance.
         assert np.abs(seen - x).max() > 1e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
+def test_closing_compares_rows_with_the_float32_positions_of_the_centroids(metal, monkeypatch, precision):
+    from mlxlearn.cluster import OMeans, _o_means
+
+    # The walk down the splits compares the rows, in the precision of their
+    # batch, with the running float32 positions: not with their BF16 values.
+    x, _, options = _oracle_case(metal, [160, 320], True, 2)
+    walked, halves, route = [], [], _o_means.reroute_stats
+
+    def recording(data, order, counted, labels, since, splits, centers, weights=None, *, half=False):
+        walked.append(np.array(centers))
+        halves.append(half)
+        return route(data, order, counted, labels, since, splits, centers, weights, half=half)
+
+    monkeypatch.setattr(_o_means, "reroute_stats", recording)
+    model = OMeans(max_iter=1.5, assignment="two_level", precision=precision, **options)
+    result = model.train_device(model.prepare_device(x))
+    assert len(walked) == 1 and halves == [precision == "bfloat16"]
+    running = np.asarray(result.ema_centers)
+    assert walked[0].dtype == np.float32 and (running != _bf16(running)).any()
+    np.testing.assert_array_equal(walked[0], running)
 
 
 @pytest.mark.gpu

@@ -185,13 +185,14 @@ class OMeans(EMeans):
     recency-weighted mean, whose rows are those of the whole fit, as for the
     mean of the last pass: a row whose centroid was moved onto a donor
     afterwards is assigned again to the final centroids, and a row whose
-    centroid was split afterwards goes to the nearer of that centroid and
-    the one that took the other half. The rows of moved centroids are
-    assigned again with the search of the fit: the two-level search, once
-    the final centroids are filed in the cells again, or the full search.
-    This keeps the labels and the order of the closing rows on the GPU, about
-    ten bytes per row while training and 60 to 75 for a moment when it ends,
-    and reads one mask of the rows back to the host.
+    centroid was split afterwards follows the splits in turn, at each one to
+    the nearer of its centroid and the one that took the other half. The
+    rows of moved centroids are assigned again with the search of the fit:
+    the two-level search, once the final centroids are filed in the cells
+    again, or the full search. This keeps the labels and the order of the
+    closing rows on the GPU, about ten bytes per row while training and 37
+    to 45 for a moment when it ends, and reads the revival checks and one
+    mask of the rows back to the host.
 
     Labels captured during training come from the approximate search against
     moving centroids. ``labels_``, ``predict`` and ``score`` always use a full
@@ -321,13 +322,16 @@ class OMeans(EMeans):
         ``batches`` the ``(weight, rows)`` of their training batches, or None
         where every row counts alike. The rule is e-means'
         (:class:`ClosingLog`): a stale row is assigned again to the final
-        centroids, with ``search``, and a twin row goes to the nearer of its
-        centroid and its twin. The closing sums hold every row under the
-        centroid it was assigned to, except the stale rows, which were dropped
-        when their centroid moved. So only a row whose centroid changes is
-        read again, and the rows each centroid holds in the end are counted
-        batch by batch with integer atomics, as exactly as training counts
-        them. One host read finds the stale rows. The full search and the
+        centroids, with ``search``, and a row whose centroid was split
+        afterwards follows the splits, each time to the nearer of the two
+        centroids. The closing sums hold every row under the centroid it was
+        assigned to, except the stale rows, which were dropped when their
+        centroid moved. So only a row that is stale or has a split to follow
+        is read again, only a row whose centroid changes is moved between the
+        sums, and the rows each centroid holds in the end are counted batch
+        by batch with integer atomics, as exactly as training counts them.
+        The host reads the revival checks and one row mask, which finds the
+        stale rows. The full search and the
         BF16 gather are compiled per number of rows: ``padded`` pads the calls
         that assign the stale rows to sizes that recur, and the two-level
         search, which takes any number of rows, gathers them without that
@@ -335,7 +339,7 @@ class OMeans(EMeans):
         the weight each centroid holds, and the final labels.
         """
         bf16, k = self.precision == "bfloat16", int(self.n_clusters)
-        labels, stale, twins = log.finish()
+        labels, stale, since, splits = log.finish()
         counted = current = labels
         positions = np.flatnonzero(np.asarray(stale))
         if positions.size:
@@ -358,7 +362,7 @@ class OMeans(EMeans):
             counted = mx.where(stale, mx.array(UNCOUNTED, mx.uint32), labels)
         weights = None if batches is None else mx.array(np.repeat(
             np.array([weight for weight, _ in batches], np.float32), [rows for _, rows in batches]))
-        moved, routed = reroute_stats(data, order, counted, current, twins, centers, weights, half=bf16)
+        moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights, half=bf16)
         if batches is None:
             return moved, histogram(routed, k).astype(mx.float32), routed
         # One float32 accumulator per centroid over the whole fit would round
@@ -375,13 +379,17 @@ class OMeans(EMeans):
         """Run a complete fit from prepared inputs, returning resident outputs.
 
         Reusing ``prepared`` restarts from the same initial centers and seed.
-        Nothing is read back from the GPU between batches. Optional labels
-        are captured during the final pass with the training search; rows it
-        did not visit have label -1. With ``revival='cost'`` a fit in which
+        Nothing is read back from the GPU between batches, but for the
+        revival checks named below. Optional labels are captured during the
+        final pass with the training search; rows it did not visit have
+        label -1. With ``revival='cost'`` a fit in which
         centroids moved while its closing rows were assigned ends by sorting
-        those rows out (see the class notes): one row mask is read back to
-        find the rows of moved centroids, and they are assigned again. The
-        captured labels are then those the closing means were taken over.
+        those rows out (see the class notes): the revival checks and one row
+        mask are read back, the mask to find the rows of moved centroids,
+        which are assigned again. The captured labels are then those the
+        closing means were taken over. The checks are kept on the GPU until
+        then, one int32 per centroid each; where they would exceed 128 MiB
+        (512 checks at 65,536 centroids) they are read back during training.
         """
         if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != self._configuration_signature():
             raise ValueError("prepared inputs do not match this estimator configuration")

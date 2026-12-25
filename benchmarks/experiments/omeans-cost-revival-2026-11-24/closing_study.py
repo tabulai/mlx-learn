@@ -27,29 +27,41 @@ Rules that adjust the closing sums at each move, with nothing kept per row:
 Rules that keep the labels of the closing rows and sort them out at the end
 (``ClosingLog`` of e-means):
 
-  reroute   a row whose centroid moved afterwards is assigned again to the
-            final centroids with a full search; a row whose centroid was split
-            afterwards goes to the nearer of that centroid and the one that
-            took the other half (what ``EMeans`` does for its last pass, and
+  search    a row whose centroid moved afterwards (a stale row) is assigned
+            again to the final centroids with a full search; nothing else
+  reroute   as ``search``, and a row whose centroid was split afterwards goes
+            to the nearer of that centroid and the one that took the other
+            half at the first such split, unless that one moved again (the
+            library's closing until the lineage replaced it)
+  lineage   as ``search``, and a row whose centroid was split afterwards
+            follows the splits in turn: at each one it goes to the nearer of
+            its centroid and the other half, and then follows the later
+            splits of the centroid it went to; a split whose other half moved
+            again is passed over (what ``EMeans`` does for its last pass, and
             ``OMeans`` under the full search)
-  reroute/2level
-            as ``reroute``, the rows of moved centroids assigned again with
-            the two-level search over the final cells and links
-  reroute/refiled
-            as ``reroute/2level`` after filing the final centroids in the
-            cells again, without links (what ``OMeans`` does under the
-            two-level search)
-  search    as ``reroute`` without the second step
-  lineage   as ``reroute``, but a row follows every later split of its
-            centroid in turn, not only the first: after each split it goes to
-            the nearer half and then follows that centroid's next split
-            (evaluated on the host; not implemented in the library)
+  .../2level
+            the stale rows assigned again with the two-level search over the
+            cells and links as training left them
+  .../refiled
+            the same after filing the final centroids in the cells again,
+            without links (``lineage/refiled`` is what ``OMeans`` does under
+            the two-level search)
+  lineage/all
+            as ``lineage``, but a row takes the nearest of all the centroids
+            its splits lead to, down every branch, where ``lineage`` decides
+            at each split and follows one branch (a kernel of this script;
+            not implemented in the library)
   again     every closing row is assigned again to the final centroids with a
             full search (one more assignment of the closing rows: the bound)
 
 Below two epochs each of these is the recency-weighted mean of its rows, and
 ``.../uniform`` is the same rule with every closing row counting alike.
 ``ema`` returns the EMA positions.
+
+The ``lineage`` rules walk the splits with the library's kernel. The same
+walk written on the host from the recorded checks (``lineage`` below) is
+compared with it row by row; a record's ``lineage_host_differs`` counts the
+rows on which the two end at different centroids.
 """
 
 from __future__ import annotations
@@ -73,9 +85,9 @@ from mlxlearn._kernels.e_means import (  # noqa: E402
     assign,
     batch_stats,
     ema_update,
+    lineage_route,
     removal_stats,
     removal_update,
-    twin_route,
 )
 from mlxlearn._kernels.o_means import (  # noqa: E402
     build_cells,
@@ -99,8 +111,11 @@ from mlxlearn.cluster._recipe import scheduled_alpha  # noqa: E402
 
 FAMILIES = ("plain", "halve", "shift", "clear", "mover")
 SEARCH_ROWS = 32768
-SHOWN = ("ema", "plain", "halve", "shift", "first", "search", "reroute", "reroute/2level", "reroute/refiled",
-         "reroute/uniform", "lineage", "again", "again/uniform")
+SHOWN = ("ema", "plain", "halve", "shift", "first", "search", "reroute", "reroute/refiled", "lineage",
+         "lineage/2level", "lineage/refiled", "lineage/uniform", "lineage/all", "lineage/all/refiled", "again",
+         "again/uniform")
+# Deepest chain of splits ``lineage/all`` walks down; deeper branches are not entered.
+TREE_DEPTH = 24
 
 
 def displaced(sums, counts, plan, before, after):
@@ -127,56 +142,178 @@ def after_move(name, pair, plan, before, after):
     return mx.where(cleared[:, None], 0.0, sums), mx.where(cleared, 0.0, counts)
 
 
+def _by_donor(events, span):
+    """The splits of ``events`` sorted by donor and time: donors, children, times, and their sort key."""
+    source = np.concatenate([donors for _, donors, _ in events]).astype(np.int64)
+    target = np.concatenate([children for _, _, children in events]).astype(np.int64)
+    born = np.concatenate([np.full(len(donors), time) for time, donors, _ in events]).astype(np.int64)
+    by = np.argsort(source * span + born, kind="stable")
+    return source[by], target[by], born[by], (source * span + born)[by]
+
+
+def first_twins(labels, stale, events, moved_at):
+    """The other half of the first later split of each row's centroid, or -1.
+
+    A stale row has none, and neither has a row whose first later split gave
+    its other half to a centroid that moved again: the rule of ``reroute``.
+    """
+    twins = np.full(len(labels), -1, np.int64)
+    if not sum(len(donors) for _, donors, _ in events):
+        return twins
+    span = len(labels) + 1
+    source, target, born, key = _by_donor(events, span)
+    position = np.searchsorted(key, labels * span + np.arange(len(labels)), side="right")
+    inside = position < len(key)
+    position = np.minimum(position, len(key) - 1)
+    follows = inside & (source[position] == labels) & ~stale
+    child, time = target[position], born[position]
+    return np.where(follows & (moved_at[child] == time), child, twins)
+
+
+def nearer(batch, labels, twins, centers):
+    """Each row's label, or its twin where that one is nearer (the lower index at equal distance)."""
+    other = mx.where(twins < 0, labels.astype(mx.int32), twins)
+    near = mx.sum(mx.square(batch - centers[labels]), axis=1)
+    far = mx.sum(mx.square(batch - centers[other]), axis=1)
+    return mx.where((far < near) | ((far == near) & (other < labels.astype(mx.int32))), other,
+                    labels.astype(mx.int32)).astype(mx.uint32)
+
+
+def tree_route(x, labels, since, splits, centers):
+    """The nearest of all the centroids each row's later splits lead to.
+
+    Where :func:`mlxlearn._kernels.e_means.lineage_route` decides at each
+    split and follows the half it took, this walks down every branch: the
+    row's centroid, the other half of each of its later splits, the other
+    halves of their later splits, and so on. Returns uint32 labels and the
+    number of centroids each row was compared with.
+    """
+    n, d = x.shape
+    kernel = mx.fast.metal_kernel(
+        name="omeans_study_tree_route",
+        input_names=["x", "labels", "since", "offsets", "times", "children", "centers", "shape"],
+        output_names=["routed", "visited"], source=r"""
+        const uint row = thread_position_in_grid.x / 32;
+        const uint lane = thread_index_in_simdgroup;
+        if (row >= uint(shape[0])) return;
+        const uint own = uint(labels[row]);
+        uint best = own, seen = 0;
+        float nearest = 0;
+        uint event = uint(offsets[own]), last = uint(offsets[own + 1]);
+        while (event < last && int(times[event]) <= int(since[row])) ++event;
+        if (event < last) {
+            for (uint f = lane; f < D; f += 32) {
+                const float a = float(x[row * D + f]) - centers[own * D + f];
+                nearest += a * a;
+            }
+            nearest = metal::simd_sum(nearest);
+        }
+        uint kept_event[DEPTH], kept_last[DEPTH];
+        uint depth = 0;
+        while (true) {
+            if (event >= last) {
+                if (depth == 0) break;
+                --depth;
+                event = kept_event[depth];
+                last = kept_last[depth];
+                continue;
+            }
+            const uint other = uint(children[event]);
+            const int born = int(times[event]);
+            ++event;
+            float far = 0;
+            for (uint f = lane; f < D; f += 32) {
+                const float b = float(x[row * D + f]) - centers[other * D + f];
+                far += b * b;
+            }
+            far = metal::simd_sum(far);
+            ++seen;
+            if (far < nearest || (far == nearest && other < best)) {
+                best = other;
+                nearest = far;
+            }
+            // The other half's own later splits.
+            uint next = uint(offsets[other]);
+            const uint stop = uint(offsets[other + 1]);
+            while (next < stop && int(times[next]) <= born) ++next;
+            if (next < stop && depth < DEPTH) {
+                kept_event[depth] = event;
+                kept_last[depth] = last;
+                ++depth;
+                event = next;
+                last = stop;
+            }
+        }
+        if (lane == 0) {
+            routed[row] = best;
+            visited[row] = seen;
+        }
+        """)
+    return kernel(inputs=[x, labels, since, *splits, centers, mx.array([n] + [0] * 7, mx.int32)],
+                  template=[("D", d), ("DEPTH", TREE_DEPTH)], grid=(n * 32, 1, 1), threadgroup=(256, 1, 1),
+                  output_shapes=[(n,), (n,)], output_dtypes=[mx.uint32, mx.uint32], stream=mx.gpu)
+
+
 class Finished:
     """A closing log after training, from which several closings start alike."""
 
-    def __init__(self, log, *, twins=True):
-        labels, stale, twin = log.finish()
-        mx.eval(labels, stale, twin)
+    def __init__(self, log, events):
+        labels, stale, since, splits = log.finish()
+        mx.eval(labels, stale, since, *splits)
         self.done = log.done
-        self._labels = np.array(labels)
-        self.stale = stale
-        self.twins = twin if twins else mx.full(twin.shape, -1, mx.int32)
+        self.labels = np.array(labels).astype(np.int64)
+        self.stale = np.array(stale)
+        self.since, self.splits = since, splits
+        self.moved_at = np.array(log.moved_at).astype(np.int64)
+        self.twins = first_twins(self.labels, self.stale, events, self.moved_at)
+        self.visited = 0  # centroids ``lineage/all`` compared rows with
 
-    def finish(self):
-        # The closing writes into the labels: hand out a copy.
-        return mx.array(self._labels), self.stale, self.twins
 
-
-def rebuild(data, window, centers, k, finished, spans, search):
+def rebuild(data, window, centers, k, finished, spans, search, step):
     """Closing sums of the rows under their sorted-out labels (e-means' closing, written out).
 
-    The stale rows are assigned again with ``search``, the twin rows go to the
-    nearer of their centroid and its twin, and the sums are taken batch by
-    batch with the weights of ``spans``.
+    The stale rows are assigned again with ``search``. With ``step``
+    ``"lineage"`` the other rows follow the later splits of their centroid,
+    with ``"all"`` they take the nearest of all the centroids those splits
+    lead to, with ``"first"`` they go to the nearer of their centroid and the
+    other half of the first later split, and with ``"none"`` they stay. The sums
+    are taken batch by batch with the weights of ``spans``. Returns the sums,
+    the counts and the final labels.
     """
-    labels, stale, twins = finished.finish()
-    positions = np.flatnonzero(np.asarray(stale))
-    if positions.size:
-        found = []
-        for begin in range(0, len(positions), SEARCH_ROWS):
-            part = positions[begin:begin + SEARCH_ROWS]
-            # Pad by repetition: assignment kernels are compiled per number of rows.
-            padded = mx.array(np.resize(part, SEARCH_ROWS).astype(np.int32))
-            found.append(search(data[window[padded]])[:len(part)])
-            mx.eval(found[-1])
-        labels[mx.array(positions.astype(np.int32))] = found[0] if len(found) == 1 else mx.concatenate(found)
+    labels = finished.labels.copy()
+    positions = np.flatnonzero(finished.stale)
+    for begin in range(0, len(positions), SEARCH_ROWS):
+        part = positions[begin:begin + SEARCH_ROWS]
+        # Pad by repetition: assignment kernels are compiled per number of rows.
+        padded = mx.array(np.resize(part, SEARCH_ROWS).astype(np.int32))
+        labels[part] = np.asarray(search(data[window[padded]])[:len(part)])
+    labels, twins = mx.array(labels.astype(np.uint32)), mx.array(finished.twins.astype(np.int32))
     sums, counts = mx.zeros((k, data.shape[1]), mx.float32), mx.zeros((k,), mx.float32)
-    start = 0
+    start, routed = 0, []
     for stop, weight in spans:
         batch = data[window[start:stop]]
-        batch_sums, batch_counts = batch_stats(
-            batch, twin_route(batch, labels[start:stop], twins[start:stop], centers), k)
+        if step == "lineage":
+            final = lineage_route(batch, labels[start:stop], finished.since[start:stop], finished.splits, centers)
+        elif step == "all":
+            final, visited = tree_route(batch, labels[start:stop], finished.since[start:stop], finished.splits,
+                                        centers)
+            finished.visited += int(mx.sum(visited).item())
+        elif step == "first":
+            final = nearer(batch, labels[start:stop], twins[start:stop], centers)
+        else:
+            final = labels[start:stop]
+        batch_sums, batch_counts = batch_stats(batch, final, k)
         if weight is not None:
             batch_sums, batch_counts = weight * batch_sums, weight * batch_counts
         sums, counts = sums + batch_sums, counts + batch_counts
-        mx.eval(sums, counts)
+        routed.append(final)
+        mx.eval(sums, counts, final)
         start = stop
-    return sums, counts
+    return sums, counts, np.concatenate([np.asarray(part) for part in routed]).astype(np.int64)
 
 
-def lineage(labels, stale, events, moved_at, route, rounds=12):
-    """Follow every later split of each row's centroid, one split per round.
+def lineage(labels, stale, events, moved_at, route, rounds=64):
+    """Follow every later split of each row's centroid on the host, one split per round.
 
     ``labels`` are the closing rows' labels in the order of assignment, the
     stale ones already assigned again. ``events`` lists ``(time, donors,
@@ -188,12 +325,7 @@ def lineage(labels, stale, events, moved_at, route, rounds=12):
     if not sum(len(donors) for _, donors, _ in events):
         return labels, 0
     span = len(labels) + 1
-    source = np.concatenate([donors for _, donors, _ in events]).astype(np.int64)
-    target = np.concatenate([children for _, _, children in events]).astype(np.int64)
-    born = np.concatenate([np.full(len(donors), time) for time, donors, _ in events]).astype(np.int64)
-    by = np.argsort(source * span + born, kind="stable")
-    source, target, born = source[by], target[by], born[by]
-    key = source * span + born
+    source, target, born, key = _by_donor(events, span)
     # A row follows the splits after the moment it was assigned; a stale row follows none.
     since = np.where(stale, span, np.arange(len(labels)))
     used = 0
@@ -215,7 +347,7 @@ def lineage(labels, stale, events, moved_at, route, rounds=12):
 
 
 def fit(x, k, epochs, seed, revival, *, assignment="two_level", options=None, misses=False,
-        refile="schedule"):
+        refile="schedule", time_routes=False):
     """One float32 fit; returns the closing rules' centroids and details.
 
     ``refile="schedule"`` is the library's cadence for the cells. ``"check"``
@@ -382,26 +514,54 @@ def fit(x, k, epochs, seed, revival, *, assignment="two_level", options=None, mi
     detail = {"window_rows": log.done, "stale": 0, "twins": 0}
     closing_moves = int(sum(int(number.item()) for _, _, number, inside in moves if inside))
     if cost:
-        finished = Finished(log)
-        detail.update(stale=int(mx.sum(finished.stale).item()), twins=int(mx.sum(finished.twins >= 0).item()))
+        finished = Finished(log, events)
+        listed = int(np.asarray(finished.splits.offsets)[k])
+        detail.update(stale=int(finished.stale.sum()), twins=int((finished.twins >= 0).sum()),
+                      splits_followed=listed)
 
         def full_search(batch):
             return model._assign(batch, centers)[0]
 
-        def rerouted(log, spans, search=full_search):
-            return rebuild(data, window, centers, k, log, spans, search)
+        def rerouted(step, spans, search=full_search, *, labels=False):
+            found = rebuild(data, window, centers, k, finished, spans, search, step)
+            return found if labels else found[:2]
 
-        out["reroute"] = close(rerouted(finished, weighted))
-        out["search"] = close(rerouted(Finished(log, twins=False), weighted))
+        out["search"] = close(rerouted("none", weighted))
+        out["reroute"] = close(rerouted("first", weighted))
+        *sums, walked = rerouted("lineage", weighted, labels=True)
+        out["lineage"] = close(sums)
+        *sums, nearest = rerouted("all", weighted, labels=True)
+        out["lineage/all"] = close(sums)
+        detail.update(all_visited=finished.visited, all_differs=int((nearest != walked).sum()))
+        if time_routes:
+            # Seconds of the two walks over the closing rows, next to gathering the rows alone.
+            searched_labels = mx.array(rerouted("none", weighted, labels=True)[2].astype(np.uint32))
+
+            def walk_seconds(step):
+                best = float("inf")
+                for _ in range(5):
+                    mx.synchronize()
+                    started, begin = time.perf_counter(), 0
+                    for stop, _ in spans:
+                        batch = data[window[begin:stop]]
+                        part = (searched_labels[begin:stop], finished.since[begin:stop], finished.splits, centers)
+                        mx.eval(batch if step == "gather" else lineage_route(batch, *part) if step == "lineage"
+                                else tree_route(batch, *part)[0])
+                        begin = stop
+                    mx.synchronize()
+                    best = min(best, time.perf_counter() - started)
+                return best
+
+            detail["walk_seconds"] = {step: walk_seconds(step) for step in ("gather", "lineage", "all")}
         if recency:
-            out["reroute/uniform"] = close(rerouted(finished, alike), above=0.0)
+            out["reroute/uniform"] = close(rerouted("first", alike), above=0.0)
+            out["lineage/uniform"] = close(rerouted("lineage", alike), above=0.0)
         if two_level:
             mirror, norms = sorted_mirror(centers, cells, offset=offset, precision="float32")
 
             def two_level_search(batch):
                 return two_level_assign(batch - offset, mirror, norms, cells, n_probe, child)[0]
 
-            out["reroute/2level"] = close(rerouted(finished, weighted, two_level_search))
             refiled = build_cells(centers - offset, cell_count, 0, previous=cells, rng=cell_rng)
             refiled_mirror, refiled_norms = sorted_mirror(centers, refiled, offset=offset, precision="float32")
             unlinked = mx.full((k,), -1, dtype=mx.int32)
@@ -409,35 +569,29 @@ def fit(x, k, epochs, seed, revival, *, assignment="two_level", options=None, mi
             def refiled_search(batch):
                 return two_level_assign(batch - offset, refiled_mirror, refiled_norms, refiled, n_probe, unlinked)[0]
 
-            out["reroute/refiled"] = close(rerouted(finished, weighted, refiled_search))
+            out["reroute/2level"] = close(rerouted("first", weighted, two_level_search))
+            out["reroute/refiled"] = close(rerouted("first", weighted, refiled_search))
+            out["lineage/2level"] = close(rerouted("lineage", weighted, two_level_search))
+            out["lineage/refiled"] = close(rerouted("lineage", weighted, refiled_search))
+            out["lineage/all/refiled"] = close(rerouted("all", weighted, refiled_search))
 
-        # Lineage: the stale rows assigned again, then every later split in turn.
-        searched = np.array(finished.finish()[0]).astype(np.int64)
-        positions = np.flatnonzero(np.asarray(finished.stale))
-        for begin in range(0, len(positions), 32768):
-            part = positions[begin:begin + 32768]
-            searched[part] = np.asarray(model._assign(data[window[mx.array(part.astype(np.int32))]], centers)[0])
+        # The same walk on the host, from the recorded checks: the stale rows
+        # assigned again with a full search, then every later split in turn.
+        searched = rerouted("none", weighted, labels=True)[2]
 
         def route(labels, twins):
             routed, begin = [], 0
             for stop, _ in spans:
-                routed.append(twin_route(data[window[begin:stop]], mx.array(labels[begin:stop].astype(np.uint32)),
-                                         mx.array(twins[begin:stop].astype(np.int32)), centers))
+                routed.append(nearer(data[window[begin:stop]], mx.array(labels[begin:stop].astype(np.uint32)),
+                                     mx.array(twins[begin:stop].astype(np.int32)), centers))
                 mx.eval(routed[-1])
                 begin = stop
             return np.concatenate([np.asarray(part) for part in routed]).astype(np.int64)
 
-        final, detail["lineage_rounds"] = lineage(searched, np.asarray(finished.stale), events,
-                                                   np.asarray(log.moved_at).astype(np.int64), route)
-        sums = [mx.zeros((k, d), mx.float32), mx.zeros((k,), mx.float32)]
-        begin = 0
-        for stop, omega in spans:
-            batch_sums, batch_counts = batch_stats(data[window[begin:stop]],
-                                                   mx.array(final[begin:stop].astype(np.uint32)), k)
-            sums = [sums[0] + omega * batch_sums, sums[1] + omega * batch_counts]
-            mx.eval(*sums)
-            begin = stop
-        out["lineage"] = close(sums)
+        host, detail["lineage_rounds"] = lineage(searched, finished.stale, events, finished.moved_at, route)
+        detail["lineage_host_differs"] = int((host != walked).sum())
+        detail["lineage_moved"] = int((walked != searched).sum())
+        detail["first_moved"] = int((rerouted("first", weighted, labels=True)[2] != searched).sum())
     total_rows = sum(recipe["epoch_rows"])
     checks = [(epoch, int(number.item())) for epoch, _, number, _ in moves]
     detail.update({
@@ -459,7 +613,7 @@ def own_rule(mode, closing, search):
     """The loop's rule that the library applies."""
     if mode == "mass":
         return "halve" if closing == "recency_weighted" else "plain"
-    return "reroute/refiled" if search == "two_level" else "reroute"
+    return "lineage/refiled" if search == "two_level" else "lineage"
 
 
 def library_check(x, score, k, epochs, seed, revival, assignment, options=None):
@@ -483,6 +637,8 @@ def main():
     parser.add_argument("--misses", action="store_true", help="also count rows that miss their nearest centroid")
     parser.add_argument("--refile", default="schedule", choices=["schedule", "check"],
                         help="'check' files the centroids again after every revival check of the later passes")
+    parser.add_argument("--time-walks", action="store_true",
+                        help="also time the two walks down the splits over the closing rows")
     parser.add_argument("--check-library", action="store_true",
                         help="compare the library's fits with the loop's rule for them, and stop")
     parser.add_argument("--faiss-source", type=Path, default=assess.FAISS_SOURCE)
@@ -517,7 +673,7 @@ def main():
                             continue
                         started = time.perf_counter()
                         closings, detail = fit(x, args.k, epochs, seed, mode, assignment=args.assignment,
-                                               misses=args.misses, refile=args.refile)
+                                               misses=args.misses, refile=args.refile, time_routes=args.time_walks)
                         record = {"dataset": label, "n": len(x), "d": x.shape[1], "k": args.k,
                                   "seed": seed, "epochs": epochs, "mode": mode, "assignment": args.assignment,
                                   **detail, "device": mx.device_info()["device_name"], "mlx": mx.__version__,

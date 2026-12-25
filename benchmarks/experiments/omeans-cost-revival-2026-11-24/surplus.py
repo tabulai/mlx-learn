@@ -52,7 +52,11 @@ CASES = [
 ]
 HELD_OUT = 20_000
 RULES = ("ema", "plain", "halve", "shift", "clear", "first", "search", "reroute", "reroute/2level",
-         "reroute/refiled", "reroute/uniform", "lineage", "again", "again/uniform")
+         "reroute/refiled", "reroute/uniform", "lineage", "lineage/2level", "lineage/refiled", "lineage/uniform",
+         "lineage/all", "lineage/all/refiled", "again", "again/uniform")
+# What the study loop records about the rows that follow splits (cost rule only).
+WALKS = ("splits_followed", "lineage_rounds", "lineage_host_differs", "lineage_moved", "first_moved",
+         "all_visited", "all_differs")
 
 
 def mixture(modes, d, n, spread):
@@ -113,7 +117,8 @@ def run(args):
                                     **{key: detail[key] for key in (
                                         "moves", "closing_moves", "moves_by_check", "involved", "stale", "twins",
                                         "window_rows", "steps", "batch_size", "closing", "evaluated_fraction",
-                                        "missed_by_pass", "refile")}}
+                                        "missed_by_pass", "refile")},
+                                    **{key: detail[key] for key in WALKS if key in detail}}
                             own = "halve" if record["mass"]["closing"] == "recency_weighted" else "plain"
                             base = record["mass"]["rules"][own]
                             shown = " ".join(f"{rule}={100 * (record['cost']['rules'][rule] / base - 1):+.1f}"

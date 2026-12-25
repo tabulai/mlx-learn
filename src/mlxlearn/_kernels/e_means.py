@@ -10,8 +10,10 @@ products on M5-generation GPUs, where MLX would use TF32 operands (see
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import NamedTuple
 
 import mlx.core as mx
+import numpy as np
 
 from mlxlearn_device._binary32 import matmul
 
@@ -24,6 +26,77 @@ from .e_means_bf16 import (
 )
 
 _UINT32_MAX = 2**32 - 1
+
+# The walk of a closing row down the later splits of its centroid, shared by
+# the routing kernels of e-means and o-means. On entry ``own`` is the row's
+# centroid and ``after`` the time it was assigned; ``VALUE`` reads coordinate
+# ``f`` of the row. A centroid's splits are listed in time order. The row
+# takes the first one later than ``after``: it goes to the nearer of its
+# centroid and the one that took the other half, and from there on follows
+# the splits of the centroid it is at that are later than the one it took.
+# ``after`` grows with every split taken, so the walk ends. The two squared
+# distances are formed alike, so that centroids at one position are told
+# apart by their index whatever the rounding; at equal distance the lower
+# index wins, as in the assignment. Every lane of the SIMD group decides on
+# the group's sums and so takes the same turns.
+LINEAGE_WALK = r"""
+            uint event = uint(offsets[own]), last = uint(offsets[own + 1]);
+            while (true) {
+                while (event < last && int(times[event]) <= after) ++event;
+                if (event >= last) break;
+                const uint other = uint(children[event]);
+                after = int(times[event]);
+                float near = 0, far = 0;
+                for (uint f = lane; f < D; f += 32) {
+                    const float value = VALUE;
+                    const float a = value - centers[own * D + f];
+                    const float b = value - centers[other * D + f];
+                    near += a * a;
+                    far += b * b;
+                }
+                near = metal::simd_sum(near);
+                far = metal::simd_sum(far);
+                if (far < near || (far == near && other < own)) {
+                    own = other;
+                    event = uint(offsets[own]);
+                    last = uint(offsets[own + 1]);
+                }
+            }
+"""
+
+
+class Splits(NamedTuple):
+    """The splits of every centroid that closing rows follow, by centroid and time."""
+    offsets: mx.array   # (k + 1,) uint32: where each centroid's splits start in the lists
+    times: mx.array     # int32: closing rows assigned before each split, ascending per centroid
+    children: mx.array  # uint32: the centroid that took the other half
+
+
+def split_table(k, donors, children, times):
+    """List splits by donor and time for the routing kernels.
+
+    ``donors[i]`` was split when ``times[i]`` closing rows had been assigned,
+    and ``children[i]`` took the other half. A centroid is split once at a
+    time at most. The arrays are padded to eight entries: MLX binds shorter
+    inputs in another way, and the size of the table must not change the
+    kernels' source.
+    """
+    donors, children, times = (np.asarray(values, dtype=np.int64) for values in (donors, children, times))
+    if not (donors.shape == children.shape == times.shape and donors.ndim == 1):
+        raise ValueError("donors, children and times must be vectors of one length")
+    if donors.size and (min(donors.min(), children.min(), times.min()) < 0
+                        or max(donors.max(), children.max()) >= k or times.max() >= 2**31):
+        raise ValueError("splits must name centroids from 0 to k - 1 and times from 0 to 2**31 - 1")
+    ahead = np.diff(donors)
+    if not ((ahead > 0) | ((ahead == 0) & (np.diff(times) > 0))).all():
+        # Splits read back check by check arrive in this order already.
+        by = np.lexsort((times, donors))
+        donors, children, times = donors[by], children[by], times[by]
+    offsets = np.zeros(max(k + 1, 8), np.uint32)
+    offsets[1:k + 1] = np.cumsum(np.bincount(donors, minlength=k))
+    listed_times, listed_children = np.zeros(max(len(times), 8), np.int32), np.zeros(max(len(times), 8), np.uint32)
+    listed_times[:len(times)], listed_children[:len(times)] = times, children
+    return Splits(mx.array(offsets), mx.array(listed_times), mx.array(listed_children))
 
 
 @lru_cache(None)
@@ -218,31 +291,19 @@ def _kernel(name):
                 new_removal[c] = rate[1] * removal[c] + rate[0] * costs[c];
             }
             """)
-    if name == "twin_route":
-        # One SIMD group per row: squared distances to the row's centroid and
-        # to its twin, formed alike, so that a row without a twin (compared
-        # with its own centroid twice) keeps its label whatever the rounding.
+    if name == "lineage_route":
+        # One SIMD group per row walks the later splits of the row's centroid.
         return mx.fast.metal_kernel(
-            name="emeans_twin_route", input_names=["x", "labels", "twins", "centers"],
+            name="emeans_lineage_route",
+            input_names=["x", "labels", "since", "offsets", "times", "children", "centers", "shape"],
             output_names=["routed"], source=r"""
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
-            if (row >= N) return;
-            const uint own = uint(labels[row]);
-            const int twin = int(twins[row]);
-            const uint other = twin < 0 ? own : uint(twin);
-            float near = 0, far = 0;
-            for (uint f = lane; f < D; f += 32) {
-                float value = float(x[row * D + f]);
-                float a = value - centers[own * D + f];
-                float b = value - centers[other * D + f];
-                near += a * a;
-                far += b * b;
-            }
-            near = metal::simd_sum(near);
-            far = metal::simd_sum(far);
-            if (lane == 0)
-                routed[row] = (far < near || (far == near && other < own)) ? other : own;
+            if (row >= uint(shape[0])) return;
+            uint own = uint(labels[row]);
+            int after = int(since[row]);
+            """ + LINEAGE_WALK.replace("VALUE", "float(x[row * D + f])") + r"""
+            if (lane == 0) routed[row] = own;
             """)
     raise ValueError(name)
 
@@ -641,32 +702,47 @@ def removal_update(long_axis, removal, axis_sums, costs, axes, alpha):
         output_dtypes=[mx.float32] * 4, stream=mx.gpu))
 
 
-def twin_route(x, labels, twins, centers):
-    """Send each row to the nearer of its centroid and its twin.
+def lineage_route(x, labels, since, splits, centers):
+    """Send each row down the later splits of its centroid.
 
-    ``twins`` holds, per row, the centroid that took the other half when the
-    row's centroid was split after the row was assigned, or a negative number
-    for a row without one, which keeps its label. Distances are float32 sums
-    of squared differences between the row and the two ``centers`` rows; at
-    equal distance the lower index wins, as in the assignment. Returns uint32
+    ``splits`` lists, for every centroid, the times at which it was split and
+    the centroid that took the other half each time (:func:`split_table`). A
+    row follows the splits of its centroid that are later than its entry of
+    ``since``: at the first one it goes to the nearer of its centroid and the
+    other half, and then follows the splits of the centroid it is at that are
+    later than the one it took, until none is left. A row whose entry of
+    ``since`` is no earlier than every split keeps its label. Distances are
+    float32 sums of squared differences between the row as given, in the
+    precision of its batch, and the two float32 ``centers`` rows; at equal
+    distance the lower index wins, as in the assignment. Returns uint32
     labels.
     """
     n, d = x.shape
     k = centers.shape[0]
     if centers.shape != (k, d):
         raise ValueError("centers must be a matrix with one row per centroid")
-    if labels.shape != (n,) or twins.shape != (n,):
-        raise ValueError("labels and twins must have one entry per row")
-    if labels.dtype != mx.uint32 or twins.dtype != mx.int32 or centers.dtype != mx.float32:
-        raise ValueError("labels must be uint32, twins int32 and centers float32")
-    if n * max(d, 32) > _UINT32_MAX or k * d > _UINT32_MAX:
+    if labels.shape != (n,) or since.shape != (n,):
+        raise ValueError("labels and since must have one entry per row")
+    if labels.dtype != mx.uint32 or since.dtype != mx.int32 or centers.dtype != mx.float32:
+        raise ValueError("labels must be uint32, since int32 and centers float32")
+    _check_splits(splits, k)
+    if n * max(d, 32) > _UINT32_MAX or k * d > _UINT32_MAX or n * 32 >= 2**31:
         raise ValueError("routing matrix exceeds Metal kernel indexing capacity")
     if n == 0:
         return mx.zeros((0,), mx.uint32)
-    return _kernel("twin_route")(
-        inputs=[x, labels, twins, centers], template=[("N", n), ("D", d)],
+    return _kernel("lineage_route")(
+        inputs=[x, labels, since, *splits, centers, mx.array([n] + [0] * 7, mx.int32)], template=[("D", d)],
         grid=(n * 32, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(n,)], output_dtypes=[mx.uint32], stream=mx.gpu)[0]
+
+
+def _check_splits(splits, k):
+    offsets, times, children = splits
+    if offsets.dtype != mx.uint32 or times.dtype != mx.int32 or children.dtype != mx.uint32:
+        raise ValueError("splits must hold uint32 offsets, int32 times and uint32 children")
+    if offsets.ndim != 1 or offsets.shape[0] < max(k + 1, 8) or times.ndim != 1 or times.shape != children.shape \
+            or times.shape[0] < 8:
+        raise ValueError("splits must list one offset per centroid and one more, and a time for every child")
 
 
 def ema_update(centers, counts, batch_sums, batch_counts, alpha, *, decay=None):

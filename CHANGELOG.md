@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Cost-based revival follows every later split when it closes.** With
+  `revival="cost"`, the rows behind a closing mean are sorted out when
+  training ends. A row whose centroid was split after the row was assigned
+  used to go to the nearer half of the first such split, and stayed where it
+  was if that split's other half had moved again. It now follows the splits
+  in turn: at each one it goes to the nearer of its centroid and the one
+  that took the other half, and then follows the later splits of the
+  centroid it went to. This holds for `EMeans` and `OMeans`, for the mean of
+  the last pass and for o-means' recency-weighted mean. Fits with the default
+  `revival="mass"` are unchanged. At 16,384 centroids on five embedding
+  datasets, all 30 one-epoch fits ended with lower held-out error than
+  before: `EMeans` by 0.03–0.31% and `OMeans` by 0.01–0.23%. Against the
+  mass rule a one-epoch fit is now 0.5–1.5% lower with `EMeans` and 0.1–1.0%
+  lower with `OMeans`, where FB-SSNPP gained nothing before, and the cost
+  rule has the lower error in 45 of 45 and 58 of 60 seed-level comparisons
+  (45 and 55 before). Fits of two epochs and more are where they were. On
+  mixtures with more centroids than separated clusters both estimators ended
+  lower than before in every combination of mixture, search and budget, by
+  0.3–0.5 points on average. On an M5 Ultra with one million rows and
+  16,384 centroids, the closing of a one-epoch fit takes 0.5 ms longer on
+  average with `OMeans` and 0.2 ms with `EMeans`, and whole-fit times changed
+  by less than they scatter between runs. The reference follows the first
+  later split alone, so this departs from it.
+  See the [e-means guide](docs/e-means.md#cost-based-revival), the
+  [o-means guide](docs/o-means.md#cost-based-revival) and the
+  [measurements](benchmarks/experiments/cost-revival-lineage-2026-12-25/README.md).
+- The closing log reads the revival checks of the closing rows back to the
+  host when training ends, one int32 per centroid and check, and lists every
+  centroid's splits in time order. The kernel `lineage_route` walks that
+  list and replaces `twin_route`; `reroute_stats` walks it for `OMeans`.
+  Sorting the closing rows of `OMeans` out takes 37–45 bytes of GPU memory
+  per row for a moment, where it took 50–59.
+
 ## [0.1.12] — 2026-12-17
 
 ### Added

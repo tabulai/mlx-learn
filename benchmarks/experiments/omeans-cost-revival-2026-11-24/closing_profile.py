@@ -30,8 +30,15 @@ from mlxlearn._kernels.e_means import gather_bf16  # noqa: E402
 from mlxlearn._kernels.o_means import UNCOUNTED, histogram, reroute_stats  # noqa: E402
 from mlxlearn.cluster import OMeans  # noqa: E402
 
-PARTS = ("labels and mask", "stale rows assigned again", "rows moved between sums", "rows counted")
+PARTS = ("labels, mask and splits", "stale rows assigned again", "rows moved between sums", "rows counted")
 measured = {}
+
+
+def following(labels, since, splits, k):
+    """Rows that have a later split of their centroid to follow."""
+    offsets, times = np.array(splits.offsets).astype(np.int64), np.array(splits.times)
+    last = np.where(offsets[1:k + 1] > offsets[:k], times[np.maximum(offsets[1:k + 1] - 1, 0)], -1)
+    return int((np.array(since) < last[np.array(labels)]).sum())
 
 
 def timed_closing(self, data, order, log, centers, batches, search, padded):
@@ -45,12 +52,13 @@ def timed_closing(self, data, order, log, centers, batches, search, padded):
         measured[name] = clock[-1] - clock[-2]
 
     bf16, k = self.precision == "bfloat16", int(self.n_clusters)
-    labels, stale, twins = log.finish()
+    labels, stale, since, splits = log.finish()
     counted = current = labels
     positions = np.flatnonzero(np.asarray(stale))
-    mx.eval(labels, twins)
+    mx.eval(labels, since, *splits)
     lap(PARTS[0])
-    measured.update(rows=log.done, stale=int(positions.size), twins=int(mx.sum(twins >= 0).item()))
+    measured.update(rows=log.done, stale=int(positions.size), following=following(labels, since, splits, k),
+                    splits=int(np.array(splits.offsets)[k]))
     clock[-1] = time.perf_counter()
     if positions.size:
         batch_size = self.recipe_["batch_size"]
@@ -73,9 +81,11 @@ def timed_closing(self, data, order, log, centers, batches, search, padded):
     lap(PARTS[1])
     weights = None if batches is None else mx.array(np.repeat(
         np.array([weight for weight, _ in batches], np.float32), [rows for _, rows in batches]))
-    moved, routed = reroute_stats(data, order, counted, current, twins, centers, weights, half=bf16)
+    moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights, half=bf16)
     mx.eval(moved, routed)
     lap(PARTS[2])
+    measured["left"] = int(mx.sum(routed != current).item())
+    clock[-1] = time.perf_counter()
     if batches is None:
         held = histogram(routed, k).astype(mx.float32)
     else:
@@ -99,6 +109,8 @@ def main():
     parser.add_argument("--assignment", default="auto")
     parser.add_argument("--seed", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--settle", type=float, default=120.0,
+                        help="longest wait for nominal thermal pressure before the timed fits")
     parser.add_argument("--faiss-source", type=Path, default=assess.FAISS_SOURCE)
     parser.add_argument("--cache", type=Path, default=assess.CACHE)
     args = parser.parse_args()
@@ -118,7 +130,7 @@ def main():
                         model = OMeans(args.k, revival=revival, **options)
                         prepared = model.prepare_device(x)
                         model.train_device(prepared)
-                        settle(120.0)
+                        settle(args.settle)
                         seconds[revival] = float(np.median(
                             [model.train_device(prepared).seconds for _ in range(args.repeats)]))
                     OMeans._sort_out_closing = timed_closing
@@ -137,7 +149,9 @@ def main():
                           f"closing {1e3 * closing:.1f} ms ({closing / seconds['cost']:.1%} of the fit): "
                           + ", ".join(f"{part} {1e3 * measured[part]:.1f} ms" for part in PARTS)
                           + f"; {measured['stale'] / measured['rows']:.2%} of rows stale, "
-                          f"{measured['twins'] / measured['rows']:.1%} with a twin", flush=True)
+                          f"{measured['following'] / measured['rows']:.1%} follow a split "
+                          f"({measured['splits']} splits listed) and {measured['left'] / measured['rows']:.1%} "
+                          "leave their centroid for another half", flush=True)
 
 
 if __name__ == "__main__":

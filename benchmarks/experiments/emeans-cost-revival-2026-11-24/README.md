@@ -11,6 +11,15 @@ measurements of `EMeans(revival="cost")`. Measured on a MacBook Pro M4 Max (40-c
 128 GB) with MLX 0.32.4, Python 3.14 and faiss 1.16.0 (scoring only), and where stated on a
 Mac Studio M5 Ultra with the same packages.
 
+The closing changed on 2026-12-25. Here a closing-pass row whose centroid was split later
+goes to the nearer half of the first such split ("twin step"); that is the closing of
+releases 0.1.8 to 0.1.12 and of every result below. Now a row follows every later split in
+turn. The rule and the measurements taken again are in
+[Closing rows follow every later split](../cost-revival-lineage-2026-12-25/README.md). The
+scripts of this folder follow the library: `closing_study.py` and `surplus.py --rules` score
+both rules (`searchtwin` is the one of this file, `lineage` the new one), and
+`closing_profile.py` copies the current closing.
+
 All quality numbers are held-out mean squared error on the test split of the e-means
 benchmark datasets, scored by `benchmarks.e_means.run.mse` (faiss float32 assignment,
 float64 residuals), against `EMeans(recipe="faiss")` with the same seed, initial centroids
