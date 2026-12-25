@@ -274,8 +274,20 @@ take 6–11% longer at one epoch and 1–6% longer at two.
   visited are the initial centroids themselves and their removal costs start
   at zero. `revival="mass"` keeps the pinned reference's seed rule for every
   seed.
-- Batch sums are float32 atomics, as everywhere in this estimator, so repeated
-  fits agree to rounding only.
+- **Repeated fits.** Two fits with one seed are not the same fit. Batch sums
+  are float32 atomics, as everywhere in this estimator, and so are the
+  removal costs and axis sums. The GPU adds them in the order its threads
+  arrive, so the last bit of a sum changes from call to call unless the rows
+  are integers, whose batch sums are exact. In half of the configurations
+  measured on an M4 Max, six fits agreed to nine digits of held-out error all
+  the same. In the other half they parted ways, as fits do once a last bit
+  changes the centroid of a row or the outcome of a revival check: they ended
+  up to 0.053% apart under the cost rule and up to 0.20% under the mass rule.
+  The mass rule parted ways in 15 of 18 configurations with real-valued rows,
+  where the cost rule did in 8, and repeated bit for bit on integer rows,
+  where no configuration of the cost rule did. A difference that small
+  between two fits needs several seeds to stand. See the
+  [measurements](../benchmarks/experiments/cost-revival-repeat-fits-2026-12-25/README.md).
 
 ### Limits
 

@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The e-means and o-means guides and the `OMeans` docstring said that repeated
+  fits with one seed differ in rounding only. Measured on an M4 Max over 120
+  configurations of six fits each, that held for about half of them: fits
+  with the mass rule on integer rows repeated bit for bit, and of the others
+  34 agreed to nine digits of held-out error and 62 ended apart, by up to
+  0.20% under the mass rule and 0.057% under the cost rule. The searches
+  return the same result every time; the batch sums, the removal statistics
+  and the cell centres are float32 atomics and do not. The guides now say so.
+  No code changed.
+  [Measurements](benchmarks/experiments/cost-revival-repeat-fits-2026-12-25/README.md)
+
 ## [0.1.12] — 2026-12-17
 
 ### Added

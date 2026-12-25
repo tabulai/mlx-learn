@@ -195,8 +195,9 @@ class OMeans(EMeans):
 
     Labels captured during training come from the approximate search against
     moving centroids. ``labels_``, ``predict`` and ``score`` always use a full
-    search. Batch sums use float32 atomics, so repeated fits can differ in
-    the last bits. This estimator requires MLX's Metal GPU.
+    search. Batch sums use float32 atomics, so two fits with one seed are not
+    the same fit: they can end up to about 0.1% apart in error (see
+    ``docs/o-means.md``). This estimator requires MLX's Metal GPU.
     """
 
     recipe = "faiss"

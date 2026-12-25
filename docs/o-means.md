@@ -112,8 +112,14 @@ moving centroids.
 
 ## Differences from the reference implementation
 
-- Batch sums are float32 atomics, as in `EMeans`, so repeated fits can differ
-  in the last bits. The reference accumulates exact fixed-point sums.
+- Batch sums are float32 atomics, as in `EMeans`, and the cell centres are
+  means formed with the same sums, so two fits with one seed are not the same
+  fit. Fits with the mass rule on integer rows repeated bit for bit. Of the
+  other 48 configurations measured on an M4 Max, 17 agreed to nine digits of
+  held-out error over six fits and 31 ended apart, by up to 0.11% under the
+  mass rule and 0.057% under the cost rule
+  ([measurements](../benchmarks/experiments/cost-revival-repeat-fits-2026-12-25/README.md)).
+  The reference accumulates exact fixed-point sums.
 - Assignment operands are float32 by default, with BF16 as an option. The
   reference compares in FP16.
 - Per-centroid state stays in centroid order and only the assignment mirror is
