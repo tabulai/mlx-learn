@@ -138,13 +138,15 @@ def _supports_metal_dlpack():
 
     MLX 0.29–0.31 can report a Metal device while exporting a host pointer;
     treating that pointer as an MTLBuffer is unsafe. Only the inspected 0.32.x
-    release series is enabled; prereleases, unknown and future versions use
-    the existing MLX solver until their export format has been verified.
+    and 0.33.x release series are enabled; prereleases, unknown and future
+    versions use the existing MLX solver until their export format has been
+    verified. ``use_newton_for_curvature``, ``solve_cg`` and ``fit_logistic``
+    in ``mlxlearn_device`` apply the same rule and must change with this one.
     """
     version = getattr(mx, "__version__", None)
     if not isinstance(version, str):
         return False
-    return re.fullmatch(r"0\.32\.(?:0|[1-9]\d{0,2})", version) is not None
+    return re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is not None
 
 
 def _native_loop_tol(requested, weighted):

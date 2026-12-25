@@ -41,6 +41,22 @@ All notable changes to this project are documented here. The format follows
   Sorting the closing rows of `OMeans` out takes 37–45 bytes of GPU memory
   per row for a moment, where it took 50–59.
 
+### Fixed
+
+- Wide binary logistic fits use the native Metal command loop and its Newton
+  refinement on MLX 0.33.x again, and `mlxlearn_device.fit_logistic` works
+  there. These paths admitted MLX 0.32.x only, so since MLX 0.33.0 came out on
+  2026-12-18 (the release pip installs on Python 3.11 and later)
+  `LogisticRegression` used the MLX solver alone and `fit_logistic` raised
+  `RuntimeError`. Well-conditioned fits were as fast and as accurate either
+  way; scale-skewed ones lost the refinement. With one column scaled by 1e5,
+  `C=1` and 100 iterations on an M4 Max, a 20,000 × 2,048 fit ended 24.5%
+  above scikit-learn's objective and a 20,000 × 1,024 fit 4.3% above; with
+  the refinement both end just below it. MLX 0.33.0 exports the same Metal
+  buffer through DLPack as 0.32.5, by unchanged code, and the whole suite
+  passes on it on an M4 Max. A test now checks that export on every admitted
+  release. Later series keep the MLX solver until they have been checked.
+
 ## [0.1.12] — 2026-12-17
 
 ### Added

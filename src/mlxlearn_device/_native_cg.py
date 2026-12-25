@@ -128,8 +128,8 @@ def solve_cg(X, curvature, gradient, regularization, *, forcing=0.01, max_iter=1
     if metal_loop is None or not hasattr(metal_loop, "run_cg"):
         raise RuntimeError("native Metal CG extension unavailable")
     version = getattr(mx, "__version__", None)
-    if not isinstance(version, str) or re.fullmatch(r"0\.32\.(?:0|[1-9]\d{0,2})", version) is None:
-        raise RuntimeError("native CG supports MLX 0.32.x Metal DLPack only")
+    if not isinstance(version, str) or re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is None:
+        raise RuntimeError("native CG supports MLX 0.32.x and 0.33.x Metal DLPack only")
     if (not isinstance(X, mx.array) or X.ndim != 2 or X.dtype != mx.float32
         or not 1 <= X.shape[1] <= 4096 or not 1 <= X.shape[0] <= 2**31 - 1):
         raise ValueError("X must be nonempty float32 with at most 4096 features")

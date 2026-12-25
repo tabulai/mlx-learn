@@ -105,10 +105,17 @@ def test_missing_extension_declines_without_preparing_inputs(cpu, monkeypatch):
     assert _run(X, y, parts) is None
 
 
-@pytest.mark.parametrize(
-    "version", [None, "", "0.29.0", "0.30.0", "0.31.0", "0.31.99", "0.32.0rc1",
-                "0.32.0.dev1", "0.32.0+local", "0.32.00", "0.33.0", "1.0.0", "unknown"]
-)
+# One rule in four places: ``_supports_metal_dlpack`` here, and
+# ``use_newton_for_curvature``, ``solve_cg`` and ``fit_logistic`` in
+# ``mlxlearn_device``. A release moves to the admitted list only after its
+# Metal DLPack export has been checked and the suite has run on it.
+_REFUSED_MLX = [None, "", "0.29.0", "0.30.0", "0.31.0", "0.31.99", "0.32.0rc1",
+                "0.32.0.dev1", "0.32.0+local", "0.32.00", "0.33.0rc1", "0.33.00",
+                "0.34.0", "1.0.0", "unknown"]
+_ADMITTED_MLX = ["0.32.0", "0.32.2", "0.32.99", "0.33.0", "0.33.99"]
+
+
+@pytest.mark.parametrize("version", _REFUSED_MLX)
 def test_unsupported_mlx_version_falls_back_before_evaluation_or_export(cpu, monkeypatch, version):
     X, y, parts = _inputs()
     calls = _fake_loop(monkeypatch)
@@ -122,13 +129,115 @@ def test_unsupported_mlx_version_falls_back_before_evaluation_or_export(cpu, mon
     assert not calls
 
 
-@pytest.mark.parametrize("version", ["0.32.0", "0.32.2", "0.32.99"])
+@pytest.mark.parametrize("version", _ADMITTED_MLX)
 def test_supported_stable_mlx_versions_allow_native_path(cpu, monkeypatch, version):
     X, y, parts = _inputs()
     monkeypatch.setattr(native_command.mx, "__version__", version, raising=False)
     calls = _fake_loop(monkeypatch)
     assert _run(X, y, parts).converged
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "version,admitted",
+    [(version, False) for version in _REFUSED_MLX] + [(version, True) for version in _ADMITTED_MLX],
+)
+def test_every_native_entry_applies_the_same_mlx_release_rule(cpu, monkeypatch, version, admitted):
+    """The device entries must admit exactly the releases the command loop admits."""
+    from mlxlearn_device import _logistic, _native_cg, _newton
+
+    monkeypatch.setattr(mx, "__version__", version, raising=False)
+    assert native_command._supports_metal_dlpack() is admitted
+
+    # A curvature spread of 1000 selects the Newton route on an admitted release.
+    monkeypatch.setattr(_native_cg, "metal_loop", SimpleNamespace(run_cg=object()))
+    diagonal = mx.concatenate((mx.ones((1024,)), mx.full((1024,), 1000.0), mx.ones((1,))))
+    parts = mx.stack((mx.zeros((1, 2049)), diagonal[None, :]))
+    assert _newton.use_newton_for_curvature(parts, 20_000, 2048, 1.0, 1e-5) is admitted
+
+    # An admitted release goes on to validate the inputs; a refused one stops first.
+    refusal = r"MLX 0\.32\.x and 0\.33\.x"
+    error, message = (ValueError, "float32") if admitted else (RuntimeError, refusal)
+    with pytest.raises(error, match=message):
+        _native_cg.solve_cg(None, None, None, None)
+
+    # Without the extension an admitted release reports that, not its version.
+    monkeypatch.setattr(_logistic, "metal_loop", None)
+    with pytest.raises(RuntimeError, match="Metal extension is unavailable" if admitted else refusal):
+        _logistic.fit_logistic(mx.zeros((2, 512), mx.float32), mx.array([0, 1]))
+
+
+class _DLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("device", _DLDevice), ("ndim", ctypes.c_int),
+                ("dtype", _DLDataType), ("shape", ctypes.POINTER(ctypes.c_int64)),
+                ("strides", ctypes.POINTER(ctypes.c_int64)), ("byte_offset", ctypes.c_uint64)]
+
+
+@pytest.mark.gpu
+def test_admitted_mlx_release_exports_metal_buffers_through_dlpack():
+    """What the native loop assumes of the installed MLX, checked on its export.
+
+    ``_metal_loop`` sends Objective-C messages to ``DLTensor.data`` as an
+    ``id<MTLBuffer>`` and binds that buffer at ``byte_offset``. Before MLX 0.32
+    the capsule held a host pointer. The release rule names inspected series,
+    so this runs on every release the rule admits, patch releases included.
+    """
+    if not gpu_available() or not native_command._supports_metal_dlpack():
+        pytest.skip("requires an MLX GPU and an MLX release admitted to the native loop")
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    get_pointer.restype = ctypes.c_void_p
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.objc_getProtocol.argtypes = [ctypes.c_char_p]
+    objc.objc_getProtocol.restype = ctypes.c_void_p
+
+    def send(restype, receiver, selector, *args):
+        kinds = [ctypes.c_void_p] * (2 + len(args))
+        message = ctypes.cast(objc.objc_msgSend, ctypes.CFUNCTYPE(restype, *kinds))
+        return message(receiver, objc.sel_registerName(selector), *args)
+
+    with use_device("gpu"):
+        design = mx.random.normal((64, 513)) * 2
+        arrays = {
+            "GPU result": design,
+            "rows of a GPU result": design[8:24],
+            "copy made contiguous": mx.contiguous(design[:, 1:]),
+            "built from NumPy": mx.array(np.arange(1026, dtype=np.float32)),
+            "below the small-buffer heap size": mx.array([1.0, 2.0, 3.0], dtype=mx.float32),
+        }
+    with mx.stream(mx.cpu):
+        arrays["CPU stream result"] = mx.arange(600, dtype=mx.float32) * 0.5
+    mx.eval(*arrays.values())
+    mx.synchronize()
+    offsets = set()
+    for label, array in arrays.items():
+        # NumPy views the host memory without a copy, the array's offset included.
+        host = np.asarray(array).__array_interface__["data"][0]
+        capsule = array.__dlpack__()
+        tensor = _DLTensor.from_address(get_pointer(capsule, b"dltensor"))
+        offset, nbytes = int(tensor.byte_offset), array.size * 4
+        offsets.add(offset)
+        assert (tensor.device.device_type, tensor.device.device_id) == (8, 0), label
+        assert (tensor.dtype.code, tensor.dtype.bits, tensor.dtype.lanes) == (2, 32, 1), label
+        assert tensor.data and offset % 4 == 0, label
+        # Never message a host pointer: stop here on an export like MLX 0.31's.
+        assert tensor.data != host and tensor.data + offset != host, label
+        protocol = objc.objc_getProtocol(b"MTLBuffer")
+        assert protocol and send(ctypes.c_bool, tensor.data, b"conformsToProtocol:", protocol), label
+        # Shared storage: the buffer's contents are the memory NumPy sees.
+        assert (send(ctypes.c_void_p, tensor.data, b"contents") or 0) + offset == host, label
+        assert offset + nbytes <= send(ctypes.c_ulong, tensor.data, b"length"), label
+    assert offsets == {0, 8 * 513 * 4}
 
 
 @pytest.mark.parametrize(
