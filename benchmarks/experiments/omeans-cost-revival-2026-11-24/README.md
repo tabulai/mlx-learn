@@ -128,13 +128,22 @@ FB-SSNPP; from two epochs up nothing changes beyond 0.01%. What the new closing 
 the [mixtures](#more-centroids-than-separated-clusters).
 
 How far a number here can be trusted (`results/repeatability.jsonl`: six fits per
-configuration in one process with seed 10, on DEEP, SPACEV and ImageNet-CLIP at one and two
-epochs). The cost rule's held-out error spread over less than 0.0001% and equalled the
-grid's records, which came from another process. The mass rule's spread over 0.03% and 0.09%
-on DEEP, 0.002% or less on ImageNet-CLIP, and not at all on SPACEV, whose rows are integers.
-Three runs of the cost arms of the grid, taken while the closing code changed, differed by
-0.06% at most (FB-SSNPP and GloVe-200 at three epochs) and by 0.01% in standard deviation.
-The records in `results/` are those of the final code.
+configuration in one process with seed 10 on the M4 Max, on DEEP, SPACEV and ImageNet-CLIP
+at one and two epochs). In those six configurations the cost rule's held-out error spread
+over less than 0.0001% and equalled the grid's records, which came from another process.
+The mass rule's spread over 0.03% and 0.09% on DEEP, 0.002% or less on ImageNet-CLIP, and not
+at all on SPACEV, whose rows are integers. Three runs of the cost arms of the grid, taken
+while the closing code changed, differed by 0.06% at most (FB-SSNPP and GloVe-200 at three
+epochs) and by 0.01% in standard deviation. The records in `results/` are those of the
+final code.
+
+Those six configurations were not typical of the cost rule. A wider
+[measurement of 2026-12-25](../cost-revival-repeat-fits-2026-12-25/README.md), with three
+seeds and all five datasets, found fits apart in 15 of 30 `OMeans` configurations under the
+cost rule, by up to 0.057%, and in 16 of 18 under the mass rule on real-valued rows, by up to
+0.11%. On the M5 Ultra the SPACEV cell with seed 10 gave three held-out errors at one epoch
+and four at two, up to 0.057% apart, so a single cost-rule cell of the M5 Ultra grid carries
+about that much.
 
 ### Fit time
 
