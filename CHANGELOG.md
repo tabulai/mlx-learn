@@ -6,7 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.13] — 2026-12-31
+
 ### Changed
+
+- Reduced first-use overhead by deferring Metal initialization on CPU fallback
+  paths. This includes CPU forests, neighbor search and linear estimators.
+- Restored the certified working-set solve for wide sparse-signal
+  `ElasticNet` fits. The 2,048 × 8,192 workload took 3.50 ms per warm fit,
+  compared with 4.03 ms on 0.1.12 and 71.52 ms on stock scikit-learn.
+- Large `DecisionTreeRegressor` queries build the compact CPU plan in parallel.
+  Large sparse queries also use the existing multithreaded scheduler when a
+  standalone regression tree or a fitted regression forest member is queried
+  directly. Both sparse forest member types ran more than 3× faster on warm
+  predictions in the measured 10,000-row workload.
+- The [library review benchmark report](docs/library-review-benchmarks-2026-12-31.md)
+  archives 321 workloads, including direct comparisons with stock scikit-learn
+  and 0.1.12.
 
 - **Cost-based revival follows every later split when it closes.** With
   `revival="cost"`, the rows behind a closing mean are sorted out when
@@ -1369,7 +1385,8 @@ Each of these is now covered by a regression test:
   shape, making `fit` a non-pure function of its arguments.
 - `except Exception:` around the accelerated path, rerunning silently on scikit-learn.
 
-[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/tabulai/mlx-learn/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/tabulai/mlx-learn/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/tabulai/mlx-learn/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/tabulai/mlx-learn/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/tabulai/mlx-learn/compare/v0.1.9...v0.1.10

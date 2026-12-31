@@ -1,5 +1,8 @@
 # Support matrix
 
+This matrix describes mlx-learn 0.1.13. Estimator version numbers record when
+support first shipped.
+
 ## Platform
 
 mlxlearn requires **macOS on Apple silicon (arm64)**. MLX is the compute backend and there
