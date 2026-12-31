@@ -40,6 +40,46 @@ those results are stock's to the bit and `rank_` always matches stock. float16
 input is kept as float16, as scikit-learn keeps it (with float16's eps in the
 1.7/1.8 cutoff), and reproduces stock's computation exactly.
 
+**Exception: `Ridge`, `Lasso` and `ElasticNet`.** They follow scikit-learn's dtype
+rules as well: `coef_`, `intercept_` and predictions have the dtype of `X`, float32
+for float32 input. float64 data is never judged by a float32 result. A fit may form
+its Gram matrix or its first iterates in float32 on the GPU, but the solution is
+refined and checked against the float64 data, and data beyond float32 range is
+fitted in float64.
+
+`Lasso` and `ElasticNet` stop when the duality gap of the stored coefficients,
+computed in float64, meets `tol`. For float32 coefficients the lower bound comes from
+the solution before it was rounded, because the gradient at rounded coefficients
+cannot prove that a small penalty is met. Violations within the rounding errors of
+the gradient, 8 · 2⁻⁵² times the norms of the feature and of the target, do not
+count. scikit-learn runs to `max_iter` and warns in both cases.
+
+**Exception: `SVC` on the CPU.** Kernel values are computed from the float64
+coordinates and rounded once to float32 for the solver, as LIBSVM does. Decision
+values are float64 throughout for fewer than 64 features or 32 rows. Larger queries
+take the inner products in float32 where the kernel values differ by far more than
+their rounding errors and, by estimate, these change no decision value by more than
+2⁻⁸ (the margins of a model are at ±1). Where whole products are too inaccurate for
+that, they are added up from blocks of about 100 features, or, if that does not suffice
+either, taken in float64. The GPU sees float32 coordinates,
+centered on their mean for `kernel="rbf"`. It is used only while the squared
+distances (or inner products) that float32 can resolve are fine enough for the
+kernel; otherwise the CPU evaluates the kernel, and the fit event carries the
+reason `float32-accuracy`. A model with large dual coefficients is evaluated on the
+CPU as well where rounding could change decision values by more than 2⁻⁸ by estimate,
+unless the estimate is below 2⁻⁴ and the GPU's decision values of a few support
+vectors are right to 2⁻⁹. A linear or polynomial kernel whose values leave the float32 range raises
+`UnsupportedInputError` with the reason `float32-overflow`.
+
+With `kernel="linear"`, convergence is judged on the given float64 data, on either
+device: `fit_status_ == 0` means that this problem is solved to `tol`. That takes the
+native extension and a `cache_size` with room for all kernel rows of a class pair or at
+least 64 of them. The other kernels, and linear ones without that room, are judged by
+their stored float32 entries, as in LIBSVM. Rounding can move a margin by up to 2⁻²⁴
+times the largest kernel value times the sum of the dual coefficients. A very large `C`
+can lift that far above `tol`, and `fit_status_ == 0` then refers to the rounded problem
+only.
+
 ## 2. Where float32 actually costs accuracy
 
 ### 2.1 Squared distances via the expanded Gram identity
@@ -126,10 +166,10 @@ Public host distances use float64 squared sums and square roots; host voting and
 regression reduction also use float64. This improves arithmetic on float32-rounded
 features without recovering precision discarded by input conversion.
 
-The explicit MLX CPU path, including CPU execution through the `mlxlearn_device`
-API, uses bounded direct float64 distance tiles with stable distance/index
-sorting, ranking at float64 precision. Returned `mlxlearn_device` distances keep
-their float32 dtype. Extremely large
+Estimators fitted with `device="cpu"` use this host search for every query. CPU
+execution through the `mlxlearn_device` API instead uses bounded direct float64
+distance tiles with stable distance/index sorting, ranking at float64 precision.
+Returned `mlxlearn_device` distances keep their float32 dtype. Extremely large
 finite coordinates can overflow a reported float32 squared distance even when
 GPU ordering distinguishes the underlying distances. Device classifier voting
 continues to consume squared distances to avoid an extra rounded square root.
@@ -227,10 +267,10 @@ for being better, so those assertions are `j_mlxlearn ≤ j_sklearn · (1 + rtol
 
 ### 3.1 Neighbor ties: mlxlearn is stricter than scikit-learn
 
-GPU and automatic NumPy CPU searches order neighbors by original-coordinate
-squared distance and then training index, resolving ambiguous comparisons
-exactly. The explicit MLX CPU path uses direct float64 distance and stable index
-order. Rounded output distances alone do not identify true ties. The independent
+GPU and host CPU searches order neighbors by original-coordinate squared
+distance and then training index, resolving ambiguous comparisons exactly. The
+CPU path of the `mlxlearn_device` API uses direct float64 distance and stable
+index order. Rounded output distances alone do not identify true ties. The independent
 precision tests compare underlying distances, including membership at the kth
 boundary.
 
@@ -269,6 +309,12 @@ objective `½‖w‖² + C·Σ hinge`, which is what both are minimizing. Measur
 **5.2e-07 relative**, worst 5.9e-06 at C = 10. Comparing decision values alone would report
 a problem the objective shows does not exist — the same trap as comparing `coef_` for a
 linear model.
+
+Those measurements are for scaled data. On unscaled or shifted data the primal objective is
+where the two libraries part: LIBSVM stops with rounded float32 kernel entries of the raw
+coordinates, while mlxlearn solves the linear problem around the mean of the data. On the
+unscaled breast cancer data (`C=1`) scikit-learn stops at 49.96 and mlxlearn at 48.89, within
+0.02 of the optimum. A lower objective is not a parity failure.
 
 ### 3.2.1 The sigmoid kernel is indefinite, so its dual is not convex
 
@@ -313,7 +359,8 @@ for the float64 data it never saw.
 
 The rule this yields: mlxlearn's accuracy claims are always relative to the float32
 representation of the input. When the input's own dynamic range exceeds float32, the answer
-is scikit-learn, and `patch_sklearn()` users get it via `device="cpu"`.
+is scikit-learn itself: fit before calling `patch_sklearn()`, or after `unpatch_sklearn()`.
+`device="cpu"` does not help, because it keeps the float32 input contract (§5).
 
 ## 4. `check_estimator` policy
 
@@ -321,8 +368,9 @@ mlxlearn runs scikit-learn's full estimator check suite against **both** layers 
 strict Layer 1 classes and the patched Layer 2 classes — because the two advertise
 different tags and a tag that lies is worse than a missing feature.
 
-**The mlxlearn-specific xfail list is empty.** Every registered estimator's
-scikit-learn check suite is expected to pass.
+The mlxlearn-specific xfail list holds only the `sample_weight` checks of `KMeans`,
+which does not take weights (rule D). Every other estimator is expected to pass its
+whole scikit-learn check suite.
 
 Two kinds of exemption exist and are kept strictly apart in
 `tests/test_sklearn_compliance.py`:
@@ -351,6 +399,10 @@ attributes is xfailed: mlxlearn deliberately returns float64 attributes (§1).
 varying results is xfailed when `deterministic=True` is configured (§`rng.py`). It passes
 under `deterministic=False`.
 
+**Rule D — unsupported parameters.** A check that passes a parameter which the
+estimator documents as unsupported is xfailed, provided the estimator rejects the
+parameter instead of ignoring it.
+
 **Never xfailed, under any circumstances:**
 
 - `check_estimators_pickle` and every clone / `get_params` / `set_params` check
@@ -360,8 +412,8 @@ under `deterministic=False`.
 - Any check about raising on invalid input
 
 The live list lives in `tests/test_sklearn_compliance.py::EXPECTED_XFAILS`, with each entry
-carrying its rule letter and a one-line justification. It is currently empty, and the goal
-is to keep it that way.
+carrying its rule letter and a one-line justification. The goal is to keep it as short as
+it is.
 
 ## 5. What mlxlearn will not do
 

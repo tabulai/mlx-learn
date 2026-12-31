@@ -66,7 +66,7 @@ static PyObject* run_cg(PyObject* module, PyObject* args) {
         PyErr_SetString(PyExc_ValueError,"CG launch geometry mismatch"); return nullptr;
     }
     // The private source and launch specialization must agree before encoding.
-    for (auto pair : {std::make_pair("N",n), {"D",d}, {"P",p}, {"B",blocks}, {"GROUPS",groups}, {"FEATURE_GROUPS",features}, {"ROWS",rows}}) {
+    for (auto pair : {std::make_pair("D",d), {"P",p}, {"GROUPS",groups}, {"FEATURE_GROUPS",features}, {"ROWS",rows}}) {
         std::string define = std::string("#define ") + pair.first + " " + std::to_string(pair.second) + "\n";
         if (!std::strstr(source, define.c_str())) {
             PyErr_SetString(PyExc_ValueError, "CG source specialization mismatch"); return nullptr;
@@ -114,6 +114,8 @@ static PyObject* run_cg(PyObject* module, PyObject* args) {
             if (!cb) { failure="CG command buffer creation failed"; break; }
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             if (!e) { failure="CG compute encoder creation failed"; break; }
+            const uint32_t sizes[2]={uint32_t(n),uint32_t(blocks)};
+            [e setBytes:sizes length:sizeof(sizes) atIndex:30];
             if (encoded == 0) {
                 bind(e,gradient.buffer,0,gradient.offset); bind(e,solution,1); bind(e,residual,2);
                 bind(e,direction,3); bind(e,meta,4); [e setBytes:&forcing length:4 atIndex:5];

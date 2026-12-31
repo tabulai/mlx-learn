@@ -317,7 +317,7 @@ struct FrontierConfig {
     std::uint32_t row_mask;
     std::uint32_t num_cols;
     std::uint32_t out_offset;
-    std::uint32_t pad;
+    std::uint32_t any_gap;  // split any distinct values (scikit-learn 1.7)
 };
 static_assert(sizeof(FrontierConfig) == 32);
 
@@ -584,6 +584,7 @@ class MetalTraining {
     const int n, d, k, max_depth, min_split, min_leaf;
     unsigned seed;
     const double min_gain;
+    const float tolerance;
     const int workers;
     LabelPacking packing;
     BinaryColumns bin_cols;
@@ -760,13 +761,11 @@ class MetalTraining {
             out.cut = -1;
         } else if (packing.enabled) {
             if (k == 2)
-                out = packed_binary_best_threshold_bounded(entries, size, total, min_leaf, packing.shift, bound_io);
+                out = packed_binary_best_threshold_bounded(entries, size, total, min_leaf, packing.shift, bound_io, tolerance);
             else
-                out = packed_best_threshold_bounded(entries, size, k, total, squares, min_leaf, packing.shift, bound_io);
-        } else if (k == 2) {
-            out = binary_best_threshold_bounded(entries, size, y_ptr, total, min_leaf, bound_io);
+                out = packed_best_threshold_bounded(entries, size, k, total, squares, min_leaf, packing.shift, bound_io, tolerance);
         } else {
-            out = divfree_best_threshold_bounded(entries, size, y_ptr, k, total, squares, min_leaf, bound_io);
+            out = divfree_best_threshold_bounded(entries, size, y_ptr, k, total, squares, min_leaf, bound_io, tolerance);
         }
     }
 
@@ -785,7 +784,7 @@ class MetalTraining {
         std::int64_t sq = 0;
         for (int c = 0; c < k; ++c) sq += std::int64_t(t.total[c]) * t.total[c];
         t.squares = sq;
-        if (t.depth < max_depth && t.size >= min_split && t.size / 2 >= min_leaf &&
+        if (t.depth < max_depth && t.size >= min_split &&
             gini(sq, t.size) > eps) {
             t.cand_slot = alloc_sub_cand();
             return true;
@@ -931,8 +930,8 @@ class MetalTraining {
         return double(maximum) - (rel + abs_err);
     }
 
-    static bool is_constant(const Entry* data, int size) noexcept {
-        return data[size - 1].value <= data[0].value + feature_tolerance;
+    bool is_constant(const Entry* data, int size) const noexcept {
+        return data[size - 1].value <= data[0].value + tolerance;
     }
 
     int alloc_bin() {
@@ -1077,35 +1076,26 @@ class MetalTraining {
             constexpr bool Packed = decltype(tag_packed)::value;
             MultiStreamScorer<MaxK, Packed> sc;
             sc.init(child.size, k, child.total.data(), child.squares, min_leaf, packing.shift, y_ptr,
-                    nw.left_counts.data() + std::size_t(orig_f) * std::size_t(k));
+                    nw.left_counts.data() + std::size_t(orig_f) * std::size_t(k), tolerance);
             feed_side(sc);
             child.candidates[std::size_t(orig_f)] = sc.best;
             nw.thresh[std::size_t(orig_f)] = sc.best_thresh;
         };
         if (k == 2) {
-            if (packing.enabled) {
-                BinaryStreamScorer<true> sc;
-                sc.init(child.size, child.total.data(), min_leaf, packing.shift, y_ptr);
-                feed_side(sc);
-                child.candidates[std::size_t(orig_f)] = sc.best;
-                nw.thresh[std::size_t(orig_f)] = sc.best_thresh;
-                nw.left0[std::size_t(orig_f)] = sc.best_left0;
-            } else {
-                BinaryStreamScorer<false> sc;
-                sc.init(child.size, child.total.data(), min_leaf, 0u, y_ptr);
-                feed_side(sc);
-                child.candidates[std::size_t(orig_f)] = sc.best;
-                nw.thresh[std::size_t(orig_f)] = sc.best_thresh;
-                nw.left0[std::size_t(orig_f)] = sc.best_left0;
-            }
-        } else if (packing.enabled) {
-            if (k <= 4) run_multi(std::integral_constant<int, 4>{}, std::true_type{});
-            else if (k <= 8) run_multi(std::integral_constant<int, 8>{}, std::true_type{});
-            else run_multi(std::integral_constant<int, 16>{}, std::true_type{});
+            BinaryStreamScorer sc;
+            sc.init(child.size, child.total.data(), min_leaf, packing.shift, tolerance);
+            feed_side(sc);
+            child.candidates[std::size_t(orig_f)] = sc.best;
+            nw.thresh[std::size_t(orig_f)] = sc.best_thresh;
+            nw.left0[std::size_t(orig_f)] = sc.best_left0;
+        } else if (!packing.enabled) {
+            run_multi(std::integral_constant<int, 0>{}, std::false_type{});
+        } else if (k <= 4) {
+            run_multi(std::integral_constant<int, 4>{}, std::true_type{});
+        } else if (k <= 8) {
+            run_multi(std::integral_constant<int, 8>{}, std::true_type{});
         } else {
-            if (k <= 4) run_multi(std::integral_constant<int, 4>{}, std::false_type{});
-            else if (k <= 8) run_multi(std::integral_constant<int, 8>{}, std::false_type{});
-            else run_multi(std::integral_constant<int, 16>{}, std::false_type{});
+            run_multi(std::integral_constant<int, 16>{}, std::true_type{});
         }
     }
 
@@ -1180,10 +1170,10 @@ class MetalTraining {
             MultiStreamScorer<MaxK, Packed> ls, rs;
             if (l_stream)
                 ls.init(l.size, k, l.total.data(), l.squares, min_leaf, packing.shift, y_ptr,
-                        l_nw->left_counts.data() + std::size_t(feature) * std::size_t(k));
+                        l_nw->left_counts.data() + std::size_t(feature) * std::size_t(k), tolerance);
             if (r_stream)
                 rs.init(r.size, k, r.total.data(), r.squares, min_leaf, packing.shift, y_ptr,
-                        r_nw->left_counts.data() + std::size_t(feature) * std::size_t(k));
+                        r_nw->left_counts.data() + std::size_t(feature) * std::size_t(k), tolerance);
             run_stream(ls, rs);
             if (l_stream) {
                 ls.finish();
@@ -1198,49 +1188,30 @@ class MetalTraining {
         };
 
         if (k == 2) {
-            if (packing.enabled) {
-                BinaryStreamScorer<true> ls, rs;
-                if (l_stream) ls.init(l.size, l.total.data(), min_leaf, packing.shift, y_ptr);
-                if (r_stream) rs.init(r.size, r.total.data(), min_leaf, packing.shift, y_ptr);
-                run_stream(ls, rs);
-                if (l_stream) {
-                    ls.finish();
-                    l.candidates[std::size_t(feature)] = ls.best;
-                    l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
-                    l_nw->left0[std::size_t(feature)] = ls.best_left0;
-                }
-                if (r_stream) {
-                    rs.finish();
-                    r.candidates[std::size_t(feature)] = rs.best;
-                    r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
-                    r_nw->left0[std::size_t(feature)] = rs.best_left0;
-                }
-            } else {
-                BinaryStreamScorer<false> ls, rs;
-                if (l_stream) ls.init(l.size, l.total.data(), min_leaf, 0u, y_ptr);
-                if (r_stream) rs.init(r.size, r.total.data(), min_leaf, 0u, y_ptr);
-                run_stream(ls, rs);
-                if (l_stream) {
-                    ls.finish();
-                    l.candidates[std::size_t(feature)] = ls.best;
-                    l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
-                    l_nw->left0[std::size_t(feature)] = ls.best_left0;
-                }
-                if (r_stream) {
-                    rs.finish();
-                    r.candidates[std::size_t(feature)] = rs.best;
-                    r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
-                    r_nw->left0[std::size_t(feature)] = rs.best_left0;
-                }
+            BinaryStreamScorer ls, rs;
+            if (l_stream) ls.init(l.size, l.total.data(), min_leaf, packing.shift, tolerance);
+            if (r_stream) rs.init(r.size, r.total.data(), min_leaf, packing.shift, tolerance);
+            run_stream(ls, rs);
+            if (l_stream) {
+                ls.finish();
+                l.candidates[std::size_t(feature)] = ls.best;
+                l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
+                l_nw->left0[std::size_t(feature)] = ls.best_left0;
             }
-        } else if (packing.enabled) {
-            if (k <= 4) dispatch_multi(std::integral_constant<int, 4>{}, std::true_type{});
-            else if (k <= 8) dispatch_multi(std::integral_constant<int, 8>{}, std::true_type{});
-            else dispatch_multi(std::integral_constant<int, 16>{}, std::true_type{});
+            if (r_stream) {
+                rs.finish();
+                r.candidates[std::size_t(feature)] = rs.best;
+                r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
+                r_nw->left0[std::size_t(feature)] = rs.best_left0;
+            }
+        } else if (!packing.enabled) {
+            dispatch_multi(std::integral_constant<int, 0>{}, std::false_type{});
+        } else if (k <= 4) {
+            dispatch_multi(std::integral_constant<int, 4>{}, std::true_type{});
+        } else if (k <= 8) {
+            dispatch_multi(std::integral_constant<int, 8>{}, std::true_type{});
         } else {
-            if (k <= 4) dispatch_multi(std::integral_constant<int, 4>{}, std::false_type{});
-            else if (k <= 8) dispatch_multi(std::integral_constant<int, 8>{}, std::false_type{});
-            else dispatch_multi(std::integral_constant<int, 16>{}, std::false_type{});
+            dispatch_multi(std::integral_constant<int, 16>{}, std::true_type{});
         }
     }
 
@@ -1330,7 +1301,7 @@ class MetalTraining {
             total_small_rows += std::size_t(small.size);
         }
         if (!btasks.empty()) {
-            parallel_for(btasks.size(), workers, double(total_small_rows) * (4. + 2. * wpr),
+            parallel_for(btasks.size(), workers, double(total_small_rows) * (20. + 10. * wpr),
                 [&](std::size_t bi) {
                     const auto& bt = btasks[bi];
                     auto& j = jobs[std::size_t(bt.job_idx)];
@@ -1435,68 +1406,8 @@ class MetalTraining {
                     if (b > prev) atomic_max_double(root_bound, b);
                 };
 
-                if (n_bin == 0) {
-                    if (d >= 32 && cont_entries >= (std::size_t(1) << 22)) {
-                        transpose_blocked(x, n, d, sorted, workers);
-                        parallel_for(std::size_t(d), workers, double(cont_entries) * 25.,
-                            [&](std::size_t f) {
-                                Entry* column = sorted + f * std::size_t(n);
-                                sort_feature_values_packed(n, column, scratch + f * std::size_t(n),
-                                                           y_ptr, packing,
-                                                           [&](int row) { return column[row].value; });
-                                score_root_col(int(f), column);
-                            });
-                    } else {
-                        parallel_for(std::size_t(d), workers, double(cont_entries) * 25.,
-                            [&](std::size_t f) {
-                                Entry* column = sorted + f * std::size_t(n);
-                                sort_feature_values_packed(n, column, scratch + f * std::size_t(n),
-                                                           y_ptr, packing,
-                                                           [&](int row) {
-                                                               return x[std::size_t(row) * std::size_t(d) + f];
-                                                           });
-                                score_root_col(int(f), column);
-                            });
-                    }
-                } else {
-                    const int* c2f = bin_cols.cont_to_feat.data();
-                    if (n_cont >= 32 && cont_entries >= (std::size_t(1) << 22)) {
-                        constexpr std::size_t block_rows = 512;
-                        const std::size_t nr = std::size_t(n);
-                        const std::size_t nd = std::size_t(d);
-                        parallel_for((nr + block_rows - 1) / block_rows, workers,
-                                     double(cont_entries) * 8., [&](std::size_t block) {
-                            const std::size_t begin = block * block_rows;
-                            const std::size_t end = std::min(begin + block_rows, nr);
-                            for (int c = 0; c < n_cont; ++c) {
-                                const std::size_t orig_f = std::size_t(c2f[c]);
-                                Entry* column = sorted + std::size_t(c) * nr;
-                                for (std::size_t row = begin; row < end; ++row)
-                                    column[row].value = x[row * nd + orig_f];
-                            }
-                        });
-                        parallel_for(std::size_t(n_cont), workers, double(cont_entries) * 25.,
-                            [&](std::size_t c) {
-                                Entry* column = sorted + c * std::size_t(n);
-                                sort_feature_values_packed(n, column, scratch + c * std::size_t(n),
-                                                           y_ptr, packing,
-                                                           [&](int row) { return column[row].value; });
-                                score_root_col(c2f[c], column);
-                            });
-                    } else {
-                        parallel_for(std::size_t(n_cont), workers, double(cont_entries) * 25.,
-                            [&](std::size_t c) {
-                                const std::size_t orig_f = std::size_t(c2f[c]);
-                                Entry* column = sorted + c * std::size_t(n);
-                                sort_feature_values_packed(n, column, scratch + c * std::size_t(n),
-                                                           y_ptr, packing,
-                                                           [&](int row) {
-                                                               return x[std::size_t(row) * std::size_t(d) + orig_f];
-                                                           });
-                                score_root_col(int(orig_f), column);
-                            });
-                    }
-                }
+                presort_columns(x, n, d, n_bin ? bin_cols.cont_to_feat.data() : nullptr, n_cont, sorted, scratch, y_ptr,
+                                packing, workers, score_root_col);
 
                 if (!attach_first) {
                     ps = startup.get();
@@ -1609,7 +1520,7 @@ class MetalTraining {
         if (n_simd > 0) {
             FrontierConfig cfg{
                 std::uint32_t(col_stride), std::uint32_t(k), std::uint32_t(min_leaf),
-                shift_cfg, mask_cfg, std::uint32_t(n_simd), 0u, 0u
+                shift_cfg, mask_cfg, std::uint32_t(n_simd), 0u, std::uint32_t(tolerance == 0.f)
             };
             [enc setComputePipelineState:ps->frontier_simd(k)];
             [enc setBuffer:simd_tasks_buf offset:0 atIndex:5];
@@ -1620,7 +1531,7 @@ class MetalTraining {
         if (n_tg > 0) {
             FrontierConfig cfg{
                 std::uint32_t(col_stride), std::uint32_t(k), std::uint32_t(min_leaf),
-                shift_cfg, mask_cfg, std::uint32_t(n_tg), std::uint32_t(n_simd), 0u
+                shift_cfg, mask_cfg, std::uint32_t(n_tg), std::uint32_t(n_simd), std::uint32_t(tolerance == 0.f)
             };
             [enc setComputePipelineState:ps->frontier_tg(k)];
             [enc setBuffer:tg_tasks_buf offset:0 atIndex:5];
@@ -1687,7 +1598,7 @@ class MetalTraining {
 
                     const std::size_t side_slot = out_col * 2u + std::size_t(side);
                     const BestCut bc = best_cuts[side_slot];
-                    if ((bc.flags & 1u) == 0u && bc.v_hi > bc.v_lo + feature_tolerance &&
+                    if ((bc.flags & 1u) == 0u && bc.v_hi > bc.v_lo + tolerance &&
                         int(bc.cut) >= min_leaf && child.size - int(bc.cut) >= min_leaf) {
                         // Unambiguous GPU winner: O(1) exact float64 Gini certification.
                         const int cut = int(bc.cut);
@@ -1854,7 +1765,7 @@ class MetalTraining {
                 for (int bi = bb; bi < be; ++bi) run_batch(bi);
             });
         } else {
-            parallel_for(batches.size(), workers, double(host_entries) * 5.,
+            parallel_for(batches.size(), workers, double(host_entries) * 2.5,
                 [&](std::size_t bi) { run_batch(int(bi)); });
         }
     }
@@ -1965,8 +1876,8 @@ class MetalTraining {
                 Task& l = plan[std::size_t(j.left_id)].task;
                 Task& r = plan[std::size_t(j.right_id)].task;
                 if (j.win_is_bin) {
-                    l.prepare(d, max_depth, min_split, min_leaf);
-                    r.prepare(d, max_depth, min_split, min_leaf);
+                    l.prepare(d, max_depth, min_split);
+                    r.prepare(d, max_depth, min_split);
                     j.active_l = !l.candidates.empty();
                     j.active_r = !r.candidates.empty();
                     if (j.active_l || j.active_r) {
@@ -1974,18 +1885,18 @@ class MetalTraining {
                         bin_cols.route_and_partition_ids(
                             ids_in_bank + j.parent_begin, j.parent_size, b, packing.row_mask,
                             rptr, ids_out_bank + j.parent_begin,
-                            ids_out_bank + j.parent_begin + j.cut, true, j_workers);
+                            ids_out_bank + j.parent_begin + j.cut, j_workers);
                     }
                 } else {
                     const int cslot = (n_bin > 0) ? bin_cols.feat_to_cont[std::size_t(j.feat)] : j.feat;
                     const Entry* col = src_bank + std::size_t(j.parent_begin) * std::size_t(col_stride) +
                                        std::size_t(cslot) * std::size_t(j.parent_size);
                     route_children_packed(col, host_labels.data(), packing, rptr, l, r,
-                                          d, max_depth, min_split, min_leaf, j_workers);
+                                          d, max_depth, min_split, j_workers);
                     j.active_l = !l.candidates.empty();
                     j.active_r = !r.candidates.empty();
                     if (n_bin > 0 && (j.active_l || j.active_r)) {
-                        partition_ids_parallel(ids_in_bank + j.parent_begin, j.parent_size, j.cut,
+                        partition_ids_parallel(ids_in_bank + j.parent_begin, j.parent_size,
                                                rptr, packing.row_mask,
                                                ids_out_bank + j.parent_begin,
                                                ids_out_bank + j.parent_begin + j.cut, j_workers);
@@ -2009,7 +1920,7 @@ class MetalTraining {
                     }
                 }
                 if (!small_jobs.empty()) {
-                    parallel_for(small_jobs.size(), workers, double(total_route_rows) * 4.,
+                    parallel_for(small_jobs.size(), workers, double(total_route_rows) * 7.,
                         [&](std::size_t idx) { route_one(jobs[std::size_t(small_jobs[idx])], 1); });
                 }
             }
@@ -2342,13 +2253,13 @@ class MetalTraining {
                 r.total[std::size_t(c)] = rv;
                 l.total[std::size_t(c)] = pv - rv;
             }
-            l.prepare(d, max_depth, min_split, min_leaf);
-            r.prepare(d, max_depth, min_split, min_leaf);
+            l.prepare(d, max_depth, min_split);
+            r.prepare(d, max_depth, min_split);
             if (!l.candidates.empty() || !r.candidates.empty()) {
                 bin_cols.route_and_partition_ids(
                     row_ids[t.depth & 1].data() + t.begin, t.size, b, packing.row_mask, rptr,
                     row_ids[(t.depth + 1) & 1].data() + t.begin,
-                    row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, true, workers);
+                    row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, workers);
             }
         } else {
             const int cslot = (n_bin > 0) ? bin_cols.feat_to_cont[std::size_t(f)] : f;
@@ -2356,10 +2267,10 @@ class MetalTraining {
             nodes[std::size_t(node)].threshold =
                 (double(chosen[l.size - 1].value) + double(chosen[l.size].value)) * .5;
             route_children_packed(chosen, host_labels.data(), packing, rptr, l, r,
-                                  d, max_depth, min_split, min_leaf, workers);
+                                  d, max_depth, min_split, workers);
             if (n_bin > 0 && (!l.candidates.empty() || !r.candidates.empty())) {
                 partition_ids_parallel(
-                    row_ids[t.depth & 1].data() + t.begin, t.size, l.size, rptr, packing.row_mask,
+                    row_ids[t.depth & 1].data() + t.begin, t.size, rptr, packing.row_mask,
                     row_ids[(t.depth + 1) & 1].data() + t.begin,
                     row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, workers);
             }
@@ -2421,7 +2332,7 @@ class MetalTraining {
             } else {
                 constexpr int entries_per_chunk = 8192;
                 const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
-                parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                     const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                     const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
                     run_cols(begin, end);
@@ -2475,7 +2386,7 @@ class MetalTraining {
                     } else {
                         constexpr int entries_per_chunk = 8192;
                         const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, ac));
-                        parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                        parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                             const int begin = int(chunk * std::size_t(ac) / std::size_t(chunks));
                             const int end = int((chunk + 1) * std::size_t(ac) / std::size_t(chunks));
                             run_cols(begin, end);
@@ -2878,11 +2789,12 @@ public:
     int depth = 0;
 
     MetalTraining(const float* input, const Index* y, int rows, int dim, int classes,
-                  int maxdepth, int minsplit, int minleaf, unsigned rng_seed, double mingain)
+                  int maxdepth, int minsplit, int minleaf, unsigned rng_seed, double mingain,
+                  float tolerance)
         : x(input), host_labels(y, y + rows), n(rows), d(dim), k(classes),
           max_depth(maxdepth), min_split(minsplit), min_leaf(minleaf),
-          seed(rng_seed), min_gain(mingain),
-          workers(std::max(1, int(std::thread::hardware_concurrency()))),
+          seed(rng_seed), min_gain(mingain), tolerance(tolerance),
+          workers(mlx_radius::hardware_threads),
           packing(make_label_packing(rows, classes)),
           order(std::size_t(dim)), constants(std::size_t(dim)) {
         const auto entries = std::size_t(n) * std::size_t(d);
@@ -2929,7 +2841,7 @@ public:
             if (lbl < 0 || lbl >= k) throw InputError("invalid class index");
             ++root.total[std::size_t(lbl)];
         }
-        root.prepare(d, max_depth, min_split, min_leaf);
+        root.prepare(d, max_depth, min_split);
         if (root.candidates.empty()) {
             constexpr std::size_t block = 65536;
             parallel_for((entries + block - 1) / block, workers, double(entries) * 1.5,
@@ -3023,8 +2935,8 @@ public:
                 Task l{t.begin, left, t.depth + 1, known, node, true, chosen->left_total};
                 Task r{t.begin + left, right, t.depth + 1, known, node, false, std::move(t.total)};
                 for (int c = 0; c < k; ++c) r.total[std::size_t(c)] -= l.total[std::size_t(c)];
-                l.prepare(d, max_depth, min_split, min_leaf);
-                r.prepare(d, max_depth, min_split, min_leaf);
+                l.prepare(d, max_depth, min_split);
+                r.prepare(d, max_depth, min_split);
                 stack.push_back(std::move(r));
                 stack.push_back(std::move(l));
                 continue;
@@ -3096,7 +3008,9 @@ PyObject* fit(PyObject*, PyObject* args) {
     int k, depth, minsplit, minleaf;
     unsigned seed;
     double gain;
-    if (!PyArg_ParseTuple(args, "OOiiiiId", &xobj, &yobj, &k, &depth, &minsplit, &minleaf, &seed, &gain))
+    int any_gap = 0;  // scikit-learn 1.7 splits any two distinct float32 values
+    if (!PyArg_ParseTuple(args, "OOiiiiId|p", &xobj, &yobj, &k, &depth, &minsplit, &minleaf, &seed, &gain,
+                          &any_gap))
         return nullptr;
     Buffer x, y;
     if (!get_buffer(xobj, x, false, "X", DType::f32, 2) ||
@@ -3117,7 +3031,8 @@ PyObject* fit(PyObject*, PyObject* args) {
         try {
             model = std::make_unique<MetalTraining>(
                 x.data<const float>(), y.data<const Index>(),
-                int(x.dim(0)), int(x.dim(1)), k, depth, minsplit, minleaf, seed, gain);
+                int(x.dim(0)), int(x.dim(1)), k, depth, minsplit, minleaf, seed, gain,
+                any_gap ? 0.f : feature_tolerance);
             model->run();
             if (!model->used_device() && !mlx_tree_metal_device()) absent = true;
         } catch (const NoDevice&) {
@@ -3172,4 +3087,9 @@ PyMethodDef methods[] = {
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_tree_fit_metal", nullptr, -1, methods};
 }  // namespace
 
-PyMODINIT_FUNC PyInit__tree_fit_metal() { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit__tree_fit_metal() {
+    PyObject* created = PyModule_Create(&module);
+    // The version that the load_extension call in Python expects.
+    if (created && PyModule_AddIntConstant(created, "INTERFACE", 2) < 0) Py_CLEAR(created);
+    return created;
+}

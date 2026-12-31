@@ -17,23 +17,16 @@ below the D*eps regime where these first-order bounds cease to dominate gamma_D.
 import numpy as np
 from scipy.spatial.distance import cdist
 
-try:
-    from ._neighbors_cpu_native import query as _native_query
-except ModuleNotFoundError as exc:
-    if exc.name != f"{__package__}._neighbors_cpu_native":
-        raise
-    # Source checkouts and installations without a compiler retain the same
-    # certified search contract through the portable implementation below.
-    _native_query = None
-    _native_query_concentrated = None
-    _native_integer_select = None
-    _native_feature_ranges = None
-else:
-    from . import _neighbors_cpu_native as _native_module
+from .._common.native import load_extension
 
-    _native_integer_select = getattr(_native_module, "select_integer_gram", None)
-    _native_feature_ranges = getattr(_native_module, "feature_ranges", None)
-    _native_query_concentrated = getattr(_native_module, "query_concentrated", None)
+# Source checkouts and installations without a compiler retain the same
+# certified search contract through the portable implementation below.
+_native = load_extension(f"{__package__}._neighbors_cpu_native", 2)
+_native_query = getattr(_native, "query", None)
+_native_query_concentrated = getattr(_native, "query_concentrated", None)
+_native_integer_select = getattr(_native, "select_integer_gram", None)
+_native_feature_ranges = getattr(_native, "feature_ranges", None)
+_native_training_flags = getattr(_native, "training_flags", None)
 
 
 def _integer_row(row):
@@ -50,6 +43,10 @@ def _integer_row(row):
 def _extract(work, take):
     """Stable row minima; work columns use ascending original training IDs."""
     rows = np.arange(len(work))
+    if take > 24:  # one partition costs less than that many passes
+        values, ids = _extract_exact(work, take)
+        work[rows[:, None], ids] = np.inf
+        return values, ids
     ids = np.empty((len(work), take), np.intp)
     values = np.empty((len(work), take), work.dtype)
     for slot in range(take):
@@ -58,6 +55,33 @@ def _extract(work, take):
         values[:, slot] = work[rows, current]
         work[rows, current] = np.inf
     return values, ids
+
+
+def _grid(X):
+    """The largest ``e`` for which float32 ``X`` holds only multiples of ``2**e``, and ``max |X| / 2**e``."""
+    powers, largest = [], 0.0
+    for part in np.array_split(X, X.size // 2**20 + 1):
+        bits = part.view(np.uint32) & 0x7fffffff
+        bits = bits[bits != 0]
+        if len(bits):
+            exponent = np.maximum(bits >> 23, 1)
+            mantissa = (bits & 0x7fffff) | ((bits >> 23 != 0).astype(np.uint32) << 23)
+            # The lowest set bit is a power of two, so frexp gives its position exactly.
+            lowest = np.frexp((mantissa & (~mantissa + 1)).astype(np.float64))[1]
+            powers.append(int((exponent.astype(np.int64) + lowest).min()) - 151)
+            largest = max(largest, float(np.abs(part).max()))
+    power = min(powers, default=0)
+    return power, float(np.ldexp(largest, -power))
+
+
+def _extract_exact(work, k):
+    """The ``k`` smallest exact values of every row, in (value, column) order."""
+    kth = np.partition(work, k - 1, axis=1)[:, k - 1]
+    ids = np.empty((len(work), k), np.intp)
+    for row, values in enumerate(work):
+        inside = np.flatnonzero(values <= kth[row])
+        ids[row] = inside[np.argsort(values[inside], kind="stable")[:k]]
+    return np.take_along_axis(work, ids, axis=1), ids
 
 
 def _extract_partition(work, take):
@@ -94,6 +118,8 @@ class CPUIndex:
         self._native_order = None
         self._native_train = None
         self._native_concentrated = False
+        self._native_flags = None
+        self._train_grid = None
         self._sparse_integer_batch = None
 
     def _prepare_native_train(self, query_count):
@@ -172,6 +198,10 @@ class CPUIndex:
                 and bool(np.equal(Q.view(np.uint32), np.trunc(Q).view(np.uint32)).all()))
 
     def _exact_order(self, query, candidates, k):
+        candidates = np.asarray(candidates)
+        selected = self._native_exact_order(query[None], candidates[None], k)
+        if selected is not None:
+            return selected[0]
         q = _integer_row(query)
         keys = []
         for index in candidates:
@@ -264,7 +294,9 @@ class CPUIndex:
     def _integer_gram(self, Q, k, exclude_self=False, offset=0):
         if self._norm32 is None:
             self._norm32 = np.einsum("ij,ij->i", self.X, self.X)
-        work = Q @ self.X.T
+        # NumPy 2.2 reports spurious floating-point flags from Accelerate products.
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            work = Q @ self.X.T
         query_norm = np.einsum("ij,ij->i", Q, Q)
         if _native_integer_select is not None:
             values = np.empty((len(Q), k), np.float64)
@@ -285,6 +317,43 @@ class CPUIndex:
         # Every arithmetic intermediate and the final cancellation is exact
         # in float32, including all mathematically equal distances.
         return values.astype(np.float64), ids
+
+    def _exact_float64(self, Q):
+        """Whether float64 distances of these rows need no rounding at all.
+
+        On one grid of power-of-two spacing, coordinates are integers. While
+        4*D*max**2 stays below 2**53, so are all products and partial sums.
+        """
+        features = self.X.shape[1]
+        if self._train_grid is None:
+            # A few rows reject ordinary continuous data at once.
+            power, largest = _grid(self.X[:16])
+            self._train_grid = (_grid(self.X) if 4 * features * largest * largest <= 2**53
+                                else (0, np.inf))
+        power, largest = self._train_grid
+        if not 4 * features * largest * largest <= 2**53:
+            return False
+        query_power, query_largest = _grid(Q)
+        common = min(power, query_power)
+        largest = max(np.ldexp(largest, power - common), np.ldexp(query_largest, query_power - common))
+        return bool(4 * features * largest * largest <= 2**53)
+
+    def _exact(self, Q, k, exclude_self=False, offset=0):
+        """Search rows that :meth:`_exact_float64` accepted: equal distances compare equal."""
+        train, query = self.train64, Q.astype(np.float64, copy=False)
+        if len(Q) >= 16:
+            if self._norm64 is None:
+                self._norm64 = np.einsum("ij,ij->i", train, train)
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                work = query @ train.T
+            work *= -2
+            work += self._norm64[None, :]
+            work += np.einsum("ij,ij->i", query, query)[:, None]
+        else:
+            work = cdist(query, train, "sqeuclidean")
+        if exclude_self:
+            work[np.arange(len(Q)), np.arange(offset, offset + len(Q))] = np.inf
+        return _extract_exact(work, k)
 
     def _tree_candidates(self, query, take):
         """Propose candidates for concentrated feature scales, never certify them."""
@@ -316,7 +385,8 @@ class CPUIndex:
         if self._norm64 is None:
             self._norm64 = np.einsum("ij,ij->i", train, train)
         qnorm = np.einsum("ij,ij->i", query, query)
-        lower = query @ train.T
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            lower = query @ train.T
         lower *= -2
         # The deliberately generous dot/norm/final-add envelope bounds every
         # original-coordinate squared distance. It is a full omitted-point
@@ -418,6 +488,10 @@ class CPUIndex:
             native_query = (_native_query_concentrated
                             if order is not None and _native_query_concentrated is not None
                             else _native_query)
+            if self._native_flags is None and _native_training_flags is not None:
+                # The owned matrix never changes, so one scan serves every query.
+                self._native_flags = (_native_training_flags(self.X),)
+            flags = self._native_flags or ()
             for start in range(0, len(Q), rows or 1):
                 block = Q[start:start + rows]
                 if order is not None:
@@ -425,7 +499,7 @@ class CPUIndex:
                 native_query(
                     train, block, k, exclude_self, start,
                     None if distances is None else distances[start:start + rows],
-                    indices[start:start + rows],
+                    indices[start:start + rows], *flags,
                 )
             return distances, indices
         exact = (self._integer_query(Q) if _integer_exact is None else _integer_exact) if len(Q) else False
@@ -437,7 +511,9 @@ class CPUIndex:
                 result = self._tiled(block, k, train_block_size, exclude_self, start)
             elif exact and len(Q) >= 16 and self.X.shape[1] >= 32 and len(self.X) >= 512:
                 result = self._integer_gram(block, k, exclude_self, start)
-            elif method == "gram" or (method == "auto" and len(Q) >= 16 and len(self.X) >= 256):
+            elif method == "auto" and (exact or self._exact_float64(block)):
+                result = self._exact(block, k, exclude_self, start)
+            elif method == "gram" or (method == "auto" and len(Q) >= 16 and len(self.X) >= max(256, 5 * k)):
                 result = self._gram(block, k, exclude_self, start)
             else:
                 result = self._direct(block, k, exclude_self, start, exact=exact)
@@ -445,4 +521,5 @@ class CPUIndex:
             indices.append(result[1])
         squared = (values[0] if len(values) == 1 else np.concatenate(values)) if values else np.empty((0, k), np.float64)
         ids = (indices[0] if len(indices) == 1 else np.concatenate(indices)) if indices else np.empty((0, k), np.intp)
-        return (np.sqrt(squared) if return_distance else None), ids
+        # The k columns can be a view of a wider table of candidates.
+        return (np.sqrt(squared) if return_distance else None), np.ascontiguousarray(ids)

@@ -16,22 +16,37 @@ from numbers import Integral, Real
 
 import mlx.core as mx
 import numpy as np
-from sklearn.base import BaseEstimator, ClusterMixin, TransformerMixin
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
 
 from mlxlearn_device._binary32 import matmul
 
+from .._common.device import use_device
 from .._kernels.e_means import (
+    add_totals,
     assign,
     batch_stats,
-    ema_update,
+    batch_totals,
+    center_distances,
+    ema_totals,
     gather_bf16,
     lineage_route,
-    removal_stats,
-    removal_update,
+    removal_scale,
+    removal_totals,
+    removal_update_totals,
+    shifted_centers,
     split_table,
+    statistics_scale,
+    total_counts,
 )
+from ._inputs import (
+    DeviceClusterer,
+    check_features,
+    configuration_signature,
+    host_distances,
+    resident_matrix,
+)
+from ._orders import load_orders_in_background, pass_orders, row_order
 from ._recipe import resolve_recipe, scheduled_alpha
 
 
@@ -47,6 +62,10 @@ class PreparedEMeansFit:
     # Per-feature (lower, upper) range of the rows and initial centroids;
     # cost-based revival keeps split centroids inside it.
     bounds: tuple | None = None
+    # Fixed-point scale of the features (``statistics_scale``), and with
+    # cost-based revival a bound on |row - centroid| for each feature.
+    scale: mx.array | None = None
+    reach: mx.array | None = None
 
 
 @dataclass(frozen=True)
@@ -85,7 +104,8 @@ def split_plan(counts, uniform, threshold):
     dead = counts < (threshold * mx.sum(counts) / k)
     available = (~dead) & (counts > 0)
     number = mx.minimum(mx.sum(dead), mx.sum(available)).astype(mx.int32)
-    uniform = mx.clip(uniform, 1e-30, 1 - np.finfo(np.float32).eps)
+    # A Python number: MLX borrows a NumPy scalar until the GPU is done, and then needs the interpreter to return it.
+    uniform = mx.clip(uniform, 1e-30, 1 - 2.0**-23)
     keys = mx.where(available, mx.log(mx.maximum(counts, 1e-30)) - mx.log(-mx.log(uniform)), -mx.inf)
     donor_order = mx.argsort(-keys)
     target_order = mx.argsort(mx.where(dead, ids, ids + k))
@@ -152,6 +172,19 @@ def revive(centers, counts, uniform, threshold, split_epsilon, companion=None, *
 REMOVAL_THRESHOLD = 0.3
 # MLX's Metal argsort is verified below this many float32 keys.
 _MAX_PLAN_CLUSTERS = 2**21
+
+
+def steps_per_submission(rows, k, d, precision="float32"):
+    """Training steps to hand to the GPU at once.
+
+    A submission costs as much as several kernels, so steps with little work
+    go together. With more work per step the GPU would wait for the first
+    ones. Measured on M4 Max with batches of 8 to 16,384 rows.
+    """
+    if precision != "float32":
+        rows = max(rows, 512)  # the search in tiles takes as long for fewer rows
+    work = rows * (k + 64) * d
+    return 1 if work > 2**29 else max(2, min(8, 2**27 // work))
 
 
 def epoch_seed(seed, epoch, *, distinct=False):
@@ -391,35 +424,7 @@ class ClosingLog:
         return labels, stale, since, split_table(self.k, donors[kept], children[kept], times[kept])
 
 
-def _search_chunks(count, batch_size):
-    """Sizes of the assignment calls that look ``count`` rows up again.
-
-    Assignment kernels are compiled per number of rows, so the calls take
-    sizes that recur across fits: whole training batches, then powers of two
-    from 1,024 (from 128 for fewer rows than that). Returns ``(rows, size)``
-    pairs; where ``size`` exceeds ``rows`` the call is padded. A remainder is
-    rounded up to a power of two only when that pads by less than a third,
-    and is otherwise split.
-    """
-    chunks, smallest = [], 1024 if count >= 1024 else 128
-    while count > 0:
-        if count >= batch_size:
-            size = batch_size
-        else:
-            size = smallest
-            while 2 * size <= count:
-                size *= 2
-            # ``size`` is the largest power of two within ``count``, or the smallest call.
-            if count > size + size // 2 and 2 * size <= batch_size:
-                size *= 2
-            size = min(size, batch_size)
-        rows = min(count, size)
-        chunks.append((rows, size))
-        count -= rows
-    return chunks
-
-
-class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
+class EMeans(DeviceClusterer):
     """Mini-batch clustering with scheduled EMA updates on the Metal GPU.
 
     Parameters
@@ -588,53 +593,32 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                 raise ValueError(f"{name} must be finite and positive")
 
     def _input(self, X, *, fit=False, return_bound=False):
-        if isinstance(X, mx.array):
-            if X.ndim != 2 or min(X.shape) < 1:
-                raise ValueError("X must be a nonempty two-dimensional matrix")
-            if X.shape[0] > np.iinfo(np.int32).max:
-                raise ValueError("X has too many rows for 32-bit GPU permutation indices")
-            if mx.issubdtype(X.dtype, mx.complexfloating):
-                raise ValueError("X must contain real values")
-            data = X.astype(mx.float32)
-            finite, magnitude = mx.all(mx.isfinite(data)), mx.max(mx.abs(data))
-            mx.eval(finite, magnitude)
-            maximum = float(magnitude.item())
-            if not bool(finite.item()) or not math.isfinite(maximum):
-                raise ValueError("X must contain finite values representable in float32")
-        else:
-            array = np.asarray(X)
-            if array.ndim != 2 or min(array.shape) < 1:
-                raise ValueError("X must be a nonempty two-dimensional matrix")
-            if array.shape[0] > np.iinfo(np.int32).max:
-                raise ValueError("X has too many rows for 32-bit GPU permutation indices")
-            if np.iscomplexobj(array):
-                raise ValueError("X must contain real values")
-            with np.errstate(over="ignore", invalid="ignore"):
-                array = np.asarray(array, dtype=np.float32, order="C")
-            # Reuse validation to obtain a magnitude bound without allocating
-            # an array-sized abs/isfinite temporary on large embeddings.
-            lower, upper = float(array.min()), float(array.max())
-            if not math.isfinite(lower) or not math.isfinite(upper):
-                raise ValueError("X must contain finite values representable in float32")
-            maximum = max(abs(lower), abs(upper))
-            data = mx.array(array)
-        if not fit and data.shape[1] != self.n_features_in_:
-            raise ValueError(f"X has {data.shape[1]} features, expected {self.n_features_in_}")
+        data, maximum = resident_matrix(X)
+        if not fit:
+            check_features(self, data)
         if self.spherical:
             data, maximum = _normalize(data), 0.0 if maximum == 0 else 1.0
         return (data, maximum) if return_bound else data
 
-    def _assign(self, data, centers, *, second=False):
+    def _assign(self, data, centers, *, second=False, queued=False, method=None):
+        offset = norms = None
         if not self.spherical and self.precision != "bfloat16":
-            data, centers = data - self._offset_mx, centers - self._offset_mx
+            offset = self._offset_mx
+            if self.precision == "float32":
+                centers, norms = shifted_centers(centers, offset)
+            else:
+                centers = centers - offset
         return assign(
             data,
             centers,
             batch_size=self.assignment_batch_size,
             spherical=self.spherical,
-            method=self.assignment,
+            method=self.assignment if method is None else method,
             precision=self.precision,
-            **({"second": True} if second else {}),
+            offset=offset,
+            norms=norms,
+            second=second,
+            queued=queued,
         )
 
     def _resolve_recipe(self, n, d):
@@ -652,11 +636,6 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         """Recipe entries naming how a fit with cost-based revival closes."""
         return {"closing": "last_epoch_mean_of_rerouted_rows"}
 
-    def _configuration_signature(self):
-        primitive = (str, int, float, bool, type(None))
-        return tuple((key, value if isinstance(value, primitive) else id(value))
-                     for key, value in sorted(self.get_params(deep=False).items()))
-
     def prepare_device(self, X):
         """Validate/upload data and explicit initialization before a timed fit.
 
@@ -668,8 +647,11 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         self._validate_parameters()
         if not mx.metal.is_available():
             raise RuntimeError("EMeans requires an available Apple Silicon Metal GPU")
-        with mx.stream(mx.gpu):
+        loaded = load_orders_in_background()
+        with use_device("gpu"):
             data, data_maximum = self._input(X, fit=True, return_bound=True)
+            if loaded is not None:
+                loaded()
             n, d = data.shape
             self.recipe_ = self._resolve_recipe(n, d)
             k = int(self.n_clusters)
@@ -687,7 +669,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
             if isinstance(self.init, str):
                 if self.init != "random":
                     raise ValueError("init must be 'random' or an initial centroid matrix")
-                indices = np.random.RandomState(seed).permutation(n)[:k]
+                indices = row_order(seed, n)[:k]
                 centers = data[mx.array(indices, dtype=mx.int32)]
                 initial_maximum = data_maximum
             else:
@@ -713,27 +695,34 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                 assignment_centering="global_mean" if centered else "none",
                 statistics_representation="bfloat16" if self.precision == "bfloat16" else "float32",
             )
+            lowest, highest = mx.min(data, axis=0), mx.max(data, axis=0)
             if self.precision == "float16":
-                self._check_half_range(data, centers, training=True)
-            bounds = None
+                self._check_half_range(mx.stack([lowest, highest]), centers, training=True)
+            bounds = reach = None
             if cost:
                 # Rows and their means stay inside the per-feature range of the
                 # rows and initial centroids; splits are clipped to it. BF16
                 # rows are rounded, which can move the range by one BF16 step.
-                lower = mx.minimum(mx.min(data, axis=0), mx.min(centers, axis=0))
-                upper = mx.maximum(mx.max(data, axis=0), mx.max(centers, axis=0))
+                lower = mx.minimum(lowest, mx.min(centers, axis=0))
+                upper = mx.maximum(highest, mx.max(centers, axis=0))
                 if self.precision == "bfloat16":
                     lower = mx.minimum(lower, lower.astype(mx.bfloat16).astype(mx.float32))
                     upper = mx.maximum(upper, upper.astype(mx.bfloat16).astype(mx.float32))
                 bounds = (lower, upper)
+                # Normalized centroids can leave the range of the unit rows.
+                reach = mx.full((d,), 2.0) if self.spherical else upper - lower
                 self.recipe_.update(epoch_seed="distinct_from_initialization",
                                     **self._cost_closing())
-                mx.eval(lower, upper)
-            mx.eval(data, centers, self._offset_mx)
+            # BF16 rounding can enlarge a coordinate by one part in 256.
+            peak = mx.maximum(highest, -lowest)
+            if self.precision == "bfloat16":
+                peak = peak * (1 + 2.0**-7)
+            scale = statistics_scale(peak, min(n, self.recipe_["batch_size"]))
+            mx.eval(data, centers, self._offset_mx, scale, bounds, reach)
             return PreparedEMeansFit(data, centers, self._offset_mx, dict(self.recipe_), seed,
-                                     self._configuration_signature(), bounds)
+                                     configuration_signature(self), bounds, scale, reach)
 
-    def _reroute_closing(self, data, order, log, centers, *, keep_labels=False):
+    def _reroute_closing(self, data, order, log, centers, scale, *, keep_labels):
         """Closing sums of a cost-based fit whose centroids moved during the last pass.
 
         Stale rows are assigned again to the final centroids, and the rows of
@@ -756,13 +745,11 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
 
         positions = np.flatnonzero(np.asarray(stale))
         if positions.size:
-            found, start = [], 0
-            for taken, size in _search_chunks(positions.size, batch_size):
-                # Pad by repetition to a size the assignment kernels know.
-                padded = np.resize(positions[start:start + taken], size).astype(np.int32)
-                found.append(self._assign(gather(order[mx.array(padded)]), readout)[0][:taken])
+            found = []
+            for start in range(0, positions.size, batch_size):
+                stale_rows = order[mx.array(positions[start:start + batch_size].astype(np.int32))]
+                found.append(self._assign(gather(stale_rows), readout)[0])
                 mx.eval(found[-1])
-                start += taken
             labels[mx.array(positions.astype(np.int32))] = found[0] if len(found) == 1 else mx.concatenate(found)
         sums, counts = mx.zeros((k, data.shape[1]), mx.float32), mx.zeros((k,), mx.float32)
         routed = []
@@ -770,7 +757,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
             stop = min(start + batch_size, rows)
             batch = gather(order[start:stop])
             final = lineage_route(batch, labels[start:stop], since[start:stop], splits, readout)
-            batch_sums, batch_counts = batch_stats(batch, final, k)
+            batch_sums, batch_counts = batch_stats(batch, final, k, scale=scale)
             sums, counts = sums + batch_sums, counts + batch_counts
             if keep_labels:
                 routed.append(final)
@@ -794,10 +781,10 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         during the pass.
         This low-level method does not populate sklearn's host fitted attributes.
         """
-        if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != self._configuration_signature():
+        if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != configuration_signature(self):
             raise ValueError("prepared inputs do not match this estimator configuration")
         started = time.perf_counter()
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, centers = prepared.data, prepared.initial
             n, d = data.shape
             k = int(self.n_clusters)
@@ -811,36 +798,40 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
             step = 0
             pass_sums, pass_counts = mx.zeros((k, d), mx.float32), mx.zeros((k,), mx.float32)
             batch_size = self.recipe_["batch_size"]
+            bf16 = self.precision == "bfloat16"
+            group, pending = steps_per_submission(batch_size, k, d, self.precision), []
             final_labels = []
             revival = self.recipe_["revival"]
             cost = revival == "cost"
             if cost:
                 # Unit starting axes from a fixed key, so that a seed's fit repeats.
                 axes = _normalize(mx.random.normal((k, d), key=mx.random.key(prepared.seed)))
+                cost_scale = removal_scale(prepared.reach, batch_size)
                 long_axis, removal = mx.zeros((k, d), mx.float32), mx.zeros((k,), mx.float32)
                 closing_log = ClosingLog(k)
-            for epoch, rows in enumerate(self.recipe_["epoch_rows"]):
+            passes = self.recipe_["epoch_rows"]
+            orders = pass_orders((epoch_seed(prepared.seed, epoch, distinct=cost) for epoch in range(len(passes))), n)
+            for epoch, rows in enumerate(passes):
                 epoch_start = time.perf_counter()
-                order_seed = epoch_seed(prepared.seed, epoch, distinct=cost)
-                order = mx.array(np.random.RandomState(order_seed).permutation(n), dtype=mx.int32)
+                order = mx.array(next(orders))
                 final_epoch = epoch == len(self.recipe_["epoch_rows"]) - 1
                 objectives = []
                 report_counts = mx.zeros((k,), mx.float32)
                 for start in range(0, rows, batch_size):
                     batch_order = order[start:min(start + batch_size, rows)]
-                    batch = gather_bf16(data, batch_order) if self.precision == "bfloat16" else data[batch_order]
+                    batch = gather_bf16(data, batch_order) if bf16 else data[batch_order]
                     readout = _normalize(centers) if self.spherical else centers
                     if cost:
-                        labels, distances, margins = self._assign(batch, readout, second=True)
-                        axis_sums, costs = removal_stats(batch, labels, margins, readout, axes)
+                        labels, distances, margins = self._assign(batch, readout, second=True, queued=True)
+                        moments = removal_totals(batch, labels, margins, readout, axes, cost_scale)
                     else:
-                        labels, distances = self._assign(batch, readout)
-                    sums, counts = batch_stats(batch, labels, k)
+                        labels, distances = self._assign(batch, readout, queued=True)
+                    totals = batch_totals(batch, labels, k, prepared.scale)
                     objectives.append(mx.sum(distances))
-                    if self.precision == "bfloat16":
-                        report_counts = report_counts + counts
+                    if bf16:
+                        report_counts = report_counts + total_counts(totals)
                     if final_epoch:
-                        pass_sums, pass_counts = pass_sums + sums, pass_counts + counts
+                        pass_sums, pass_counts = add_totals(pass_sums, pass_counts, totals, prepared.scale)
                         if capture_assignments:
                             final_labels.append(labels)
                         if cost:
@@ -848,18 +839,16 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                     recorded = []
                     alpha = scheduled_alpha(self.recipe_["alpha0"], step, self.recipe_["total_steps"])
                     previous_mass = mass
-                    if self.precision == "bfloat16":
-                        centers, mass = ema_update(centers, mass, sums, counts, alpha, decay=1.0 - alpha)
-                    else:
-                        centers, mass = ema_update(centers, mass, sums, counts, alpha)
+                    centers, mass = ema_totals(centers, mass, totals, prepared.scale, alpha,
+                                               decay=1.0 - alpha if bf16 else None)
                     if self.recipe == "faiss" and alpha == 1.0:
-                        mass = mx.where(counts > 0, mass, previous_mass)
+                        mass = mx.where(mass > 0, mass, previous_mass)
                     if cost:
-                        long_axis, removal, axes, lengths = removal_update(
-                            long_axis, removal, axis_sums, costs, axes, alpha)
+                        long_axis, removal, axes, lengths = removal_update_totals(
+                            long_axis, removal, moments, cost_scale, axes, alpha)
                     if slow is not None:
-                        slow = ema_update(*slow, sums, counts, slow_alpha,
-                                          **({"decay": 1.0 - slow_alpha} if self.precision == "bfloat16" else {}))
+                        slow = ema_totals(*slow, totals, prepared.scale, slow_alpha,
+                                          decay=1.0 - slow_alpha if bf16 else None)
                     if (step + 1) % 5 == 0 and cost:
                         plan = removal_plan(removal, mass, lengths)
                         centers, mass, long_axis, removal, axes, nsplit, slow = revive_by_cost(
@@ -874,11 +863,11 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                             centers, mass, uniform, self.recipe_["unused_threshold"],
                             self.recipe_["split_epsilon"], companion=slow, precision=self.precision)
                         total_splits = total_splits + nsplit
-                    pending = [centers, mass, objectives[-1], total_splits]
+                    pending.extend((centers, mass, objectives[-1], total_splits))
                     if cost:
                         pending.extend((long_axis, removal, axes))
                         pending.extend(recorded)
-                    if self.precision == "bfloat16":
+                    if bf16:
                         pending.append(report_counts)
                     if final_epoch:
                         pending.extend((pass_sums, pass_counts))
@@ -886,8 +875,10 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                             pending.append(labels)
                     if slow is not None:
                         pending.extend(slow)
-                    mx.async_eval(*pending)
                     step += 1
+                    if step % group == 0 or start + batch_size >= rows:
+                        mx.async_eval(*pending)
+                        pending = []
                 # Match the reference's per-epoch reporting boundary. This
                 # diagnostic reduction is FP32: Metal has no FP64 arithmetic.
                 objective = float(mx.sum(mx.stack(objectives)).item()) if objectives else 0.0
@@ -898,7 +889,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                         "cumulative_seconds": time.perf_counter() - started,
                         "splits": int(total_splits.item())}
                 history.append(stat)
-                if self.precision == "bfloat16":
+                if bf16:
                     stat["pass_count_squares"] = float(mx.sum(report_counts * report_counts).item())
                 if self.verbose:
                     print(f"e-means pass {epoch + 1}: {rows} rows, moving MSE={stat['moving_mse']:.7g}, {stat['seconds']:.3f}s", flush=True)
@@ -907,7 +898,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                 # Centroids moved during the closing pass: its rows are sorted
                 # out before the means are taken.
                 pass_sums, pass_counts, rerouted = self._reroute_closing(
-                    data, order, closing_log, centers, keep_labels=capture_assignments)
+                    data, order, closing_log, centers, prepared.scale, keep_labels=capture_assignments)
             closing = mx.where((pass_counts > 0)[:, None], pass_sums / mx.maximum(pass_counts[:, None], 1), centers)
             if self.spherical:
                 closing, centers = _normalize(closing), _normalize(centers)
@@ -937,7 +928,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         started = time.perf_counter()
         prepared = self.prepare_device(X)
         result = self.train_device(prepared)
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             self.offset_ = np.array(prepared.offset)
             self.ema_centers_ = np.array(result.ema_centers)
             self.last_epoch_centers_ = np.array(result.last_epoch_centers)
@@ -963,7 +954,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     def predict(self, X):
         """Return nearest final-centroid indices."""
         check_is_fitted(self, "cluster_centers_")
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data = self._inference_input(X)
             if self.precision == "float16":
                 self._check_half_range(data, self._centers_mx)
@@ -973,21 +964,27 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     def transform(self, X):
         """Return Euclidean (spherical: chord) distances to all centers."""
         check_is_fitted(self, "cluster_centers_")
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data = self._inference_input(X)
             centers = self._centers_mx
-            if not self.spherical:
-                data, centers = data - self._offset_mx, centers - self._offset_mx
-            chunks = []
-            size = self.assignment_batch_size or max(1, (16 << 20) // (4 * self.n_clusters))
-            for start in range(0, len(data), size):
-                batch = data[start:start + size]
-                if self.spherical:
-                    distances = 2 - 2 * matmul(batch, centers, transpose_b=True)
-                else:
-                    distances = mx.sum(batch * batch, axis=1)[:, None] + mx.sum(centers * centers, axis=1)[None, :] - 2 * matmul(batch, centers, transpose_b=True)
-                chunks.append(np.array(mx.sqrt(mx.maximum(distances, 0))))
-            return np.concatenate(chunks)
+            k, d = centers.shape
+            rows = self.assignment_batch_size or max(1, 2**22 // k)
+            if self.spherical:
+                def distances(tile):
+                    return mx.sqrt(mx.maximum(2 - 2 * matmul(tile, centers, transpose_b=True), 0))
+            elif d <= 64 or k * d <= 2**14 or min(len(data), rows) * k * d <= 2**26:
+                def distances(tile):
+                    return center_distances(tile, centers)
+            else:
+                # Matrix products are faster for large queries with many features.
+                shifted = centers - self._offset_mx
+                norms = mx.sum(shifted * shifted, axis=1)
+
+                def distances(tile):
+                    tile = tile - self._offset_mx
+                    squares = mx.sum(tile * tile, axis=1)[:, None] + norms[None, :]
+                    return mx.sqrt(mx.maximum(squares - 2 * matmul(tile, shifted, transpose_b=True), 0))
+            return host_distances(data, k, rows, distances)
 
     def fit_predict(self, X, y=None):
         """Fit and return final labels, computing them even when disabled."""
@@ -997,7 +994,7 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     def score(self, X, y=None):
         """Negative sum of squared distances (larger is better)."""
         check_is_fitted(self, "cluster_centers_")
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data = self._inference_input(X)
             if self.precision == "float16":
                 self._check_half_range(data, self._centers_mx)
@@ -1044,18 +1041,18 @@ class EMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         EMA means remain in the coordinate hull of their operands. Multiplicative
         splits can extend it: conservatively bound that extension over every
         possible revival. This can reject borderline data whose actual run would
-        stay in range; float32 remains available for those inputs.
+        stay in range; float32 remains available for those inputs. ``data``
+        may also be the smallest and the largest value of every feature.
         """
         shift = self._offset_mx
         maximum = mx.maximum(mx.max(mx.abs(data - shift)), mx.max(mx.abs(centers - shift)))
+        growing = training and not self.spherical and self.recipe_["revival"] == "mass"
+        raw_maximum = mx.maximum(mx.max(mx.abs(data)), mx.max(mx.abs(centers))) if growing else maximum
+        mx.eval(maximum, raw_maximum)
         limit = float(maximum.item())
-        if training and not self.spherical and self.recipe_["revival"] == "mass":
+        if growing:
             checks = self.recipe_["total_steps"] // 5
             growth_log = checks * math.log1p(self.recipe_["split_epsilon"])
-            if growth_log > 700:
-                limit = math.inf
-            else:
-                raw_max = float(mx.maximum(mx.max(mx.abs(data)), mx.max(mx.abs(centers))).item())
-                limit += raw_max * math.expm1(growth_log)
+            limit += math.inf if growth_log > 700 else float(raw_maximum.item()) * math.expm1(growth_log)
         if not math.isfinite(limit) or limit > float(np.finfo(np.float16).max):
             raise ValueError("centered assignment operands may exceed float16 range; use precision='float32'")

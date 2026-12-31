@@ -170,3 +170,11 @@ def test_sketch_tuning_is_scoped_and_bounded():
         Tuning(lbfgs_history=3, lbfgs_sketch_size=4)
     with pytest.raises(ValueError, match="lbfgs_sketch_size"):
         Tuning(lbfgs_sketch_size=True)
+
+
+def test_unknown_forced_backend_is_rejected(monkeypatch):
+    with pytest.raises(ValueError, match="force_backend must be one of"):
+        Tuning(force_backend="gpu")
+    monkeypatch.setenv("MLXLEARN_FORCE_BACKEND", "metal")
+    with pytest.raises(ValueError, match="force_backend must be one of"):
+        _tuning_from_env(Tuning())

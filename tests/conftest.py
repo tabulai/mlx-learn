@@ -34,6 +34,16 @@ def _clean_runtime_state():
 
 
 @pytest.fixture
+def pca_gpu_inference(monkeypatch):
+    """Serve every inference call of a GPU-fitted PCA on the GPU, whatever its size."""
+    from mlxlearn._solvers import pca
+
+    monkeypatch.setattr(pca, "_GPU_LIMITS", dict.fromkeys(pca._GPU_LIMITS, (0, 0, 0)))
+    monkeypatch.setattr(pca, "_FLOAT64_GPU_TRANSFORM_MIN_SIZE", 1)
+    monkeypatch.setattr(pca, "_TWO_PASS_MAX_SIZE", 0)
+
+
+@pytest.fixture
 def rng():
     return np.random.default_rng(20260726)
 

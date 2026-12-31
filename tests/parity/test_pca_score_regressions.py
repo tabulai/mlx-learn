@@ -4,6 +4,7 @@ import numpy as np
 from scipy.linalg import cholesky, solve_triangular
 
 from mlxlearn._common.config import tuning_context
+from mlxlearn._solvers import pca
 from mlxlearn.decomposition import PCA
 
 
@@ -38,11 +39,13 @@ def test_low_noise_scores_match_fitted_covariance_at_every_batch_size():
         )
 
 
-def test_well_conditioned_scores_agree_across_cpu_and_gpu_batch_sizes():
+def test_well_conditioned_scores_agree_across_cpu_and_gpu_batch_sizes(monkeypatch):
     X = np.random.default_rng(5).standard_normal((2048, 64), dtype=np.float32)
     with tuning_context(force_backend="mlx"):
         model = PCA(n_components=8, svd_solver="covariance_eigh").fit(X)
     assert model.execution_backend_ == "mlx"
+    # Elements times the nine that eight components make with this overhead.
+    monkeypatch.setitem(pca._GPU_LIMITS, ("score_samples", "float32"), (0, 1, 9 * X[:1024].size))
     np.testing.assert_allclose(
         model.score_samples(X[:4]), model.score_samples(X[:1024])[:4], atol=5e-5, rtol=0
     )

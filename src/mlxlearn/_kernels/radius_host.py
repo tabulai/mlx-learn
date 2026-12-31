@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import itertools
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from .._common.arrays import INDEX_DTYPE, NUMPY_FLOAT
+from .._common.arrays import INDEX_DTYPE
+from .._common.threads import parallel_map
 from .radius_contract import Thresholds, classify_f64, resolve_band
 from .radius_result import RadiusCSR, from_grouped
 
@@ -53,13 +53,8 @@ def host_distances(train: np.ndarray, queries: np.ndarray, rows: np.ndarray,
         out[start:stop] = np.einsum("ij,ij->i", diff, diff)
 
     starts = range(0, count, block)
-    workers = _host_threads(threads)
-    if workers > 1 and count * d >= _THREAD_ELEMENTS and len(starts) > 1:
-        with ThreadPoolExecutor(max_workers=min(workers, len(starts))) as pool:
-            list(pool.map(work, starts))
-    else:
-        for start in starts:
-            work(start)
+    parallel_map(lambda k: work(starts[k]), len(starts),
+                 _host_threads(threads) if count * d >= _THREAD_ELEMENTS else 1)
     return out
 
 
@@ -197,6 +192,15 @@ def brute_host(state: BruteState, train: np.ndarray, queries: np.ndarray, thr: T
     """
     nq, d = queries.shape
     n = len(train)
+    from .radius import native_engine
+
+    native = native_engine()
+    if thr.everything and native is not None:
+        # Every pair is a neighbor: no screen, and the native scan orders rows.
+        return native.brute_query(train, queries, thr, exclude_self=exclude_self,
+                                  q_offset=q_offset, need_distance=need_distance, sort=sort,
+                                  threads=threads).to_csr(need_distance=need_distance,
+                                                          route="brute")
     if thr.everything:
         rows = np.repeat(np.arange(nq, dtype=INDEX_DTYPE), n)
         cols = np.tile(np.arange(n, dtype=INDEX_DTYPE), nq)
@@ -231,7 +235,8 @@ def brute_host(state: BruteState, train: np.ndarray, queries: np.ndarray, thr: T
         width = t1 - t0
         for q0 in range(0, nq, query_rows):
             q1 = min(nq, q0 + query_rows)
-            gram = query_aug[q0:q1] @ augmented.T
+            with np.errstate(all="ignore"):  # NumPy 2.2 on Accelerate sets spurious flags
+                gram = query_aug[q0:q1] @ augmented.T
             flat = np.flatnonzero(gram >= cut[q0:q1, None])
             if flat.size:
                 local_rows, local_cols = np.divmod(flat, width)
@@ -250,9 +255,6 @@ def brute_host(state: BruteState, train: np.ndarray, queries: np.ndarray, thr: T
     if exclude_self and rows.size:
         own = rows + q_offset != cols
         rows, cols = rows[own], cols[own]
-    from .radius import native_engine
-
-    native = native_engine()
     if native is not None:
         return native.finish_pairs(train, queries, rows, cols, thr, presorted=True,
                                    need_distance=need_distance, sort=sort,
@@ -261,7 +263,3 @@ def brute_host(state: BruteState, train: np.ndarray, queries: np.ndarray, thr: T
     lengths = np.bincount(rows, minlength=nq).astype(INDEX_DTYPE)
     return _finish_grouped(train, queries, rows, cols, lengths, thr,
                            need_distance=need_distance, threads=threads, route="brute")
-
-
-def as_float32(values) -> np.ndarray:
-    return np.asarray(values, dtype=NUMPY_FLOAT, order="C")

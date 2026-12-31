@@ -20,6 +20,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import compiled, metal_kernel
 from ._neighbors_fused import _HEADER, _SCAN
 from ._neighbors_precision import PRECISION_HEADER
 from ._neighbors_screen import _scan_source
@@ -139,7 +140,7 @@ def _source():
 
 @lru_cache(maxsize=1)
 def _kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_small_neighbors",
         input_names=["train", "queries", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -147,7 +148,7 @@ def _kernel():
     )
 
 
-@mx.compile
+@compiled
 def _launch(train, queries, k, partitions, exclude_self, query_offset, sqrt_distances):
     n, features = train.shape
     rows = queries.shape[0]

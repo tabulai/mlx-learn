@@ -16,22 +16,32 @@ from numbers import Integral, Real
 
 import mlx.core as mx
 import numpy as np
-from sklearn.base import BaseEstimator, ClusterMixin, TransformerMixin
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
 
+from .._common.device import use_device
 from .._kernels.e_means import (
     _scratch_budget,
     _streaming_fp32_device,
     assign,
     batch_stats,
+    center_distances,
+    direct_rows,
+    direct_search,
     selected_distances,
+    statistics_scale,
 )
+from .._kernels.e_means_bf16 import _UINT32_MAX
 from .._kernels.lloyd_bounds import reusable_labels, separation_lower
+from ._inputs import (
+    DeviceClusterer,
+    check_features,
+    configuration_signature,
+    host_distances,
+    resident_matrix,
+)
 from ._plusplus import plusplus_indices
-
-_UINT32_MAX = 2**32 - 1
 
 
 @dataclass(frozen=True)
@@ -43,6 +53,7 @@ class PreparedKMeansFit:
     offset: mx.array
     tolerance: float
     signature: tuple
+    scale: mx.array  # fixed-point scale of the centered features (``statistics_scale``)
 
 
 @dataclass(frozen=True)
@@ -81,47 +92,23 @@ def _range_check(maximum, n, d):
 
 
 def _matrix(X, *, name="X", own=False):
-    if isinstance(X, mx.array):
-        if X.ndim != 2 or min(X.shape) < 1:
-            raise ValueError(f"{name} must be a nonempty two-dimensional dense matrix")
-        if mx.issubdtype(X.dtype, mx.complexfloating):
-            raise ValueError(f"{name} must contain real values")
-        data = X.astype(mx.float32)
-        low, high, finite = mx.min(data), mx.max(data), mx.all(mx.isfinite(data))
-        mx.eval(low, high, finite)
-        lower, upper = float(low.item()), float(high.item())
-        if not bool(finite.item()):
-            raise ValueError(f"{name} must contain finite values representable in float32")
-        if own:
-            # Own storage even when the supplied MLX array already has FP32
-            # dtype. The bitwise copy preserves subnormal input coordinates.
-            data = (data.view(mx.uint32) | mx.zeros((), mx.uint32)).view(mx.float32)
-    else:
-        array = np.asarray(X)
-        if array.ndim != 2 or min(array.shape) < 1:
-            raise ValueError(f"{name} must be a nonempty two-dimensional dense matrix")
-        if np.iscomplexobj(array):
-            raise ValueError(f"{name} must contain real values")
-        with np.errstate(over="ignore", invalid="ignore"):
-            array = np.asarray(array, dtype=np.float32, order="C")
-        lower, upper = float(array.min()), float(array.max())
-        data = mx.array(array)
-    if data.shape[0] > np.iinfo(np.int32).max:
-        raise ValueError(f"{name} has too many rows for 32-bit cluster/index arrays")
-    if not math.isfinite(lower) or not math.isfinite(upper):
-        raise ValueError(f"{name} must contain finite values representable in float32")
-    return data, max(abs(lower), abs(upper))
+    return resident_matrix(X, name=name, kind="dense matrix", indices="cluster/index arrays", own=own)
 
 
-def _relocate_empty(data, offset, labels, distances, sums, counts):
-    """Move the farthest assigned rows into empty clusters without host copies.
+def _means(sums, counts):
+    """Cluster means; an empty cluster receives the largest cluster's mean."""
+    means = sums / mx.maximum(counts[:, None], 1)
+    return mx.where((counts > 0)[:, None], means, means[mx.argmax(counts)])
+
+
+def _relocate_empty(data, offset, labels, distances, sums, counts, empty_count):
+    """Move the farthest assigned rows into ``empty_count`` empty clusters.
 
     As in sklearn Lloyd, remove each row from its old cluster's sum/count and
     insert it into an empty cluster. Current labels are not changed. Farthest
     point ties and their mapping to empty IDs can differ from NumPy argpartition.
     """
-    empty_count = int(mx.sum(counts == 0).item())
-    if empty_count and float(mx.max(distances).item()) > 0:
+    if float(mx.max(distances).item()) > 0:
         k = counts.shape[0]
         ids = mx.arange(k, dtype=mx.int32)
         empty = mx.argsort(mx.where(counts == 0, ids, ids + k))[:empty_count]
@@ -134,26 +121,9 @@ def _relocate_empty(data, offset, labels, distances, sums, counts):
         removed_sums, removed_counts = batch_stats(values, donors, k)
         sums = (sums - removed_sums).at[empty].add(values)
         counts = (counts - removed_counts).at[empty].add(mx.ones((empty_count,), mx.float32))
-    means = sums / mx.maximum(counts[:, None], 1)
-    largest = mx.argmax(counts)
     # Relocation can empty a donor. With coincident data, relocation is skipped
     # and every empty center also receives the largest occupied cluster's mean.
-    centers = mx.where((counts > 0)[:, None], means, means[largest])
-    return centers, empty_count
-
-
-def _compacted_rows(uncertain):
-    """Round a compacted batch up to one of four row counts per power of two.
-
-    The assignment kernels are specialized by row count. The first call at a
-    row count compiles them, which costs over 100 ms until Metal has cached
-    that shape, and the uncertain count differs in nearly every tile. This
-    ladder bounds the compiled sizes while adding fewer than a quarter more
-    rows. The 128-row floor keeps the batch on the streaming kernel.
-    """
-    rows = max(uncertain, 128)
-    step = 1 << ((rows - 1).bit_length() - 3)
-    return -(-rows // step) * step
+    return _means(sums, counts)
 
 
 def _pruned_tile(x, centers, old, radii, max_norm):
@@ -161,8 +131,9 @@ def _pruned_tile(x, centers, old, radii, max_norm):
     uncertain = len(x) - int(mx.sum(keep).item())
     if uncertain == 0:
         return old, distances, len(x)
-    # Only compact rows on shapes with the streaming kernel's fixed dot order.
-    rows = _compacted_rows(uncertain)
+    # Only compact rows on shapes with the streaming kernel's fixed dot order;
+    # it takes batches of at least 128 rows.
+    rows = max(uncertain, 128)
     if x.shape[1] > 512 or rows >= len(x):
         labels, distances = assign(x, centers)
         return labels, distances, 0
@@ -175,7 +146,11 @@ def _pruned_tile(x, centers, old, radii, max_norm):
             mx.put_along_axis(distances, ids, updated[:uncertain], axis=0), len(x) - uncertain)
 
 
-class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
+# Largest n * d * k whose Lloyd iteration costs less than about a third of a GPU round trip.
+_LOOKAHEAD_WORK = 2**24
+
+
+class KMeans(DeviceClusterer):
     """Full-batch Lloyd clustering using FP32 Metal assignment and updates.
 
     Parameters follow sklearn KMeans where supported: ``init`` accepts
@@ -187,11 +162,13 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     ``copy_x=False`` is accepted but inputs are still preserved. Sample weights,
     sparse data and callable initializers are unsupported.
 
-    ``assignment_batch_size`` bounds rows passed to an assignment tile;
-    ``statistics_batch_size`` (default 65536) bounds each statistics tile.
-    The complete input remains resident, but global-mean centering is applied
-    in tiles, avoiding a second complete centered input. Numerical reductions
-    and empty-cluster tie choices need not be bitwise identical to sklearn.
+    ``assignment_batch_size`` bounds the rows of one assignment dispatch and
+    ``statistics_batch_size`` (default 65536) the rows of one training tile.
+    With few features or clusters, where the search needs no scratch memory,
+    tiles are larger unless ``assignment_batch_size`` is set. The complete
+    input remains resident; rows are centered as they are read. Coordinate
+    sums are exact, so a fixed ``random_state`` repeats a fit bit for bit.
+    Empty-cluster tie choices can differ from sklearn's.
 
     The convergence threshold is ``tol * mean(feature_variances)``. Labels
     unchanged from the preceding iteration are checked before squared center
@@ -231,11 +208,6 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         if isinstance(self.init, str) and self.init not in {"random", "k-means++"} or callable(self.init):
             raise ValueError("init must be 'random', 'k-means++', or an initial center matrix")
 
-    def _configuration_signature(self):
-        primitive = (str, int, float, bool, type(None))
-        return tuple((key, value if isinstance(value, primitive) else id(value))
-                     for key, value in sorted(self.get_params(deep=False).items()))
-
     def _tile_rows(self, n, d):
         return min(n, int(self.statistics_batch_size), 2**24, _UINT32_MAX // d)
 
@@ -255,7 +227,7 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         self._validate_parameters()
         if not mx.metal.is_available():
             raise RuntimeError("KMeans requires an available Apple Silicon Metal GPU")
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, maximum = _matrix(X, own=True)
             n, d = data.shape
             k = int(self.n_clusters)
@@ -302,8 +274,10 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                     total = total + mx.sum(centered * centered)
                     mx.eval(total)
                 tolerance = float(total.item()) / (n * d) * float(self.tol)
-            mx.eval(data, offset, *initials)
-            return PreparedKMeansFit(data, tuple(initials), offset, tolerance, self._configuration_signature())
+            peak = mx.maximum(mx.max(data, axis=0) - offset, offset - mx.min(data, axis=0))
+            scale = statistics_scale(peak, self._pass_rows(n, d, k))
+            mx.eval(data, offset, scale, *initials)
+            return PreparedKMeansFit(data, tuple(initials), offset, tolerance, configuration_signature(self), scale)
 
     def _exclusion_radii(self, data, centers, offset, previous):
         # The full radii cost k² center pairs. First try a small deterministic
@@ -323,42 +297,62 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
             return None
         return separation_lower(centers, mx.arange(k), norms, max_norm), max_norm
 
-    def _assignment(self, data, centered_centers, offset, *, original_centers=None, previous=None):
-        labels, distances = [], []
-        n, d = data.shape
-        rows = self._tile_rows(n, d)
-        bounds = self._exclusion_radii(data, centered_centers, offset, previous)
-        pruned = 0
-        for start in range(0, n, rows):
-            block = data[start:start + rows]
-            tile = len(block) if bounds is None else max(1, _scratch_budget() // (4 * len(centered_centers)))
-            for i in range(0, len(block), tile):
-                points = block[i:i + tile]
-                centered = points - offset
-                if bounds is None:
-                    indices, squared = assign(centered, centered_centers, batch_size=self.assignment_batch_size)
-                else:
-                    old = previous[start + i:start + i + len(points)]
-                    indices, squared, saved = _pruned_tile(centered, centered_centers, old, *bounds)
-                    pruned += saved
-                if original_centers is not None:
-                    squared = selected_distances(points, original_centers, indices)
-                mx.eval(indices, squared)
-                labels.append(indices)
-                distances.append(squared)
-        return mx.concatenate(labels), mx.concatenate(distances), pruned
+    def _pass_rows(self, n, d, k):
+        """Rows per tile of a Lloyd pass; a direct search has no scratch memory to bound."""
+        if self.assignment_batch_size is None and direct_search(k, d, n):
+            return min(n, direct_rows(k, d), 2**24)
+        return self._tile_rows(n, d)
 
-    def _statistics(self, data, labels, offset):
+    def _assignment(self, data, centered_centers, offset, *, original_centers=None, previous=None, scale=None):
+        """Labels, squared distances and number of pruned rows, tile by tile.
+
+        With ``original_centers`` the distances are residuals in the original
+        coordinates. ``scale`` adds the centered coordinate sums and counts of
+        the clusters to the result.
+        """
         n, d = data.shape
-        rows = self._tile_rows(n, d)
-        sums = mx.zeros((self.n_clusters, d), mx.float32)
-        counts = mx.zeros((self.n_clusters,), mx.float32)
+        k = len(centered_centers)
+        rows = self._pass_rows(n, d, k)
+        tile_rows = min(rows, int(self.assignment_batch_size or rows))
+        direct = direct_search(k, d, tile_rows)
+        bounds = self._exclusion_radii(data, centered_centers, offset, previous)
+        # Up to three tiles in flight keep the GPU busy, as long as their
+        # scratch memory fits one GEMM budget.
+        window = 3 if direct else max(1, min(3, _scratch_budget() // (4 * rows * (k + 2 * d))))
+        labels, distances, pending, pruned = [], [], [], 0
+        totals = None
         for start in range(0, n, rows):
-            batch_sums, batch_counts = batch_stats(data[start:start + rows] - offset, labels[start:start + rows], self.n_clusters)
-            sums, counts = sums + batch_sums, counts + batch_counts
-            # Bound both the graph and live scatter buffers independently of n.
-            mx.eval(sums, counts)
-        return sums, counts
+            stop = min(start + rows, n)
+            points = data if n == rows else data[start:stop]
+            direct = direct_search(k, d, min(stop - start, tile_rows))
+            if bounds is not None:
+                centered, old = points - offset, previous[start:stop]
+                tile = max(1, _scratch_budget() // (4 * k))
+                found = [_pruned_tile(centered[i:i + tile], centered_centers, old[i:i + tile], *bounds)
+                         for i in range(0, stop - start, tile)]
+                indices, squared, reused = zip(*found, strict=True)
+                indices, squared, pruned = mx.concatenate(indices), mx.concatenate(squared), pruned + sum(reused)
+            elif direct and original_centers is not None:
+                # One search in the original coordinates gives labels and residuals.
+                indices, squared = assign(points, original_centers, batch_size=self.assignment_batch_size)
+            else:
+                indices, squared = assign(points, centered_centers, batch_size=self.assignment_batch_size, offset=offset)
+            if original_centers is not None and not direct:
+                squared = selected_distances(points, original_centers, indices)
+            if scale is not None:
+                batch = batch_stats(points, indices, k, scale=scale, offset=offset)
+                totals = batch if totals is None else tuple(a + b for a, b in zip(totals, batch, strict=True))
+            labels.append(indices)
+            distances.append(squared)
+            if n > rows:
+                pending.append([indices, squared, *(totals or ())])
+                mx.async_eval(*pending[-1])
+                if len(pending) == window:
+                    mx.eval(*pending.pop(0))
+        if n > rows:
+            labels, distances = [mx.concatenate(labels)], [mx.concatenate(distances)]
+        result = labels[0], distances[0], pruned
+        return result if scale is None else (*result, *totals)
 
     def train_device(self, prepared):
         """Run all restarts, returning synchronized resident best-fit outputs.
@@ -367,43 +361,60 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         here. This method records ``fit_result_`` but does not populate the
         sklearn host fitted attributes; use ``fit`` for that boundary.
         """
-        if not isinstance(prepared, PreparedKMeansFit) or prepared.signature != self._configuration_signature():
+        if not isinstance(prepared, PreparedKMeansFit) or prepared.signature != configuration_signature(self):
             raise ValueError("prepared inputs do not match this estimator configuration")
         started = time.perf_counter()
         best = None
         restart_inertias = []
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, offset = prepared.data, prepared.offset
             for restart, initial in enumerate(prepared.initial):
                 centers = initial - offset
                 previous = None
                 history = []
                 reason = "max_iter"
-                for iteration in range(int(self.max_iter)):
-                    iteration_start = time.perf_counter()
-                    labels, distances, pruned = self._assignment(data, centers, offset, previous=previous)
-                    sums, counts = self._statistics(data, labels, offset)
-                    updated, empty_count = _relocate_empty(data, offset, labels, distances, sums, counts)
-                    shift = mx.sum((updated - centers) ** 2)
-                    unchanged = mx.array(False) if previous is None else mx.all(labels == previous)
-                    objective = mx.sum(distances)
-                    mx.eval(updated, shift, unchanged, objective)
-                    shift_value = float(shift.item())
-                    history.append({"iteration": iteration + 1, "rows": data.shape[0], "inertia_before_update": float(objective.item()),
-                                    "center_shift_squared": shift_value, "empty_clusters": empty_count,
-                                    "pruned_rows": pruned,
-                                    "seconds": time.perf_counter() - iteration_start})
-                    centers = updated
-                    if self.verbose:
-                        print(f"KMeans restart {restart + 1}, iteration {iteration + 1}: "
-                              f"inertia={history[-1]['inertia_before_update']:.8g}, shift={shift_value:.8g}", flush=True)
-                    if bool(unchanged.item()):
-                        reason = "labels"
-                        break
-                    if shift_value <= prepared.tolerance:
-                        reason = "tolerance"
-                        break
-                    previous = labels
+                iteration, width, done = -1, 1, False
+                while not done and iteration + 1 < int(self.max_iter):
+                    round_start = time.perf_counter()
+                    steps, ahead, before = [], centers, previous
+                    for _ in range(min(width, int(self.max_iter) - iteration - 1)):
+                        labels, distances, pruned, sums, counts = self._assignment(
+                            data, ahead, offset, previous=before, scale=prepared.scale)
+                        updated = _means(sums, counts)
+                        steps.append((labels, distances, pruned, sums, counts, updated,
+                                      mx.sum((updated - ahead) ** 2),
+                                      mx.array(False) if before is None else mx.all(labels == before),
+                                      mx.sum(distances), mx.sum(counts == 0)))
+                        ahead, before = updated, labels
+                    mx.eval([[value for value in step if isinstance(value, mx.array)] for step in steps])
+                    seconds = (time.perf_counter() - round_start) / len(steps)
+                    for labels, distances, pruned, sums, counts, updated, shift, unchanged, objective, empty in steps:
+                        iteration += 1
+                        empty_count = int(empty.item())
+                        if empty_count:
+                            updated = _relocate_empty(data, offset, labels, distances, sums, counts, empty_count)
+                            shift = mx.sum((updated - centers) ** 2)
+                            mx.eval(updated, shift)
+                        shift_value = float(shift.item())
+                        history.append({"iteration": iteration + 1, "rows": data.shape[0], "inertia_before_update": float(objective.item()),
+                                        "center_shift_squared": shift_value, "empty_clusters": empty_count,
+                                        "pruned_rows": pruned, "seconds": seconds})
+                        centers = updated
+                        if self.verbose:
+                            print(f"KMeans restart {restart + 1}, iteration {iteration + 1}: "
+                                  f"inertia={history[-1]['inertia_before_update']:.8g}, shift={shift_value:.8g}", flush=True)
+                        if bool(unchanged.item()):
+                            reason, done = "labels", True
+                            break
+                        if shift_value <= prepared.tolerance:
+                            reason, done = "tolerance", True
+                            break
+                        previous = labels
+                        if empty_count:
+                            break  # the steps after this one started from other centers
+                    # Later steps are discarded when a step stops the run, so look
+                    # ahead only while a step costs less than the round trip.
+                    width = min(2 * width, 8) if data.size * len(centers) <= _LOOKAHEAD_WORK else 1
                 restored = centers + offset
                 # Fresh assignment also accounts for FP32 restoration rounding.
                 labels, distances, _ = self._assignment(data, restored - offset, offset,
@@ -415,7 +426,6 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
                 restart_inertias.append(value)
                 if best is None or value < best[0]:
                     best = (value, restored, labels, inertia, iteration + 1, tuple(history), reason, restart)
-            mx.synchronize()
         _, centers, labels, inertia, iterations, history, reason, restart = best
         result = DeviceKMeansFit(centers, labels, inertia, iterations, history, reason, restart,
                                 time.perf_counter() - started, tuple(restart_inertias))
@@ -432,7 +442,6 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         self.inertia_ = float(result.inertia.item())
         self.n_iter_ = result.n_iter
         self.n_features_in_ = prepared.data.shape[1]
-        self._n_features_out = self.n_clusters
         self.offset_ = np.array(prepared.offset)
         self._offset_mx = prepared.offset
         self.iteration_stats_ = list(result.history)
@@ -442,7 +451,7 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
         self.execution_backend_ = "metal"
         self.optimization_time_ = result.seconds
         self.fit_time_ = time.perf_counter() - started
-        distinct = np.unique(self.labels_).size
+        distinct = np.count_nonzero(np.bincount(self.labels_, minlength=self.n_clusters))
         if distinct < self.n_clusters:
             warnings.warn(f"Number of distinct clusters ({distinct}) found smaller than n_clusters ({self.n_clusters}). "
                           "Possibly due to duplicate points in X.", ConvergenceWarning, stacklevel=2)
@@ -451,8 +460,7 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
     def _inference(self, X):
         check_is_fitted(self, "cluster_centers_")
         data, maximum = _matrix(X)
-        if data.shape[1] != self.n_features_in_:
-            raise ValueError(f"X has {data.shape[1]} features, expected {self.n_features_in_}")
+        check_features(self, data)
         centers, center_maximum = _matrix(self.cluster_centers_, name="cluster_centers_")
         origin = max(abs(float(self.offset_.min())), abs(float(self.offset_.max())))
         _range_check(max(maximum, center_maximum, origin), data.shape[0], data.shape[1])
@@ -460,36 +468,28 @@ class KMeans(ClusterMixin, TransformerMixin, BaseEstimator):
 
     def predict(self, X):
         """Return the nearest final center index for every input row."""
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, centers = self._inference(X)
-            labels, _, _ = self._assignment(data, centers - self._offset_mx, self._offset_mx)
+            labels, _, _ = self._assignment(data, centers - self._offset_mx, self._offset_mx, original_centers=centers)
             return np.array(labels, dtype=np.int64)
 
     def transform(self, X):
-        """Return Euclidean distances to every center using bounded direct tiles.
+        """Return Euclidean distances to every center, tile by tile.
 
         The returned dense n_samples by n_clusters NumPy matrix is necessarily
-        unbounded in total size; temporary feature differences are bounded.
+        unbounded in total size.
         """
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, centers = self._inference(X)
-            n, d = data.shape
-            k = centers.shape[0]
-            result = np.empty((n, k), dtype=np.float32)
-            cols = min(k, 256)
-            rows = max(1, min(n, (16 << 20) // (4 * d * cols)))
-            for start in range(0, n, rows):
-                for column in range(0, k, cols):
-                    delta = data[start:start + rows, None, :] - centers[None, column:column + cols, :]
-                    values = mx.sqrt(mx.sum(delta * delta, axis=2))
-                    result[start:start + rows, column:column + cols] = np.array(values)
-            return result
+            k, d = centers.shape
+            rows = min(direct_rows(k, d), max(1, 2**24 // k))
+            return host_distances(data, k, rows, lambda tile: center_distances(tile, centers))
 
     def score(self, X, y=None, sample_weight=None):
         """Return negative fresh-assignment inertia; sample weights unsupported."""
         if sample_weight is not None:
             raise ValueError("sample_weight is not supported by Metal KMeans")
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, centers = self._inference(X)
             _, distances, _ = self._assignment(data, centers - self._offset_mx, self._offset_mx,
                                                original_centers=centers)

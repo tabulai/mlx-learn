@@ -440,16 +440,15 @@ def test_auto_returns_to_dense_when_cells_stop_saving_comparisons(metal, monkeyp
     assert np.isfinite(model.cluster_centers_).all()
 
 
-def test_two_level_device_requires_a_validated_gpu_and_the_tiled_scan(monkeypatch):
+def test_two_level_device_requires_a_validated_gpu(monkeypatch):
     from mlxlearn.cluster import _o_means
 
     mx = pytest.importorskip("mlx.core")
-    for name, available, expected in [
-            ("Apple M4 Max", True, True), ("Apple M1 Ultra", True, True), ("Apple M5 Ultra", True, True),
-            ("Apple M4 Max", False, False), ("Apple M9 Hyper", True, False)]:
+    for name, expected in [
+            ("Apple M4 Max", True), ("Apple M1 Ultra", True), ("Apple M5 Ultra", True),
+            ("Apple M9 Hyper", False)]:
         _o_means._two_level_device.cache_clear()
         monkeypatch.setattr(mx, "device_info", lambda name=name: {"device_name": name}, raising=False)
-        monkeypatch.setattr(_o_means, "tiled_scan_available", lambda available=available: available)
         assert _o_means._two_level_device() is expected
     _o_means._two_level_device.cache_clear()
 

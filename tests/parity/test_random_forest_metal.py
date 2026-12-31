@@ -130,6 +130,19 @@ def test_metal_validation_rounding_and_pickle():
         restored.predict(q_inf)
 
 
+def test_metal_labels_follow_the_present_classes():
+    X = np.random.default_rng(3).normal(size=(500, 6)).astype(np.float32)
+    model = fit_on("gpu", X, (X[:, 0] > 0).astype(int) + (X[:, 1] > 0), n_estimators=6)
+    codes, expected = model.predict(X), model.predict_proba(X)
+    for names in (np.array(["low", "middle", "high"]), np.array([0.5, 1.5, 2.5]), np.arange(3)):
+        model.classes_ = names
+        np.testing.assert_array_equal(model.predict(X), names[codes])
+    assert get_last_backend_event().extra["solver"] == "metal-forest-traversal"
+    model.classes_ = ["low", "middle", "high"]  # no array: only the labels need one
+    np.testing.assert_array_equal(model.predict_proba(X), expected)
+    assert get_last_backend_event().extra["solver"] == "metal-forest-traversal"
+
+
 def test_metal_uniform_weights_and_pruning_match_cpu():
     rng = np.random.default_rng(771)
     X = rng.normal(size=(2048, 10)).astype(np.float32)

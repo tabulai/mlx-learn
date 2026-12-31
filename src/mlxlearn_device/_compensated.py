@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
+
 _HEADER = r"""
 inline float2 rn(float x,float y){float h=x+y;return float2(h,y-(h-x));}
 inline float2 add2(float2 a,float2 b){float s=a.x+b.x;float v=s-a.x;float e=(a.x-(s-v))+(b.x-v)+a.y+b.y;return rn(s,e);}
@@ -37,10 +39,10 @@ inline float2 exp2x(float2 z){
 }
 """
 
-_forward = mx.fast.metal_kernel(
+_forward = metal_kernel(
     name="mlxlearn_device_logistic_compensated_forward",
     header=_HEADER,
-    input_names=["X", "center", "theta", "y", "sw", "denom"],
+    input_names=["X", "center", "theta", "y", "sw", "denom", "N"],
     output_names=["resid_hi", "resid_lo", "loss", "tail_error"],
     source=r"""
 uint t=thread_position_in_threadgroup.x,lane=t%32,sg=t/32;
@@ -72,10 +74,10 @@ if(lane==0 && row<N){
 """,
 )
 
-_logits = mx.fast.metal_kernel(
+_logits = metal_kernel(
     name="mlxlearn_device_logistic_compensated_logits",
     header=_HEADER,
-    input_names=["X", "center", "theta"],
+    input_names=["X", "center", "theta", "N"],
     output_names=["hi", "lo"],
     source=r"""
 uint t=thread_position_in_threadgroup.x,lane=t%32,sg=t/32;
@@ -95,16 +97,16 @@ def logits_parts(X, center, theta):
     """Evaluate centered logits with compensated GPU dot products."""
     n, d = X.shape
     return _logits(
-        inputs=[X, center, theta], template=[("N", n), ("D", d)],
+        inputs=[X, center, theta, mx.array(n, mx.uint32)], template=[("D", d)],
         grid=(((n + 3) // 4) * 128, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[(n,), (n,)], output_dtypes=[mx.float32, mx.float32],
     )
 
 
-_backward = mx.fast.metal_kernel(
+_backward = metal_kernel(
     name="mlxlearn_device_logistic_compensated_backward",
     header=_HEADER,
-    input_names=["X", "theta", "resid_hi", "resid_lo", "denom", "l2"],
+    input_names=["X", "theta", "resid_hi", "resid_lo", "denom", "l2", "N"],
     output_names=["grad_hi", "grad_lo"],
     source=r"""
 uint lane=thread_position_in_threadgroup.x;uint col=threadgroup_position_in_grid.x;
@@ -122,15 +124,14 @@ if(lane==0){
 )
 
 
-
 # Bound temporary high/low partial arrays and Metal grid dimensions. Larger
 # inputs fall back to the original constant-workspace compensated kernel.
 _MAX_COALESCED_WORKSPACE_BYTES = 64 * 1024 * 1024
 
-_coalesced_partial = mx.fast.metal_kernel(
+_coalesced_partial = metal_kernel(
     name="mlxlearn_device_compensated_gradient_partial",
     header=_HEADER,
-    input_names=["X", "resid_hi", "resid_lo"],
+    input_names=["X", "resid_hi", "resid_lo", "N"],
     output_names=["part_hi", "part_lo"],
     source=r"""
 uint t=thread_position_in_threadgroup.x;
@@ -155,10 +156,10 @@ if(sg==0 && col<P){
 """,
 )
 
-_coalesced_finish = mx.fast.metal_kernel(
+_coalesced_finish = metal_kernel(
     name="mlxlearn_device_compensated_gradient_finish",
     header=_HEADER,
-    input_names=["part_hi", "part_lo", "theta", "l2"],
+    input_names=["part_hi", "part_lo", "theta", "l2", "B"],
     output_names=["grad_hi", "grad_lo"],
     source=r"""
 uint t=thread_position_in_threadgroup.x;
@@ -184,27 +185,23 @@ if(sg==0 && col<P){
 )
 
 
-def _coalesced_backward(X, theta, resid_hi, resid_lo, denom, l2):
-    """Return compensated original-coordinate gradient high/low parts.
-
-    Residuals are already normalized; ``denom`` is unused.
-    """
-    del denom
+def _coalesced_backward(X, theta, resid_hi, resid_lo, l2):
+    """Return compensated original-coordinate gradient high/low parts."""
     n, d = X.shape
     p = d + 1
     blocks = (n + 255) // 256
     groups = (p + 31) // 32
     hi, lo = _coalesced_partial(
-        inputs=[X, resid_hi, resid_lo],
-        template=[("N", n), ("D", d), ("P", p)],
+        inputs=[X, resid_hi, resid_lo, mx.array(n, mx.uint32)],
+        template=[("D", d), ("P", p)],
         grid=(groups * 128, blocks, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(blocks, p), (blocks, p)],
         output_dtypes=[mx.float32, mx.float32],
     )
     return _coalesced_finish(
-        inputs=[hi, lo, theta, l2],
-        template=[("D", d), ("P", p), ("B", blocks)],
+        inputs=[hi, lo, theta, l2, mx.array(blocks, mx.uint32)],
+        template=[("D", d), ("P", p)],
         grid=(groups * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(p,), (p,)],
@@ -212,10 +209,10 @@ def _coalesced_backward(X, theta, resid_hi, resid_lo, denom, l2):
     )
 
 
-
 def _coalesced_workspace_supported(n: int, d: int) -> bool:
     blocks = (n + 255) // 256
     return 0 < blocks <= 65535 and blocks * (d + 1) * 8 <= _MAX_COALESCED_WORKSPACE_BYTES
+
 
 def _split(value: float) -> tuple[float, float]:
     # float32 rounding without importing NumPy. struct is only used for two
@@ -237,19 +234,19 @@ def score_original(X, center, theta, y, sw, sw_sum: float, l2: float):
     denom = mx.array(_split(sw_sum), dtype=mx.float32)
     penalty_scale = mx.array(_split(l2), dtype=mx.float32)
     hi, lo, losses, tail_errors = _forward(
-        inputs=[X, center, theta, y, sw, denom],
-        template=[("N", n), ("D", d)],
+        inputs=[X, center, theta, y, sw, denom, mx.array(n, mx.uint32)],
+        template=[("D", d)],
         grid=(((n + 3) // 4) * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(n,), (n,), (n,), (n,)],
         output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
     )
     if _coalesced_workspace_supported(n, d):
-        gh, gl = _coalesced_backward(X, theta, hi, lo, denom, penalty_scale)
+        gh, gl = _coalesced_backward(X, theta, hi, lo, penalty_scale)
     else:
         gh, gl = _backward(
-            inputs=[X, theta, hi, lo, denom, penalty_scale],
-            template=[("N", n), ("D", d)],
+            inputs=[X, theta, hi, lo, denom, penalty_scale, mx.array(n, mx.uint32)],
+            template=[("D", d)],
             grid=((d + 1) * 32, 1, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(d + 1,), (d + 1,)],

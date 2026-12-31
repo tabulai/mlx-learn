@@ -22,11 +22,7 @@ def _model(features=4):
 
 
 def _ordinary(model, X):
-    prepared, finite = _base._prepare_neighbors_input(X)
-    return _base.validate_data(
-        model, prepared, accept_sparse=False, dtype=np.float32, order="C",
-        ensure_all_finite=not finite, reset=False,
-    )
+    return _base.validate_data(model, X, accept_sparse=False, dtype=np.float32, order="C", reset=False)
 
 
 def _observe_validation(monkeypatch):
@@ -49,7 +45,7 @@ def test_canonical_queries_keep_values_identity_and_feature_checks(monkeypatch, 
     calls = _observe_validation(monkeypatch)
     query, k, self_query = _model()._prepare_neighbor_query(values)
     assert query is values and k == 3 and not self_query
-    assert calls == [{"skip_check_array": True, "reset": False}]
+    assert not calls  # the feature count matches and no feature names were fitted
     np.testing.assert_array_equal(values.view(np.uint32), before)
     assert values.flags.writeable is (not readonly)
 
@@ -83,7 +79,7 @@ def test_input_mutation_is_revalidated_and_nonfinite_errors_are_unchanged(monkey
 
 
 @pytest.mark.parametrize("kind", [
-    "fortran", "strided", "negative_stride", "float64", "integer", "list", "subclass",
+    "fortran", "strided", "negative_stride", "integer", "list", "subclass",
     "non_native", "object", "dtype_metadata",
 ])
 def test_other_valid_inputs_use_the_ordinary_conversion(monkeypatch, kind):
@@ -95,7 +91,6 @@ def test_other_valid_inputs_use_the_ordinary_conversion(monkeypatch, kind):
         "fortran": np.asfortranarray(values),
         "strided": values[::2],
         "negative_stride": values[::-1],
-        "float64": values.astype(np.float64),
         "integer": values.astype(np.int64),
         "list": values.tolist(),
         "subclass": values.view(ArraySubclass),
@@ -111,6 +106,17 @@ def test_other_valid_inputs_use_the_ordinary_conversion(monkeypatch, kind):
     assert type(actual) is np.ndarray and actual.dtype == np.float32
     assert actual.dtype.metadata is None
     assert actual.flags.c_contiguous
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_checked_cast_of_a_wider_float_query_is_not_scanned_again(monkeypatch):
+    source = np.random.default_rng(7).normal(size=(6, 4))
+    expected = _ordinary(_model(), source)
+    calls = _observe_validation(monkeypatch)
+    actual, _, _ = _model()._prepare_neighbor_query(source)
+    assert not calls
+    assert type(actual) is np.ndarray and actual.dtype == np.float32
+    assert actual.flags.c_contiguous and not np.shares_memory(actual, source)
     np.testing.assert_array_equal(actual, expected)
 
 
@@ -134,8 +140,9 @@ def test_malformed_inputs_preserve_error_type_and_message(monkeypatch, values):
     assert not calls[0].get("skip_check_array", False)
 
 
-def test_fast_path_keeps_the_fitted_feature_count_error():
-    values = np.zeros((3, 5), dtype=np.float32)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_fast_path_keeps_the_fitted_feature_count_error(dtype):
+    values = np.zeros((3, 5), dtype=dtype)
     with pytest.raises(ValueError) as expected:
         _ordinary(_model(), values)
     with pytest.raises(ValueError) as actual:

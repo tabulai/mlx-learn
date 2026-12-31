@@ -79,3 +79,10 @@ def test_sparse_subclasses_outside_scipy_are_sparse():
 
     assert is_sparse(UserCSR(np.eye(3)))
     assert not is_sparse(np.eye(3))
+
+
+def test_object_arrays_are_scanned_and_other_values_left_for_validation():
+    with pytest.raises(UnsupportedInputError, match="float32"):
+        check_float32_range(np.array([[0.0, 1e300]], dtype=object))
+    check_float32_range(np.array([[0.0, 1.0]], dtype=object))
+    check_float32_range(np.array([["a", None]], dtype=object))

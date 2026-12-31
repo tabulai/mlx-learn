@@ -293,8 +293,9 @@ def test_rejected_nonfinite_projection_keeps_the_last_finite_iterate():
         inputs=[
             w, raw, mx.full((2,), np.inf), mx.full((3,), np.inf),
             mx.zeros(3), mx.ones(3), stats, mx.array([np.inf]), mx.array(1e-4),
+            mx.array(3, dtype=mx.uint32), mx.array(2, dtype=mx.uint32),
         ],
-        template=[("N", 3), ("P", 2), ("CAND", 1)],
+        template=[("CAND", 1)],
         grid=(256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(2,), (3,), (3,), (12,)],

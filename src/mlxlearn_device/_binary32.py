@@ -24,6 +24,8 @@ from functools import cache, lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import gpu_info, metal_kernel
+
 __all__ = [
     "addmm",
     "architecture_may_round_float32",
@@ -49,7 +51,7 @@ def architecture_may_round_float32(architecture: str) -> bool:
 def matmul_may_round_float32() -> bool:
     """Whether ``mx.matmul`` on the default GPU may not be binary32 GEMM."""
     try:
-        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        info = gpu_info()
         architecture = str(info.get("architecture", ""))
     except Exception:  # pragma: no cover - unknown runtimes take the exact kernel
         return True
@@ -239,7 +241,7 @@ _AXPBY = r"""
 @cache
 def _kernel(epilogue: bool):
     inputs = ["a", "b", "shape"] + (["c_in", "coefficients"] if epilogue else [])
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_binary32_gemm_axpby" if epilogue else "mlxlearn_binary32_gemm",
         input_names=inputs,
         output_names=["out"],
@@ -413,11 +415,20 @@ def matmul(a, b, *, transpose_a=False, transpose_b=False, stream=None):
 def addmm(c, a, b, *, alpha=1.0, beta=1.0, transpose_a=False, transpose_b=False):
     """``mx.addmm(c, op(a), op(b))``, with binary32 products wherever MLX may use TF32.
 
-    Elsewhere this evaluates exactly ``mx.addmm(c, op(a), op(b), alpha, beta)``.
+    Elsewhere this evaluates exactly ``mx.addmm(c, op(a), op(b), alpha, beta)``,
+    unless ``c`` has a row per product row and their number is not a multiple
+    of 64. MLX's kernel then reads ``c`` up to the end of the last 64-row tile,
+    past the end of the array (0.29 to 0.32.5), so ``c`` is added afterwards.
     """
     left = a.T if transpose_a else a
     right = b.T if transpose_b else b
     if not (_needs_kernel(left, right) and c.dtype == mx.float32):
+        rows = left.shape[0]
+        if c.ndim == 2 and c.shape[0] == rows and rows % 64:
+            product, addend = left @ right, c if beta == 1.0 else beta * c
+            if abs(alpha) == 1.0:
+                return addend + product if alpha > 0 else addend - product
+            return addend + alpha * product
         return mx.addmm(c, left, right, alpha=alpha, beta=beta)
     return float32_addmm(c, a, b, alpha=alpha, beta=beta,
                          transpose_a=transpose_a, transpose_b=transpose_b)

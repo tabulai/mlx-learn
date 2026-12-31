@@ -1,8 +1,9 @@
 """Metal primitives for e-means on Apple Silicon.
 
 Assignment uses MLX's Metal GEMM followed by SIMD argmin, or streams score
-tiles through SIMD-group registers for large FP32 assignments on M4 Max.
-All accumulation and centroid state are float32. Float32 GEMMs keep binary32
+tiles through SIMD-group registers for large FP32 assignments on M4 Max. Few
+centroids or features use a direct distance kernel. Sums are accumulated in
+fixed point, and centroids are float32. Float32 GEMMs keep binary32
 products on M5-generation GPUs, where MLX would use TF32 operands (see
 ``mlxlearn_device._binary32``).
 """
@@ -16,16 +17,68 @@ import mlx.core as mx
 import numpy as np
 
 from mlxlearn_device._binary32 import matmul
+from mlxlearn_device._mlx_release import gpu_info, metal_kernel
 
 from .e_means_bf16 import (
+    _UINT32_MAX,
     _merge_second_kernel,
-    _tile_kernel,
     assign_bf16,
     prepare_centers,
     streaming_tile,
 )
 
-_UINT32_MAX = 2**32 - 1
+_METAL_GRID_MAX = 2**31 - 1  # threads per dimension that MLX passes to Metal
+_GROUPED_TOTALS = 2048  # cluster coordinates a threadgroup totals in its own memory
+_DIRECT_WORK = 2**35  # row, centroid and feature triples of one direct search dispatch
+
+
+# Exact sums, whatever the order in which threads arrive. An addend is a value
+# times its feature's scale, rounded to an integer below 2**62 / rows. Two
+# 32-bit counters hold each two's complement total. They start at 2**31, which
+# makes carries out of the low one rare. The totals of a kernel are one uint32
+# array of shape (2, k, d + 1), the low counters and then the high ones.
+FIXED_POINT = r"""
+// ``high`` is the distance from the low counters to the high ones.
+template <typename Counters>
+inline void fixed_add(Counters totals, ulong high, uint at, long addend) {
+    const uint word = uint(addend);
+    const uint before = atomic_fetch_add_explicit(&totals[at], word, memory_order_relaxed);
+    const uint carried = uint(addend >> 32) + (before + word < before ? 1u : 0u);
+    if (carried != 0u) atomic_fetch_add_explicit(&totals[high + at], carried, memory_order_relaxed);
+}
+inline long fixed_point(float value, float limit) {
+    return long(metal::rint(metal::clamp(value, -limit, limit)));
+}
+inline long fixed_sum(uint low, uint high) {
+    return long(ulong(high - 0x80000000u) << 32) + long(low) - 0x80000000L;
+}
+"""
+
+# THREADS consecutive threads share a row: a single one, a SIMD group, or several
+# SIMD groups that combine their ``parts`` in a thread group of their own.
+TEAMS = r"""
+template <uint THREADS>
+inline float team_sum(float part, uint lane, threadgroup float* parts) {
+    if (THREADS >= 32) part = metal::simd_sum(part);
+    if (THREADS <= 32) return part;
+    if (lane % 32 == 0) parts[lane / 32] = part;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    part = 0;
+    for (uint i = 0; i < THREADS / 32; ++i) part += parts[i];
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    return part;
+}
+template <uint THREADS>
+inline float team_max(float part, uint lane, threadgroup float* parts) {
+    if (THREADS >= 32) part = metal::simd_max(part);
+    if (THREADS <= 32) return part;
+    if (lane % 32 == 0) parts[lane / 32] = part;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint i = 0; i < THREADS / 32; ++i) part = metal::max(part, parts[i]);
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    return part;
+}
+"""
 
 # The walk of a closing row down the later splits of its centroid, shared by
 # the routing kernels of e-means and o-means. On entry ``own`` is the row's
@@ -102,9 +155,10 @@ def split_table(k, donors, children, times):
 @lru_cache(None)
 def _kernel(name):
     if name == "gather_bf16":
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="emeans_gather_cast_bf16", input_names=["data", "order"],
             output_names=["batch"], source=r"""
+            const uint B = uint(order_shape[0]);
             uint i = thread_position_in_grid.x * 4;
             if (i >= B * D) return;
             if constexpr (D % 4 == 0) {
@@ -127,9 +181,11 @@ def _kernel(name):
             }
             """)
     if name == "argmin":
-        return mx.fast.metal_kernel(
+        # SHORT: at most 32 centroids, one per lane, so the loop needs no second round.
+        return metal_kernel(
             name="emeans_argmin", input_names=["scores", "norms"],
             output_names=["labels"], source=r"""
+            const uint N = uint(scores_shape[0]), K = uint(scores_shape[1]);
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= N) return;
@@ -141,6 +197,7 @@ def _kernel(name):
                 float v = SPHERICAL ? -float(scores[row * K + j])
                                     : norms[j] - 2.0f * float(scores[row * K + j]);
                 if (v < best || (v == best && j < index)) {best = v; index = j;}
+                if (SHORT) break;
             }
             float v = metal::simd_min(best);
             uint i = metal::simd_min(best == v ? index : 0xffffffff);
@@ -149,9 +206,10 @@ def _kernel(name):
     if name == "argmin_second":
         # ``argmin`` that also returns the winning score and the smallest
         # score among the other centroids (equal to the winner's on a tie).
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="emeans_argmin_second", input_names=["scores", "norms"],
             output_names=["labels", "best_scores", "second_scores"], source=r"""
+            const uint N = uint(scores_shape[0]), K = uint(scores_shape[1]);
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= N) return;
@@ -163,6 +221,7 @@ def _kernel(name):
                 bool wins = v < best || (v == best && j < index);
                 second = metal::min(second, wins ? best : v);
                 if (wins) {best = v; index = j;}
+                if (SHORT) break;
             }
             float v = metal::simd_min(best);
             uint i = metal::simd_min(best == v ? index : 0xffffffff);
@@ -171,9 +230,10 @@ def _kernel(name):
             if (lane == 0) {labels[row] = i; best_scores[row] = v; second_scores[row] = other;}
             """)
     if name == "distances":
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="emeans_distances", input_names=["x", "centers", "labels"],
             output_names=["distances"], source=r"""
+            const uint N = uint(x_shape[0]);
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= N) return;
@@ -186,117 +246,279 @@ def _kernel(name):
             sum = metal::simd_sum(sum);
             if (lane == 0) distances[row] = SPHERICAL ? 2.0f - 2.0f * sum : sum;
             """)
-    if name == "stats":
-        return mx.fast.metal_kernel(
-            name="emeans_stats", input_names=["x", "labels"],
-            output_names=["sums", "counts"], atomic_outputs=True, source=r"""
-            uint i = thread_position_in_grid.x;
-            if (i >= N * D) return;
-            uint row = i / D;
-            uint feature = i % D;
-            uint cluster = labels[row];
-            atomic_fetch_add_explicit(&sums[cluster * D + feature], float(x[i]), memory_order_relaxed);
-            if (feature == 0)
-                atomic_fetch_add_explicit(&counts[cluster], 1.0f, memory_order_relaxed);
-            """)
-    if name == "ema":
-        return mx.fast.metal_kernel(
-            name="emeans_ema", input_names=["centers", "counts", "sums", "hits", "alpha"],
-            output_names=["new_centers", "new_counts"], source=r"""
-            uint i = thread_position_in_grid.x;
-            if (i >= K * D) return;
-            uint c = i / D;
-            float old_weight = (INDEPENDENT_DECAY ? alpha[1] : (1.0f - alpha[0])) * counts[c];
-            float count = old_weight + alpha[0] * hits[c];
-            // alpha=1 with no hits must preserve the position, avoiding 0/0.
-            if (INDEPENDENT_DECAY && count > 0 && hits[c] > 0) {
-                float mean = sums[i] / hits[c];
-                float weight = (alpha[0] * hits[c]) / count;
-                new_centers[i] = weight == 1.0f ? mean :
-                    centers[i] + weight * (mean - centers[i]);
-            } else {
-                new_centers[i] = count > 0 && hits[c] > 0 ?
-                    (old_weight * centers[i] + alpha[0] * sums[i]) / count : centers[i];
+    if name == "center_distances":
+        return metal_kernel(
+            name="emeans_center_distances", input_names=["x", "centers"],
+            output_names=["distances"], header=r"""
+            // Compensated: as accurate for many features as for few.
+            inline void add_square(float delta, thread float& sum, thread float& excess) {
+                const float square = metal::fma(delta, delta, -excess), next = sum + square;
+                excess = (next - sum) - square;
+                sum = next;
             }
-            if (i % D == 0) new_counts[c] = count;
+            """, source=r"""
+            // One thread per pair, or the 32 lanes of a SIMD group.
+            const uint K = uint(centers_shape[0]), at = thread_position_in_grid.x / LANES;
+            const uint c = LANES > 1 ? at % K : at, row = LANES > 1 ? at / K : thread_position_in_grid.y;
+            const uint lane = LANES > 1 ? thread_index_in_simdgroup : 0;
+            const auto a = x + ulong(row) * D;
+            const auto b = centers + c * D;
+            float sum = 0, excess = 0;
+            for (uint start = 8 * lane; start < D; start += 8 * LANES) {
+                if (start + 8 <= D)  // a loop of fixed length is unrolled
+                    for (uint f = start; f < start + 8; ++f) add_square(a[f] - b[f], sum, excess);
+                else
+                    for (uint f = start; f < D; ++f) add_square(a[f] - b[f], sum, excess);
+            }
+            if (LANES > 1) sum = metal::simd_sum(sum);
+            if (lane == 0) distances[ulong(row) * K + c] = metal::sqrt(sum);
+            """)
+    if name == "stats":
+        # One thread per coordinate. The last column counts the rows.
+        return metal_kernel(
+            name="emeans_exact_stats", input_names=["x", "labels", "offset", "scale", "shape"],
+            output_names=["totals"], atomic_outputs=True, header=FIXED_POINT, source=r"""
+            const uint f = thread_position_in_grid.x, row = thread_position_in_grid.y;
+            const uint entry = uint(labels[row]) * (D + 1);
+            const float value = (float(x[ulong(row) * D + f]) - offset[f]) * scale[f];
+            fixed_add(totals, ulong(shape[0]) * (D + 1), entry + f, long(metal::rint(value)));
+            if (f == 0) atomic_fetch_add_explicit(&totals[entry + D], 1u, memory_order_relaxed);
+            """)
+    if name == "stats_grouped":
+        # Each threadgroup totals its rows in its own memory before it touches
+        # the shared counters, for which few clusters contend. Its threads
+        # start at different features, so that they do not contend either.
+        return metal_kernel(
+            name="emeans_exact_stats_grouped", input_names=["x", "labels", "offset", "scale", "shape"],
+            output_names=["totals"], atomic_outputs=True, header=FIXED_POINT, source=r"""
+            threadgroup metal::atomic_uint sums[2 * TOTALS], members[TOTALS / D + 1];
+            const uint tid = thread_index_in_threadgroup, k = shape[0];
+            for (uint i = tid; i < k * D; i += 256) {
+                atomic_store_explicit(&sums[i], 0x80000000u, memory_order_relaxed);
+                atomic_store_explicit(&sums[TOTALS + i], 0x80000000u, memory_order_relaxed);
+            }
+            for (uint i = tid; i < k; i += 256) atomic_store_explicit(&members[i], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint first = threadgroup_position_in_grid.x * shape[1];
+            const uint last = metal::min(first + shape[1], uint(x_shape[0]));
+            for (uint row = first + tid; row < last; row += 256) {
+                const uint cluster = uint(labels[row]);
+                uint f = tid % D;
+                for (uint i = 0; i < D; ++i) {
+                    const float value = (float(x[ulong(row) * D + f]) - offset[f]) * scale[f];
+                    fixed_add(sums, TOTALS, cluster * D + f, long(metal::rint(value)));
+                    if (++f == D) f = 0;
+                }
+                atomic_fetch_add_explicit(&members[cluster], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < k * D; i += 256)
+                fixed_add(totals, k * (D + 1), i + i / D,
+                          fixed_sum(atomic_load_explicit(&sums[i], memory_order_relaxed),
+                                    atomic_load_explicit(&sums[TOTALS + i], memory_order_relaxed)));
+            for (uint i = tid; i < k; i += 256) {
+                const uint rows = atomic_load_explicit(&members[i], memory_order_relaxed);
+                if (rows != 0u) atomic_fetch_add_explicit(&totals[i * (D + 1) + D], rows, memory_order_relaxed);
+            }
+            """.replace("TOTALS", str(_GROUPED_TOTALS)))
+    if name in ("direct", "direct_second"):
+        # One thread per row compares it with every centroid by its squared
+        # distance; the smaller index wins a tie. A centroid that coincides with
+        # the row up to the rounding of a mean of equal rows keeps it. Otherwise
+        # centroids that share a repeated row take turns in owning it, so that
+        # neither runs empty and a fit does not settle.
+        second = name == "direct_second"
+        return metal_kernel(
+            name="emeans_" + name, input_names=["x", "centers", "offset"],
+            output_names=["labels", "distances"] + ["margins"] * second, source=r"""
+            const uint row = thread_position_in_grid.x, k = uint(centers_shape[0]);
+            float v[D], norm = 0;
+            for (uint f = 0; f < D; ++f) {v[f] = x[ulong(row) * D + f] - offset[f]; norm = metal::fma(v[f], v[f], norm);}
+            const float coincident = norm * 0x1p-46f;
+            float best = INFINITY, second = INFINITY;
+            uint index = 0;
+            for (uint c = 0; c < k; ++c) {
+                float sum = 0;
+                for (uint f = 0; f < D; ++f) {
+                    const float delta = v[f] - centers[c * D + f];
+                    sum = metal::fma(delta, delta, sum);
+                }
+                if (sum < best && best > coincident) {second = best; best = sum; index = c;}
+                else second = metal::min(second, sum);
+            }
+            // Rounded sums cannot order the centroids for a row that is far from all
+            // of them. The differences of its squared distances can.
+            if (!(second - best > float(D + 4) * 0x1p-23f * best)) {
+                float size = 0;
+                for (uint f = 0; f < D; ++f) size = metal::fma(centers[index * D + f], centers[index * D + f], size);
+                for (uint c = 0; c < k && norm >= 64 * size; ++c) {
+                    float nearer = 0;
+                    for (uint f = 0; f < D; ++f) {
+                        const float a = centers[index * D + f], b = centers[c * D + f];
+                        nearer = metal::fma(a - b, (v[f] - a) + (v[f] - b), nearer);
+                    }
+                    if (nearer < 0 || (nearer == 0 && c < index)) index = c;
+                }
+            }
+            labels[row] = index;
+            distances[row] = best;
+            """ + ("margins[row] = metal::max(second - best, 0.0f);" if second else ""))
+    if name == "shifted_centers":
+        return metal_kernel(
+            name="emeans_shifted_centers", input_names=["centers", "offset"],
+            output_names=["shifted", "norms"], header=TEAMS, source=r"""
+            threadgroup float parts[8];
+            const uint c = thread_position_in_grid.x / THREADS, lane = thread_position_in_grid.x % THREADS;
+            float sum = 0;
+            for (uint f = lane; f < D; f += THREADS) {
+                const float value = centers[c * D + f] - offset[f];
+                shifted[c * D + f] = value;
+                sum += value * value;
+            }
+            sum = team_sum<THREADS>(sum, lane, parts);
+            if (lane == 0) norms[c] = sum;
+            """)
+    if name == "values":
+        # COUNTED: the last column counts rows, and ``scale`` has no entry for it.
+        return metal_kernel(
+            name="emeans_fixed_values", input_names=["totals", "scale"],
+            output_names=["sums", "last"], header=FIXED_POINT, source=r"""
+            const uint f = thread_position_in_grid.x, c = thread_position_in_grid.y, at = c * (D + 1) + f;
+            const float value = float(fixed_sum(totals[at], totals[ulong(totals_shape[1]) * (D + 1) + at]));
+            if (f < D) sums[c * D + f] = value * scale[(COUNTED ? D : D + 1) + f];
+            else last[c] = COUNTED ? value : value * scale[2 * D + 1];
+            """)
+    if name == "add_totals":
+        return metal_kernel(
+            name="emeans_add_totals", input_names=["sums", "counts", "totals", "scale", "weight"],
+            output_names=["new_sums", "new_counts"], header=FIXED_POINT, source=r"""
+            const uint f = thread_position_in_grid.x, c = thread_position_in_grid.y, row = c * (D + 1);
+            const ulong high = ulong(totals_shape[1]) * (D + 1);
+            const float hit = float(totals[row + D] - 0x80000000u);
+            if (f == D) {
+                new_counts[c] = counts[c] + weight[0] * hit;
+            } else {
+                const float sum = hit > 0 ? float(fixed_sum(totals[row + f], totals[high + row + f])) * scale[D + f] : 0;
+                new_sums[c * D + f] = sums[c * D + f] + weight[0] * sum;
+            }
+            """)
+    if name in ("ema", "ema_totals"):
+        # "ema_totals" takes the values of a batch from its fixed-point totals.
+        exact = name == "ema_totals"
+        return metal_kernel(
+            name="emeans_" + name, header=FIXED_POINT if exact else "",
+            input_names=["centers", "counts", *(["totals", "scale"] if exact else ["sums", "hits"]), "alpha"],
+            output_names=["new_centers", "new_counts"], source=r"""
+            const uint i = thread_position_in_grid.x, c = i / D, f = i % D;
+            if (i >= uint(centers_shape[0]) * D) return;
+            """ + ("""
+            const uint row = c * (D + 1);
+            const ulong high = ulong(totals_shape[1]) * (D + 1);
+            const float hit = float(totals[row + D] - 0x80000000u);
+            const float sum = hit > 0 ? float(fixed_sum(totals[row + f], totals[high + row + f])) * scale[D + f] : 0;
+            """ if exact else "const float hit = hits[c], sum = sums[i];") + r"""
+            const float old_weight = (INDEPENDENT_DECAY ? alpha[1] : (1.0f - alpha[0])) * counts[c];
+            const float count = old_weight + alpha[0] * hit;
+            // alpha=1 with no hits must preserve the position, avoiding 0/0.
+            if (INDEPENDENT_DECAY && count > 0 && hit > 0) {
+                const float mean = sum / hit;
+                const float weight = (alpha[0] * hit) / count;
+                new_centers[i] = weight == 1.0f ? mean : centers[i] + weight * (mean - centers[i]);
+            } else {
+                new_centers[i] = count > 0 && hit > 0 ? (old_weight * centers[i] + alpha[0] * sum) / count : centers[i];
+            }
+            if (f == 0) new_counts[c] = count;
             """)
     if name == "removal_stats":
-        # One SIMD group per row. With y = x - c for the row's centroid c and
+        # THREADS threads per row. With y = x - c for the row's centroid c and
         # p = <y, axis>, add p * y to the centroid's axis sums and the row's
-        # margin to its removal cost. A margin that is not finite (a single
-        # centroid, or overflowing operands) adds nothing; the bit test keeps
-        # that rule under fast-math compilation.
-        return mx.fast.metal_kernel(
-            name="emeans_removal_stats",
-            input_names=["x", "labels", "margins", "centers", "axes"],
-            output_names=["axis_sums", "costs"], atomic_outputs=True, source=r"""
-            const uint row = thread_position_in_grid.x / 32;
-            const uint lane = thread_index_in_simdgroup;
+        # margin to its removal cost, the last column. A margin that is not
+        # finite (a single centroid, or overflowing operands) adds nothing.
+        return metal_kernel(
+            name="emeans_exact_removal_stats",
+            input_names=["x", "labels", "margins", "centers", "axes", "scale"],
+            output_names=["totals"], atomic_outputs=True, header=FIXED_POINT + TEAMS, source=r"""
+            threadgroup float parts[8];
+            const uint N = uint(x_shape[0]);
+            const ulong high = ulong(centers_shape[0]) * (D + 1);
+            const float limit = 0x1p62f / float(N);
+            const uint row = thread_position_in_grid.x / THREADS, lane = thread_position_in_grid.x % THREADS;
             if (row >= N) return;
-            const uint base = uint(labels[row]) * D;
+            const uint base = uint(labels[row]) * D, entry = uint(labels[row]) * (D + 1);
             float projection = 0;
-            for (uint f = lane; f < D; f += 32) {
+            for (uint f = lane; f < D; f += THREADS) {
                 float y = float(x[row * D + f]) - centers[base + f];
                 projection += y * axes[base + f];
             }
-            projection = metal::simd_sum(projection);
-            for (uint f = lane; f < D; f += 32) {
+            projection = team_sum<THREADS>(projection, lane, parts);
+            for (uint f = lane; f < D; f += THREADS) {
                 float y = float(x[row * D + f]) - centers[base + f];
-                atomic_fetch_add_explicit(&axis_sums[base + f], projection * y, memory_order_relaxed);
+                fixed_add(totals, high, entry + f, fixed_point(projection * y * scale[f], limit));
             }
             if (lane == 0) {
                 const float margin = margins[row];
                 if ((as_type<uint>(margin) & 0x7f800000u) != 0x7f800000u)
-                    atomic_fetch_add_explicit(&costs[base / D], margin, memory_order_relaxed);
+                    fixed_add(totals, high, entry + D, fixed_point(margin * scale[D], limit));
             }
             """)
-    if name == "removal_update":
-        # One SIMD group per centroid: the EMA of its axis sums and removal
+    if name in ("removal_update", "removal_update_totals"):
+        # THREADS threads per centroid: the EMA of its axis sums and removal
         # cost, the length of the new axis sum and its direction. The length
         # is formed from components scaled by the largest one, so that it
         # cannot overflow where the length itself is representable. A sum
         # whose largest component is below the normal float32 range counts as
-        # zero and keeps the previous direction: dividing by it could overflow
-        # once fast-math compilation turns the division into a reciprocal.
-        return mx.fast.metal_kernel(
-            name="emeans_removal_update",
-            input_names=["long_axis", "removal", "axis_sums", "costs", "axes", "rate"],
+        # zero and keeps the previous direction: the GPU flushes such numbers,
+        # and dividing by one would overflow. "removal_update_totals" takes the
+        # values of a batch from its fixed-point totals.
+        exact = name == "removal_update_totals"
+        axis_sum = "axis_sums[c * D + f]", "float(fixed_sum(totals[row + f], totals[high + row + f])) * scale[D + 1 + f]"
+        cost = "costs[c]", "float(fixed_sum(totals[row + D], totals[high + row + D])) * scale[2 * D + 1]"
+        return metal_kernel(
+            name="emeans_" + name, header=TEAMS + FIXED_POINT if exact else TEAMS,
+            input_names=["long_axis", "removal", *(["totals", "scale"] if exact else ["axis_sums", "costs"]),
+                         "axes", "rate"],
             output_names=["new_long_axis", "new_removal", "new_axes", "lengths"], source=r"""
-            const uint c = thread_position_in_grid.x / 32;
-            const uint lane = thread_index_in_simdgroup;
-            if (c >= K) return;
+            threadgroup float parts[8];
+            const uint c = thread_position_in_grid.x / THREADS, lane = thread_position_in_grid.x % THREADS;
+            if (c >= uint(long_axis_shape[0])) return;
+            """ + """
+            const uint row = c * (D + 1);
+            const ulong high = ulong(long_axis_shape[0]) * (D + 1);
+            """ * exact + r"""
             float peak = 0;
-            for (uint f = lane; f < D; f += 32) {
-                float u = rate[1] * long_axis[c * D + f] + rate[0] * axis_sums[c * D + f];
+            for (uint f = lane; f < D; f += THREADS) {
+                float u = rate[1] * long_axis[c * D + f] + rate[0] * (""" + axis_sum[exact] + r""");
                 new_long_axis[c * D + f] = u;
                 peak = metal::max(peak, metal::abs(u));
             }
-            peak = metal::simd_max(peak);
+            peak = team_max<THREADS>(peak, lane, parts);
             const bool usable = peak >= 1.17549435e-38f;
             float squares = 0;
             if (usable) {
-                for (uint f = lane; f < D; f += 32) {
+                for (uint f = lane; f < D; f += THREADS) {
                     float u = new_long_axis[c * D + f] / peak;
                     squares += u * u;
                 }
             }
-            // At least one scaled component is one, so the scale is at least one.
-            const float scale = usable ? metal::sqrt(metal::simd_sum(squares)) : 1.0f;
-            const float length = usable ? peak * scale : 0.0f;
-            for (uint f = lane; f < D; f += 32)
-                new_axes[c * D + f] = usable ? (new_long_axis[c * D + f] / peak) / scale
+            squares = team_sum<THREADS>(squares, lane, parts);
+            // At least one scaled component is one, so the ratio is at least one.
+            const float ratio = usable ? metal::sqrt(squares) : 1.0f;
+            const float length = usable ? peak * ratio : 0.0f;
+            for (uint f = lane; f < D; f += THREADS)
+                new_axes[c * D + f] = usable ? (new_long_axis[c * D + f] / peak) / ratio
                                              : axes[c * D + f];
             if (lane == 0) {
                 lengths[c] = length;
-                new_removal[c] = rate[1] * removal[c] + rate[0] * costs[c];
+                new_removal[c] = rate[1] * removal[c] + rate[0] * (""" + cost[exact] + """);
             }
             """)
     if name == "lineage_route":
         # One SIMD group per row walks the later splits of the row's centroid.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="emeans_lineage_route",
             input_names=["x", "labels", "since", "offsets", "times", "children", "centers", "shape"],
             output_names=["routed"], source=r"""
+            const uint N = uint(x_shape[0]);
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= uint(shape[0])) return;
@@ -309,6 +531,7 @@ def _kernel(name):
 
 
 _FUSED = r"""
+    const uint N = uint(x_shape[0]);
     // One threadgroup evaluates a 32 by 64 pair tile, with eight SIMD groups.
     threadgroup T xt[32 * 32];
     threadgroup T ct[32 * 64];
@@ -410,7 +633,7 @@ _FUSED_SECOND = _FUSED[:_FUSED.index(_FUSED_REDUCTION)] + r"""    // Eight SIMD 
 
 @lru_cache(None)
 def _fused_second_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_tiled_assign_second", input_names=["x", "centers", "norms"],
         output_names=["partial_scores", "partial_seconds", "partial_labels"],
         source=_FUSED_SECOND, header="#include <metal_simdgroup_matrix>\n")
@@ -418,13 +641,14 @@ def _fused_second_kernel():
 
 @lru_cache(None)
 def _fused_kernels():
-    tiled = mx.fast.metal_kernel(
+    tiled = metal_kernel(
         name="emeans_tiled_assign", input_names=["x", "centers", "norms"],
         output_names=["partial_scores", "partial_labels"], source=_FUSED,
         header="#include <metal_simdgroup_matrix>\n")
-    merge = mx.fast.metal_kernel(
+    merge = metal_kernel(
         name="emeans_merge", input_names=["scores", "indices"],
         output_names=["labels"], source=r"""
+        const uint N = uint(scores_shape[0]);
         uint row = thread_position_in_grid.x / 32;
         uint lane = thread_index_in_simdgroup;
         if (row >= N) return;
@@ -446,34 +670,79 @@ def selected_distances(x, centers, labels, *, spherical=False):
     """Compute squared residuals directly, avoiding Gram cancellation in MSE."""
     n, d = x.shape
     return _kernel("distances")(
-        inputs=[x, centers, labels], template=[("N", n), ("D", d), ("SPHERICAL", spherical)],
+        inputs=[x, centers, labels], template=[("D", d), ("SPHERICAL", spherical)],
         grid=(n * 32, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(n,)], output_dtypes=[mx.float32], stream=mx.gpu)[0]
+
+
+def center_distances(x, centers):
+    """Euclidean distances from every row to every center, formed from their differences."""
+    n, d = x.shape
+    k = centers.shape[0]
+    # Few long sums, one per thread, leave most of the GPU idle.
+    shared = d > 128 and n * k <= (4096 if d < 512 else 8192)
+    width = min(k, 32)
+    return _kernel("center_distances")(
+        inputs=[x, centers], template=[("D", d), ("LANES", 32 if shared else 1)],
+        grid=(32 * n * k, 1, 1) if shared else (k, n, 1),
+        threadgroup=(256, 1, 1) if shared else (width, 256 // width, 1),
+        output_shapes=[(n, k)], output_dtypes=[mx.float32], stream=mx.gpu)[0]
 
 
 @lru_cache(None)
 def _scratch_budget():
     """Use larger GEMM tiles on unified-memory Macs with sufficient memory."""
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    info = gpu_info()
     recommended = info["max_recommended_working_set_size"]
     return min(1024 << 20, max(32 << 20, recommended // 64))
 
 
 @lru_cache(maxsize=1)
 def _streaming_fp32_device():
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-    if info.get("device_name") != "Apple M4 Max":
+    info = gpu_info()
+    return info.get("device_name") == "Apple M4 Max"
+
+
+def _row_threads(rows, d):
+    """Threads that share a row of ``d`` features. Few take long for wide rows, and few rows leave the GPU idle."""
+    return 256 if d >= 1024 else 128 if d >= 256 and rows <= 2 * d else 32
+
+
+def _row_grid(rows, threads):
+    return {"grid": (threads * rows, 1, 1), "threadgroup": (128 if threads == 128 else 256, 1, 1)}
+
+
+def shifted_centers(centers, offset):
+    """``centers - offset`` and the squared lengths of its rows, in one pass over the centroids."""
+    k, d = centers.shape
+    threads = 1 if d <= 64 else _row_threads(k, d)
+    return tuple(_kernel("shifted_centers")(
+        inputs=[centers, offset], template=[("D", d), ("THREADS", threads)], **_row_grid(k, threads),
+        output_shapes=[(k, d), (k,)], output_dtypes=[mx.float32] * 2, stream=mx.gpu))
+
+
+def direct_search(k, d, rows, queued=False):
+    """Whether one thread per row beats matrix products (paired M4 Max measurements).
+
+    One thread per row leaves most of the GPU idle until a dispatch has some ten
+    thousand rows. Below that, products win unless a row has little work, because
+    they also split the centroids among threads. They take several kernels, which
+    costs more in a ``queued`` series of dispatches than in a single one.
+    """
+    if not (d <= 24 or d <= 64 and k <= 32):
         return False
-    try:
-        _tile_kernel()
-    except TypeError:
-        # Earlier supported MLX releases lack the safe-math compile option.
-        return False
-    return True
+    least = 2**13 if k * d <= 2**12 else 1024 * min(max(d, 8), 16)
+    limit = 5500 if queued else 1600 if d <= 48 else 1200
+    return k * (d + 10) <= limit or min(rows, direct_rows(k, d)) >= least
+
+
+def direct_rows(k, d):
+    """Rows of one direct search dispatch, which stays far below Metal's time limit."""
+    return max(1, min(2**26, _DIRECT_WORK // (k * d)))
 
 
 def assign(x, centers, *, batch_size=None, spherical=False, method="auto", precision="float32",
-           second=False):
+           second=False, offset=None, norms=None, queued=False):
     """Assign rows to centers with bounded scratch memory on the GPU.
 
     ``float16`` only reduces assignment operands; state, accumulation, scores,
@@ -493,6 +762,13 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
     units of the returned distances. It comes from the assignment scores of
     the same search, so it is zero on a tie and infinite when there is only
     one centroid. Labels and distances are those of the plain call.
+
+    ``offset`` is subtracted from the rows as they are read; ``centers`` are
+    in the shifted coordinates. No shifted copy of ``x`` is made. ``norms``
+    are the squared lengths of float32 ``centers`` where they are known, as
+    from :func:`shifted_centers`.
+
+    ``queued`` tells ``auto`` that many such searches are submitted together.
     """
     if method not in {"auto", "gemm", "fused"}:
         raise ValueError("method must be auto, gemm, or fused")
@@ -507,6 +783,23 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
     if n == 0:
         empty = (mx.zeros((0,), mx.uint32), mx.zeros((0,), mx.float32))
         return empty + (mx.zeros((0,), mx.float32),) if second else empty
+    if batch_size is not None and int(batch_size) < 1:
+        raise ValueError("batch_size must be positive")
+    if (method == "auto" and precision == "float32" and not spherical
+            and direct_search(k, d, n if batch_size is None else min(n, int(batch_size)), queued)
+            and x.dtype == centers.dtype == mx.float32):
+        kernel = _kernel("direct_second" if second else "direct")
+        origin = mx.zeros((d,), mx.float32) if offset is None else offset
+
+        def search(xb):
+            rows = xb.shape[0]
+            return tuple(kernel(
+                inputs=[xb, centers, origin], template=[("D", d)],
+                grid=(rows, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(rows,)] * (3 if second else 2),
+                output_dtypes=[mx.uint32] + [mx.float32] * (2 if second else 1), stream=mx.gpu))
+
+        return _assign_blocks(search, x, direct_rows(k, d) if batch_size is None else int(batch_size))
     dtype = {"float32": mx.float32, "float16": mx.float16, "bfloat16": mx.bfloat16}[precision]
     if precision == "float16":
         method = "fused"
@@ -515,17 +808,21 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
     native_bf16 = precision == "bfloat16" and method in {"auto", "fused"}
     scratch_per_row = (12 if second else 8) * ((k + 63) // 64) if native_bf16 else 4 * k
     budget = min(256 << 20, _scratch_budget()) if native_bf16 else _scratch_budget()
-    block = min(n, max(1, budget // scratch_per_row)) if batch_size is None else int(batch_size)
-    if block < 1:
-        raise ValueError("batch_size must be positive")
-    block = min(block, _UINT32_MAX // k, _UINT32_MAX // d, _UINT32_MAX // 32)
+    block = max(1, budget // scratch_per_row) if batch_size is None else int(batch_size)
+    if batch_size is None and block < n:
+        # Two blocks are in flight, each with its shifted or rounded rows.
+        copied = 4 * d if offset is not None else 2 * d if precision == "bfloat16" and x.dtype != dtype else 0
+        block = max(1, budget // (2 * (scratch_per_row + copied)))
+    # Kernels dispatch 32 threads per row.
+    block = min(block, _UINT32_MAX // k, _UINT32_MAX // d, _METAL_GRID_MAX // 32)
     if precision == "bfloat16":
         center_mirror, norms = prepare_centers(centers)
         represented_centers = center_mirror.astype(mx.float32)
     else:
         center_mirror = centers.astype(dtype)
         represented_centers = center_mirror.astype(mx.float32)
-        norms = mx.sum(represented_centers * represented_centers, axis=1)
+        if norms is None or dtype != mx.float32:
+            norms = mx.sum(represented_centers * represented_centers, axis=1)
     # BF16 GEMM outputs would round scores to BF16. Widen the represented
     # operands for the baseline so both implementations accumulate/output FP32.
     gemm_centers = represented_centers if precision == "bfloat16" else centers.astype(dtype)
@@ -533,9 +830,12 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
     # Spherical scores are -x.c and distances 2 - 2 x.c; Euclidean scores
     # differ from squared distances by the row's own norm only.
     margin_scale = 2.0 if spherical else 1.0
-    chunks = []
-    for start in range(0, n, block):
-        xb = x[start:start + block]
+
+    def search(xb):
+        if offset is not None:
+            xb = xb - offset
+        if precision == "bfloat16":
+            xb = xb.astype(dtype)  # one copy for the search and the residuals
         rows = xb.shape[0]
         best = other = None
         if native_bf16:
@@ -561,7 +861,7 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
                 )
         elif method == "fused":
             parts = (k + 63) // 64
-            template = [("T", dtype), ("N", rows), ("K", k), ("D", d),
+            template = [("T", dtype), ("K", k), ("D", d),
                         ("PARTS", parts), ("SPHERICAL", spherical)]
             grid = (((rows + 31) // 32) * 256, parts, 1)
             if second:
@@ -570,7 +870,7 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
                     threadgroup=(256, 1, 1), output_shapes=[(rows, parts)] * 3,
                     output_dtypes=[mx.float32, mx.float32, mx.uint32], stream=mx.gpu)
                 labels, best, other = _merge_second_kernel()(
-                    inputs=list(partials), template=[("N", rows), ("PARTS", parts)],
+                    inputs=list(partials), template=[("PARTS", parts)],
                     grid=(rows * 32, 1, 1), threadgroup=(256, 1, 1),
                     output_shapes=[(rows,)] * 3,
                     output_dtypes=[mx.uint32, mx.float32, mx.float32], stream=mx.gpu)
@@ -582,7 +882,7 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
                     output_shapes=[(rows, parts), (rows, parts)],
                     output_dtypes=[mx.float32, mx.uint32], stream=mx.gpu)
                 labels = merge(
-                    inputs=[scores, indices], template=[("N", rows), ("PARTS", parts)],
+                    inputs=[scores, indices], template=[("PARTS", parts)],
                     grid=(rows * 32, 1, 1), threadgroup=(256, 1, 1),
                     output_shapes=[(rows,)], output_dtypes=[mx.uint32], stream=mx.gpu)[0]
         else:
@@ -594,7 +894,7 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
             else:
                 # Float32 scores need binary32 products on every GPU.
                 scores = matmul(operands, gemm_centers, transpose_b=True)
-            template = [("N", rows), ("K", k), ("SPHERICAL", spherical)]
+            template = [("SPHERICAL", spherical), ("SHORT", k <= 32)]
             if second:
                 labels, best, other = _kernel("argmin_second")(
                     inputs=[scores, norms], template=template,
@@ -606,17 +906,26 @@ def assign(x, centers, *, batch_size=None, spherical=False, method="auto", preci
                     inputs=[scores, norms], template=template,
                     grid=(rows * 32, 1, 1), threadgroup=(256, 1, 1),
                     output_shapes=[(rows,)], output_dtypes=[mx.uint32], stream=mx.gpu)[0]
-        distance_x = xb.astype(dtype) if precision == "bfloat16" else xb
         distance_centers = center_mirror if precision == "bfloat16" else centers
-        distances = selected_distances(distance_x, distance_centers, labels, spherical=spherical)
-        chunk = (labels, distances)
-        if second:
-            chunk += ((other - best) * margin_scale if margin_scale != 1.0 else other - best,)
-        if n > block:
-            mx.eval(*chunk)
-        chunks.append(chunk)
-    if len(chunks) == 1:
-        return chunks[0]
+        distances = selected_distances(xb, distance_centers, labels, spherical=spherical)
+        if not second:
+            return labels, distances
+        return labels, distances, (other - best) * margin_scale if margin_scale != 1.0 else other - best
+
+    return _assign_blocks(search, x, block)
+
+
+def _assign_blocks(search, x, block):
+    """Results of ``search`` for blocks of rows, with at most two blocks in flight."""
+    n = x.shape[0]
+    if n <= block:
+        return search(x)
+    chunks = []
+    for start in range(0, n, block):
+        chunks.append(search(x[start:start + block]))
+        mx.async_eval(*chunks[-1])
+        if len(chunks) > 1:
+            mx.eval(*chunks[-2])
     return tuple(mx.concatenate(pieces) for pieces in zip(*chunks, strict=True))
 
 
@@ -638,34 +947,126 @@ def gather_bf16(data, order):
     if b == 0:
         return mx.zeros((0, d), mx.bfloat16)
     return _kernel("gather_bf16")(
-        inputs=[data, order], template=[("B", b), ("D", d)],
+        inputs=[data, order], template=[("D", d)],
         grid=((b * d + 3) // 4, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(b, d)], output_dtypes=[mx.bfloat16], stream=mx.gpu)[0]
 
 
-def batch_stats(x, labels, k):
-    """Fuse float32 scatter-add of coordinates and cluster counts in Metal."""
+def statistics_scale(peak, rows):
+    """Powers of two that map features of magnitude ``peak`` to exact integers.
+
+    Returns the (d,) factors followed by their reciprocals. Sums of ``rows``
+    scaled values stay below 2**62; the resolution is 2**-46 of the largest
+    value for up to 65,536 rows and 2**-38 for 2**24 rows.
+    """
+    bits = min(46, 62 - (rows - 1).bit_length())
+    exponent = (peak.view(mx.uint32) >> 23).astype(mx.int32)  # peak < 2**(exponent - 126)
+    power = mx.clip(bits + 126 - exponent, -126, 126)
+    return (((mx.concatenate([power, -power]) + 127).astype(mx.uint32)) << 23).view(mx.float32)
+
+
+def batch_totals(x, labels, k, scale, offset=None):
+    """Exact totals of a batch: per cluster its coordinate sums and, in the last column, its rows.
+
+    :func:`total_values` and :func:`ema_totals` read them. ``scale`` comes from
+    :func:`statistics_scale` for a bound on the magnitude of each feature;
+    ``offset`` is subtracted from the rows as they are read.
+    """
     n, d = x.shape
     if n > 2**24:
         raise ValueError("a statistics batch must not exceed 2**24 rows for exact float32 counts")
-    if n * d > _UINT32_MAX or k * d > _UINT32_MAX:
+    if n * d > _UINT32_MAX or k * (d + 1) > _UINT32_MAX:
         raise ValueError("statistics matrix exceeds Metal kernel indexing capacity")
-    return tuple(_kernel("stats")(
-        inputs=[x, labels], template=[("N", n), ("D", d)],
-        grid=(max(1, n * d), 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(k, d), (k,)], output_dtypes=[mx.float32, mx.float32],
-        init_value=0, stream=mx.gpu))
+    if offset is None:
+        offset = mx.zeros((d,), mx.float32)
+    # Few clusters contend for the counters: groups of threads add up their rows first.
+    grouped = k * d <= _GROUPED_TOTALS and d <= 128 and (d <= 32 or n >= 2**14)
+    rows = 256 if n <= 2**16 else 1024
+    width = min(d, 32)
+    return _kernel("stats_grouped" if grouped else "stats")(
+        inputs=[x, labels, offset, scale, mx.array([k, rows] + [0] * 6, mx.uint32)], template=[("D", d)],
+        grid=(-(-n // rows) * 256, 1, 1) if grouped else (d, n, 1),
+        threadgroup=(256, 1, 1) if grouped else (width, 256 // width, 1),
+        output_shapes=[(2, k, d + 1)], output_dtypes=[mx.uint32], init_value=2**31, stream=mx.gpu)[0]
 
 
-def removal_stats(x, labels, margins, centers, axes):
-    """Batch statistics of cost-based revival, fused in Metal.
+def total_values(totals, scale, *, counted=True):
+    """Float32 ``(k, d)`` sums and ``(k,)`` last column of fixed-point ``totals``.
+
+    ``scale`` is the one the totals were taken with. It has no entry for a
+    last column that counts rows (``counted``).
+    """
+    _, k, columns = totals.shape
+    width = min(columns, 32)
+    return tuple(_kernel("values")(
+        inputs=[totals, scale], template=[("D", columns - 1), ("COUNTED", counted)],
+        grid=(columns, k, 1), threadgroup=(width, 256 // width, 1),
+        output_shapes=[(k, columns - 1), (k,)], output_dtypes=[mx.float32] * 2, stream=mx.gpu))
+
+
+def total_counts(totals):
+    """Rows per cluster of :func:`batch_totals`, as float32."""
+    return (totals[0, :, -1] - mx.array(2**31, mx.uint32)).astype(mx.float32)
+
+
+def add_totals(sums, counts, totals, scale, weight=1.0):
+    """Running float32 sums and counts plus ``weight`` times those of :func:`batch_totals`."""
+    k, d = sums.shape
+    width = min(d + 1, 32)
+    return tuple(_kernel("add_totals")(
+        inputs=[sums, counts, totals, scale, mx.array([weight], mx.float32)], template=[("D", d)],
+        grid=(d + 1, k, 1), threadgroup=(width, 256 // width, 1),
+        output_shapes=[(k, d), (k,)], output_dtypes=[mx.float32] * 2, stream=mx.gpu))
+
+
+def batch_stats(x, labels, k, *, scale=None, offset=None):
+    """Coordinate sums and row counts of every cluster, fused in Metal.
+
+    Sums are accumulated exactly in fixed point and rounded once to float32,
+    so they do not depend on the order in which GPU threads run. Without a
+    ``scale`` (see :func:`batch_totals`) the batch itself is scanned.
+    """
+    n, d = x.shape
+    if n == 0:
+        return mx.zeros((k, d), mx.float32), mx.zeros((k,), mx.float32)
+    if scale is None:
+        peak = mx.max(mx.abs(x), axis=0).astype(mx.float32)
+        scale = statistics_scale(peak if offset is None else peak + mx.abs(offset), n)
+    return total_values(batch_totals(x, labels, k, scale, offset), scale)
+
+
+def coordinate_reach(x, centers):
+    """Bound on ``|x - center|`` for every feature, by scanning both matrices."""
+    return mx.max(mx.abs(x), axis=0).astype(mx.float32) + mx.max(mx.abs(centers), axis=0)
+
+
+def removal_scale(reach, rows):
+    """Scale of :func:`removal_totals` for rows whose coordinates are within ``reach`` of any centroid's."""
+    length = mx.sqrt(mx.sum(reach * reach))
+    return statistics_scale(mx.concatenate([reach * length, (length * length)[None]]), rows)
+
+
+def removal_stats(x, labels, margins, centers, axes, *, scale=None):
+    """Batch statistics of cost-based revival: float32 ``(k, d)`` axis sums and ``(k,)`` costs.
+
+    See :func:`removal_totals`. Without a ``scale`` the batch and the
+    centroids are scanned.
+    """
+    if scale is None:
+        scale = removal_scale(coordinate_reach(x, centers), max(len(x), 1))
+    return total_values(removal_totals(x, labels, margins, centers, axes, scale), scale, counted=False)
+
+
+def removal_totals(x, labels, margins, centers, axes, scale):
+    """Batch statistics of cost-based revival, fused in Metal, in fixed point as in :func:`batch_totals`.
 
     For each row, with ``y = x - centers[label]`` and ``p = <y, axes[label]>``,
     adds ``p * y`` to the centroid's axis sums and the row's margin to its
     removal cost; a margin that is not finite adds nothing. ``centers`` are
     the centroids the rows were assigned to, in the coordinates of ``x``, and
-    ``axes`` their float32 unit directions. Returns float32 ``(k, d)`` axis
-    sums and ``(k,)`` costs. Sums use float32 atomics, as ``batch_stats``.
+    ``axes`` their float32 unit directions. ``scale`` comes from
+    :func:`removal_scale`. :func:`total_values` and
+    :func:`removal_update_totals` read the result.
     """
     n, d = x.shape
     k = centers.shape[0]
@@ -673,13 +1074,15 @@ def removal_stats(x, labels, margins, centers, axes):
         raise ValueError("centers and axes must be matrices with one row per centroid")
     if labels.shape != (n,) or margins.shape != (n,):
         raise ValueError("labels and margins must have one entry per row")
-    if n * max(d, 32) > _UINT32_MAX or k * d > _UINT32_MAX:
+    if n * max(d, 32) > _UINT32_MAX or n * 32 > _METAL_GRID_MAX or k * (d + 1) > _UINT32_MAX:
         raise ValueError("statistics matrix exceeds Metal kernel indexing capacity")
-    return tuple(_kernel("removal_stats")(
-        inputs=[x, labels, margins, centers, axes], template=[("N", n), ("D", d)],
-        grid=(max(1, n) * 32, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(k, d), (k,)], output_dtypes=[mx.float32, mx.float32],
-        init_value=0, stream=mx.gpu))
+    if n == 0:
+        return mx.full((2, k, d + 1), 2**31, mx.uint32)
+    threads = _row_threads(n, d)
+    return _kernel("removal_stats")(
+        inputs=[x, labels, margins, centers, axes, scale], template=[("D", d), ("THREADS", threads)],
+        **_row_grid(n, threads),
+        output_shapes=[(2, k, d + 1)], output_dtypes=[mx.uint32], init_value=2**31, stream=mx.gpu)[0]
 
 
 def removal_update(long_axis, removal, axis_sums, costs, axes, alpha):
@@ -690,14 +1093,23 @@ def removal_update(long_axis, removal, axis_sums, costs, axes, alpha):
     sums, the new removal costs, their unit directions (the previous
     direction where the sum is zero) and the lengths of the sums.
     """
+    return _removal_update("removal_update", long_axis, removal, (axis_sums, costs), axes, alpha)
+
+
+def removal_update_totals(long_axis, removal, totals, scale, axes, alpha):
+    """:func:`removal_update` with the values of :func:`removal_totals`, in one kernel less."""
+    return _removal_update("removal_update_totals", long_axis, removal, (totals, scale), axes, alpha)
+
+
+def _removal_update(name, long_axis, removal, batch, axes, alpha):
     k, d = long_axis.shape
     if k * max(d, 32) > _UINT32_MAX:
         raise ValueError("centroid matrix exceeds Metal kernel indexing capacity")
-    return tuple(_kernel("removal_update")(
-        inputs=[long_axis, removal, axis_sums, costs, axes,
-                mx.array([alpha, 1.0 - alpha], mx.float32)],
-        template=[("K", k), ("D", d)],
-        grid=(k * 32, 1, 1), threadgroup=(256, 1, 1),
+    threads = _row_threads(k, d)
+    return tuple(_kernel(name)(
+        inputs=[long_axis, removal, *batch, axes, mx.array([alpha, 1.0 - alpha], mx.float32)],
+        template=[("D", d), ("THREADS", threads)],
+        **_row_grid(k, threads),
         output_shapes=[(k, d), (k,), (k, d), (k,)],
         output_dtypes=[mx.float32] * 4, stream=mx.gpu))
 
@@ -747,12 +1159,20 @@ def _check_splits(splits, k):
 
 def ema_update(centers, counts, batch_sums, batch_counts, alpha, *, decay=None):
     """Fused EMA with one thread per centroid coordinate, no host transfer."""
+    return _ema("ema", centers, counts, (batch_sums, batch_counts), alpha, decay)
+
+
+def ema_totals(centers, counts, totals, scale, alpha, *, decay=None):
+    """:func:`ema_update` with the values of :func:`batch_totals`, in one kernel less."""
+    return _ema("ema_totals", centers, counts, (totals, scale), alpha, decay)
+
+
+def _ema(name, centers, counts, batch, alpha, decay):
     k, d = centers.shape
     if k * d > _UINT32_MAX:
         raise ValueError("centroid matrix exceeds Metal kernel indexing capacity")
-    return tuple(_kernel("ema")(
-        inputs=[centers, counts, batch_sums, batch_counts,
-                mx.array([alpha, 1.0 - alpha if decay is None else decay], mx.float32)],
-        template=[("K", k), ("D", d), ("INDEPENDENT_DECAY", decay is not None)],
+    return tuple(_kernel(name)(
+        inputs=[centers, counts, *batch, mx.array([alpha, 1.0 - alpha if decay is None else decay], mx.float32)],
+        template=[("D", d), ("INDEPENDENT_DECAY", decay is not None)],
         grid=(k * d, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(k, d), (k,)], output_dtypes=[mx.float32, mx.float32], stream=mx.gpu))

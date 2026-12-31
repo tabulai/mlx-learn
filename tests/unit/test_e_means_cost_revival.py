@@ -702,27 +702,6 @@ def test_closing_log_without_moves_marks_no_row(metal):
     assert labels.shape == stale.shape == since.shape == (0,) and not np.asarray(table.offsets).any()
 
 
-def test_rows_looked_up_again_are_assigned_in_recurring_call_sizes():
-    from mlxlearn.cluster._e_means import _search_chunks
-
-    assert _search_chunks(0, 4096) == []
-    assert _search_chunks(1, 4096) == [(1, 128)]
-    assert _search_chunks(4096, 4096) == [(4096, 4096)]
-    assert _search_chunks(35000, 32768) == [(32768, 32768), (2048, 2048), (184, 1024)]
-    # Just above a power of two: split, not padded to the next one.
-    assert _search_chunks(35000, 65536) == [(32768, 32768), (2048, 2048), (184, 1024)]
-    assert _search_chunks(50000, 65536) == [(50000, 65536)]
-    for batch_size in (16, 200, 1100, 4096, 65536):
-        for count in (1, 5, 127, 128, 129, 1023, 1024, 1025, 3000, 49152, 49153, 200_000):
-            chunks = _search_chunks(count, batch_size)
-            assert sum(rows for rows, _ in chunks) == count
-            assert all(0 < rows <= size <= batch_size for rows, size in chunks)
-            # A call takes a whole training batch or a power of two.
-            assert all(size == batch_size or size & (size - 1) == 0 for _, size in chunks)
-            padding = sum(size - rows for rows, size in chunks)
-            assert padding < max(1024, count // 3 + 1)
-
-
 def _oracle_fit(x, init, axes, *, seed, passes, batch_size, peak, slow_step, init_mass, bounds):
     """Float64 e-means with cost-based revival: assignment, statistics, EMA, moves, closing.
 
@@ -916,9 +895,9 @@ def test_closing_compares_rows_with_the_positions_the_fit_reads_out(metal, monke
         walked.append(np.array(centers))
         return route(batch, labels, since, splits, centers)
 
-    def recording_closing(self, data, order, log, centers, **keywords):
+    def recording_closing(self, data, order, log, centers, *others, **keywords):
         state.append(np.array(centers))
-        return closing(self, data, order, log, centers, **keywords)
+        return closing(self, data, order, log, centers, *others, **keywords)
 
     monkeypatch.setattr(module, "lineage_route", recording_route)
     monkeypatch.setattr(EMeans, "_reroute_closing", recording_closing)

@@ -26,12 +26,12 @@ from typing import Any
 import numpy as np
 
 __all__ = [
-    "to_mlx",
     "to_numpy",
+    "apply_row",
     "as_float32",
     "is_mlx_array",
+    "row_products",
     "sync",
-    "MLX_FLOAT",
     "NUMPY_FLOAT",
     "INDEX_DTYPE",
 ]
@@ -43,31 +43,90 @@ NUMPY_FLOAT = np.float32
 INDEX_DTYPE = np.int64
 
 
+def apply_row(ufunc: np.ufunc, matrix: np.ndarray, row: Any) -> np.ndarray:
+    """``ufunc(matrix, row)`` for a matrix that the caller no longer needs.
+
+    The result takes the memory of the matrix if the types agree. Rows of a few
+    values are combined in groups, because NumPy's vector loops run along a row.
+    """
+    if (matrix.size < 10_000 or matrix.ndim != 2 or type(row) is not np.ndarray or row.dtype != matrix.dtype
+            or row.shape != matrix.shape[1:]):
+        return ufunc(matrix, row)
+    rows, columns = matrix.shape
+    if rows >= 1000 and 1 < columns <= 32 and matrix.flags.c_contiguous:
+        group = 256 // columns
+        grouped = matrix[: rows - rows % group].reshape(-1, group * columns)
+        ufunc(grouped, np.tile(row, group), out=grouped)
+        rest = matrix[rows - rows % group :]
+        ufunc(rest, row, out=rest)
+        return matrix
+    return ufunc(matrix, row, out=matrix)
+
+
+def _mixed_vector(X, weights):
+    """Multiply float32 rows by a float64 vector without widening the whole query."""
+    from .threads import dispatch_lost, host_threads, parallel_map
+
+    # NumPy casts column-ordered inputs into double rows. Pack the rows
+    # in their original precision before doing the mixed product.
+    if not X.flags.c_contiguous and not dispatch_lost():
+        from .._kernels.ridge_host import row_major
+
+        X = row_major(X)
+    # Give each helper about 4 MiB of doubles to convert at once, with
+    # enough rows for the same BLAS matrix-vector product as a full call.
+    rows = len(X)
+    blocks = -(-X.size // (1 << 19))
+    if blocks <= 2 or rows // blocks < 32:
+        return X @ weights.T
+    threads = min(host_threads(), 8, (blocks + 1) // 2)
+    errors = np.geterr()
+    if threads == 1 or {"call", "log"}.intersection(errors.values()):
+        return X @ weights.T
+    product = np.empty((rows, *weights.shape[:-1]), dtype=np.float64)
+    vector = weights.T
+
+    def multiply(i):
+        part = slice(rows * i // blocks, rows * (i + 1) // blocks)
+        with np.errstate(**errors):
+            np.matmul(X[part], vector, out=product[part])
+
+    parallel_map(multiply, blocks, threads)
+    return product
+
+
+def row_products(X: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """``X @ weights.T``, in blocks of rows where Accelerate is slow.
+
+    One of its threads takes up to nine times longer when it gets more than two
+    million float64 values of a narrow table. It uses a second thread from about 24
+    million multiplications on.
+    """
+    if (X.size >= 2**17 and type(X) is np.ndarray and type(weights) is np.ndarray
+            and X.ndim == 2 and X.dtype == np.float32 and weights.dtype == np.float64
+            and weights.shape in ((X.shape[1],), (1, X.shape[1]))
+            and (X.flags.f_contiguous or (X.flags.c_contiguous and X.size > 2**20))):
+        return _mixed_vector(X, weights)
+    if (X.size <= 2_000_000 or X.shape[1] > 64 or weights.ndim != 2 or len(weights) < 2
+            or not X.flags.c_contiguous or np.result_type(X, weights) != np.float64):
+        return X @ weights.T
+    rows, outputs = len(X), len(weights)
+    blocks = -(-X.size // 4_000_000)
+    if X.size // blocks * outputs < 24_000_000:
+        blocks = -(-X.size // 1_000_000)
+    if blocks == 1:
+        return X @ weights.T
+    product = np.empty((rows, outputs))
+    for i in range(blocks):
+        part = slice(rows * i // blocks, rows * (i + 1) // blocks)
+        np.matmul(X[part], weights.T, out=product[part])
+    return product
+
+
 def _mx():
     import mlx.core as mx
 
     return mx
-
-
-def _mlx_float():
-    return _mx().float32
-
-
-class _LazyMLXFloat:
-    """``MLX_FLOAT`` without importing mlx at module import time.
-
-    Importing ``mlx.core`` costs real time and initializes Metal. A user who
-    imports ``mlxlearn`` to read ``__version__`` should not pay for that.
-    """
-
-    def __repr__(self) -> str:  # pragma: no cover - display only
-        return "mlx.core.float32"
-
-    def __call__(self):
-        return _mlx_float()
-
-
-MLX_FLOAT = _LazyMLXFloat()
 
 
 def is_mlx_array(obj: Any) -> bool:
@@ -101,41 +160,6 @@ def as_float32(array: Any, *, copy: bool = False) -> np.ndarray:
     if copy and out is array:
         out = out.copy()
     return out
-
-
-def to_mlx(array: Any, *, dtype: Any = None, device: str | None = None):
-    """Move ``array`` onto an MLX device.
-
-    Parameters
-    ----------
-    array : array-like or mx.array
-    dtype : mlx dtype, optional
-        Defaults to ``mx.float32``. Pass explicitly when a different dtype is
-        genuinely wanted; there is no implicit dtype policy hidden in here.
-    device : {"auto", "gpu", "cpu"}, optional
-        Where the conversion runs. Defaults to the configured device.
-
-    Returns
-    -------
-    mx.array
-    """
-    from .device import use_device
-
-    mx = _mx()
-    target_dtype = dtype if dtype is not None else mx.float32
-
-    if is_mlx_array(array):
-        with use_device(device):
-            return array if array.dtype == target_dtype else array.astype(target_dtype)
-
-    host = np.asarray(array)
-    if host.dtype == np.float64 and target_dtype == mx.float32:
-        # Downcast on the host: mx.array would otherwise materialize a float64
-        # buffer MLX cannot use on the GPU anyway.
-        host = host.astype(np.float32, copy=False)
-    host = np.ascontiguousarray(host)
-    with use_device(device):
-        return mx.array(host, dtype=target_dtype)
 
 
 def to_numpy(array: Any, *, dtype: np.dtype | type | None = None) -> np.ndarray:

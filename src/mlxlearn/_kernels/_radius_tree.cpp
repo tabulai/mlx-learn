@@ -10,10 +10,10 @@
 // was computed. Node boxes are exact float32 minima and maxima, points are
 // gathered in tree order and every leaf is ordered by original index.
 //
-// Queries test node boxes in float64 against the outward-rounded prune and
-// bulk thresholds (both certified for the error of a float64 box distance)
-// and classify leaf points with the canonical float64 distance plus the exact
-// resolver, so membership is exact.
+// Queries test node boxes and screen leaf points in float32 against
+// outward-rounded bounds, or in float64 when the data leave float32's range.
+// Points that pass are classified with the canonical float64 distance plus the
+// exact resolver, so membership is exact.
 #include "_radius_common.h"
 
 namespace mlx_radius {
@@ -196,7 +196,7 @@ void split_parallel(const BuildState& s, std::int64_t h, int threads,
         if (!histogram_ready) {
             n_chunks = chunking(size, chunk);
             hist.assign(n_chunks * RADIX_BUCKETS, 0);
-            parallel_for(n_chunks, threads, double(size), [&](std::size_t c) {
+            parallel_for(n_chunks, threads, double(size) * .4, [&](std::size_t c) {
                 std::int64_t* counts = hist.data() + c * RADIX_BUCKETS;
                 const std::int64_t i0 = std::int64_t(c) * chunk, i1 = std::min(size, i0 + chunk);
                 for (std::int64_t i = i0; i < i1; ++i)
@@ -219,7 +219,7 @@ void split_parallel(const BuildState& s, std::int64_t h, int threads,
             next_size += hist[c * RADIX_BUCKETS + bucket];
         }
         const unsigned current = shift;
-        parallel_for(n_chunks, threads, double(size), [&](std::size_t c) {
+        parallel_for(n_chunks, threads, double(size) * .4, [&](std::size_t c) {
             std::int64_t out = offsets[c];
             const std::int64_t i0 = std::int64_t(c) * chunk, i1 = std::min(size, i0 + chunk);
             for (std::int64_t i = i0; i < i1; ++i)
@@ -236,7 +236,7 @@ void split_parallel(const BuildState& s, std::int64_t h, int threads,
     // Chunked stable partition with per-chunk boxes, merged in chunk order.
     n_chunks = chunking(count, chunk);
     std::vector<std::int64_t> lefts(n_chunks);
-    parallel_for(n_chunks, threads, double(count), [&](std::size_t c) {
+    parallel_for(n_chunks, threads, double(count) * .1, [&](std::size_t c) {
         const std::int64_t i0 = std::int64_t(c) * chunk, i1 = std::min(count, i0 + chunk);
         std::int64_t left = 0;
         for (std::int64_t i = i0; i < i1; ++i) left += keys[i] < pivot;
@@ -302,7 +302,7 @@ std::unique_ptr<Tree> build_tree_impl(const float* X, Py_ssize_t n, Py_ssize_t d
     const std::int64_t copy_chunk = 1 << 16;
     const std::size_t copy_chunks = std::size_t((n + copy_chunk - 1) / copy_chunk);
     std::vector<float> chunk_boxes(copy_chunks * 2 * std::size_t(d));
-    parallel_for(copy_chunks, threads, double(n) * double(d), [&](std::size_t c) {
+    parallel_for(copy_chunks, threads, double(n) * double(d) * .5, [&](std::size_t c) {
         const std::int64_t i0 = std::int64_t(c) * copy_chunk;
         const std::int64_t i1 = std::min<std::int64_t>(n, i0 + copy_chunk);
         std::memcpy(points_a.data() + i0 * d, X + i0 * d, std::size_t((i1 - i0) * d) * sizeof(float));
@@ -405,7 +405,7 @@ std::unique_ptr<Tree> build_tree_impl(const float* X, Py_ssize_t n, Py_ssize_t d
     RawVector<std::int32_t>().swap(index_a);
     RawVector<std::int32_t>().swap(index_b);
     tree->position.resize(std::size_t(n));
-    parallel_for(copy_chunks, threads, double(n) * 2.0, [&](std::size_t c) {
+    parallel_for(copy_chunks, threads, double(n) * 1.5, [&](std::size_t c) {
         const std::int64_t i0 = std::int64_t(c) * copy_chunk;
         const std::int64_t i1 = std::min<std::int64_t>(n, i0 + copy_chunk);
         for (std::int64_t p = i0; p < i1; ++p) tree->position[tree->perm[p]] = std::int32_t(p);
@@ -428,7 +428,7 @@ struct Searcher {
     Searcher(const Tree& tree_, const Thr& thr_, const Screen32& screen_, int mode = 0)
         : tree(tree_), thr(thr_), screen(screen_) {
         box32_on = screen.on && !(mode & BOX64_TEST);
-        leaf_screen = screen.on && (D == 0 || D >= 4) && !(mode & LEAF_PLAIN_TEST);
+        leaf_screen = screen.on && !(mode & LEAF_PLAIN_TEST);
     }
 
     // Lower and upper bounds of S over the node box, in float64.
@@ -676,59 +676,7 @@ std::unique_ptr<Result> tree_query_impl(const QueryCall& call) {
                             if (self < tree.n) self_pos = tree.position[self];
                         }
                         searcher.search(q, qf, self, self_pos, sink);
-                    }, tree.n);
-}
-
-// Second pass of TWO_PASS mode: write rows straight into the caller's CSR.
-template <int D>
-void tree_fill_impl(const QueryCall& call, const std::int64_t* indptr, std::int64_t* indices,
-                    double* distances) {
-    const Tree& tree = *call.tree;
-    const Thr& thr = *call.thr;
-    const Py_ssize_t d = tree.d;
-    Searcher<D> searcher(tree, thr, call_screen(call), call.mode);
-    const std::vector<std::int64_t> order = query_order(call);
-    const std::size_t per_task = rows_per_task(call.m, call.threads);
-    const std::size_t n_tasks = (std::size_t(call.m) + per_task - 1) / per_task;
-    const bool keep_d2 = distances != nullptr || (call.mode & SORT);
-    const bool by_distance = (call.mode & SORT) != 0;
-    const bool fail = (call.mode & FAIL_TEST) != 0;
-    parallel_for(n_tasks, call.threads, query_estimate(call), [&](std::size_t task) {
-        if (fail && task + 1 == n_tasks) throw std::runtime_error("injected failure in a native radius task");
-        TaskOut out;
-        SortScratch scratch;
-        RowSink sink;
-        sink.out = &out;
-        sink.keep_d2 = keep_d2;
-        std::vector<double> query(static_cast<std::size_t>(d));
-        const std::size_t first = task * per_task;
-        const std::size_t last = std::min(first + per_task, std::size_t(call.m));
-        for (std::size_t i = first; i < last; ++i) {
-            const std::int64_t row = order.empty() ? std::int64_t(i) : order[i];
-            const float* qf = call.queries + row * d;
-            for (Py_ssize_t k = 0; k < d; ++k) query[k] = double(qf[k]);
-            std::int64_t self = -1, self_pos = -1;
-            if (call.exclude_self) {
-                self = call.q_offset + row;
-                if (self < tree.n) self_pos = tree.position[self];
-            }
-            out.cols.clear();
-            out.d2.clear();
-            sink.count = 0;
-            searcher.search(query.data(), qf, self, self_pos, sink);
-            const std::size_t count = out.cols.size();
-            if (std::int64_t(count) != indptr[row + 1] - indptr[row])
-                throw InputError("indptr does not match the counting pass of this query");
-            sort_row(out.cols.data(), keep_d2 ? out.d2.data() : nullptr, count, by_distance, thr.R2,
-                     scratch, tree.n);
-            std::int64_t* cols = indices + indptr[row];
-            for (std::size_t j = 0; j < count; ++j) cols[j] = out.cols[j];
-            if (distances) {
-                double* dist = distances + indptr[row];
-                for (std::size_t j = 0; j < count; ++j) dist[j] = std::sqrt(std::min(out.d2[j], thr.R2));
-            }
-        }
-    });
+                    }, /*unique_columns=*/true);
 }
 
 template <int D>
@@ -746,24 +694,6 @@ void tree_pilot_impl(const Tree& tree, const float* queries, Py_ssize_t s, doubl
                  });
 }
 
-template <template <int> class Op, class... Args>
-auto dispatch_dimension(Py_ssize_t d, Args&&... args) {
-    switch (d) {
-        case 1: return Op<1>::run(std::forward<Args>(args)...);
-        case 2: return Op<2>::run(std::forward<Args>(args)...);
-        case 3: return Op<3>::run(std::forward<Args>(args)...);
-        case 4: return Op<4>::run(std::forward<Args>(args)...);
-        case 5: return Op<5>::run(std::forward<Args>(args)...);
-        case 6: return Op<6>::run(std::forward<Args>(args)...);
-        case 7: return Op<7>::run(std::forward<Args>(args)...);
-        case 8: return Op<8>::run(std::forward<Args>(args)...);
-        case 10: return Op<10>::run(std::forward<Args>(args)...);
-        case 12: return Op<12>::run(std::forward<Args>(args)...);
-        case 16: return Op<16>::run(std::forward<Args>(args)...);
-        default: return Op<0>::run(std::forward<Args>(args)...);
-    }
-}
-
 template <int D>
 struct BuildOp {
     static std::unique_ptr<Tree> run(const float* X, Py_ssize_t n, Py_ssize_t d, int leaf_size,
@@ -775,15 +705,6 @@ struct BuildOp {
 template <int D>
 struct QueryOp {
     static std::unique_ptr<Result> run(const QueryCall& call) { return tree_query_impl<D>(call); }
-};
-
-template <int D>
-struct FillOp {
-    static int run(const QueryCall& call, const std::int64_t* indptr, std::int64_t* indices,
-                   double* distances) {
-        tree_fill_impl<D>(call, indptr, indices, distances);
-        return 0;
-    }
 };
 
 template <int D>
@@ -802,7 +723,7 @@ bool check_finite(const float* values, std::size_t count) {
 }
 
 // Parse the common (tree, queries, thresholds, q_offset, exclude_self, mode,
-// threads) prefix of tree_query and tree_fill.
+// threads) arguments of tree_query.
 bool parse_query_call(PyObject* tree_object, PyObject* query_object, PyObject* thr_object,
                       Py_ssize_t q_offset, int exclude_self, int mode, Py_ssize_t threads,
                       Buffer& queries, Thr& thr, QueryCall& call) {
@@ -933,56 +854,6 @@ PyObject* py_tree_query(PyObject*, PyObject* args) {
     Py_END_ALLOW_THREADS
     if (error) return raise_exception(error);
     return wrap_result(std::move(result));
-}
-
-PyObject* py_tree_fill(PyObject*, PyObject* args) {
-    PyObject *tree_object, *query_object, *thr_object, *indptr_object, *indices_object,
-        *distances_object;
-    Py_ssize_t q_offset, threads;
-    int exclude_self, mode;
-    if (!PyArg_ParseTuple(args, "OOOnpinOOO:tree_fill", &tree_object, &query_object, &thr_object,
-                          &q_offset, &exclude_self, &mode, &threads, &indptr_object,
-                          &indices_object, &distances_object))
-        return nullptr;
-    Buffer queries, indptr, indices, distances;
-    Thr thr;
-    QueryCall call{};
-    if (!parse_query_call(tree_object, query_object, thr_object, q_offset, exclude_self, mode,
-                          threads, queries, thr, call))
-        return nullptr;
-    if (!get_buffer(indptr_object, indptr, false, "indptr", DType::i64, 1) ||
-        !get_buffer(indices_object, indices, true, "indices", DType::i64, 1) ||
-        (distances_object != Py_None &&
-         !get_buffer(distances_object, distances, true, "distances", DType::f64, 1)))
-        return nullptr;
-    const std::int64_t* bounds = indptr.data<const std::int64_t>();
-    if (indptr.count() != call.m + 1 || bounds[0] != 0 || bounds[call.m] != indices.count() ||
-        (distances.acquired && distances.count() != indices.count())) {
-        PyErr_SetString(PyExc_ValueError, "indptr, indices and distances sizes do not agree");
-        return nullptr;
-    }
-    for (Py_ssize_t r = 0; r < call.m; ++r) {
-        if (bounds[r + 1] < bounds[r]) {
-            PyErr_SetString(PyExc_ValueError, "indptr must be non-decreasing");
-            return nullptr;
-        }
-    }
-    if (overlaps(indices, distances) || overlaps(indices, indptr) || overlaps(distances, indptr) ||
-        overlaps(indices, queries) || overlaps(distances, queries)) {
-        PyErr_SetString(PyExc_ValueError, "output buffers must not overlap inputs or each other");
-        return nullptr;
-    }
-    std::exception_ptr error;
-    Py_BEGIN_ALLOW_THREADS
-    try {
-        dispatch_dimension<FillOp>(call.tree->d, call, bounds, indices.data<std::int64_t>(),
-                                   distances.acquired ? distances.data<double>() : nullptr);
-    } catch (...) {
-        error = std::current_exception();
-    }
-    Py_END_ALLOW_THREADS
-    if (error) return raise_exception(error);
-    Py_RETURN_NONE;
 }
 
 PyObject* py_tree_pilot(PyObject*, PyObject* args) {

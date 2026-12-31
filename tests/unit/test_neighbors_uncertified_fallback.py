@@ -197,15 +197,15 @@ def test_uncertified_rows_cost_little_more_than_certified_rows(monkeypatch):
             return original(train_, queries_, k, values, indices, mx.array(mask), **options)
         return run
 
-    def best(keep):
+    def seconds(keep):
         monkeypatch.setattr(fused, "certified_neighbors", forced(keep))
+        start = time.perf_counter()
         mx.eval(index.query(block, 10))
-        times = []
-        for _ in range(5):
-            start = time.perf_counter()
-            mx.eval(index.query(block, 10))
-            times.append(time.perf_counter() - start)
-        return min(times)
+        return time.perf_counter() - start
 
-    certified, uncertified = best(True), best(False)
-    assert uncertified < 4 * certified + 0.02, (uncertified, certified)
+    certified = uncertified = np.inf
+    for _ in range(40):  # another program may keep the GPU busy for a while
+        certified, uncertified = min(certified, seconds(True)), min(uncertified, seconds(False))
+        if uncertified < 4 * certified + 0.02:
+            return
+    pytest.fail(f"{uncertified:.3f} s instead of {certified:.3f} s")

@@ -6,8 +6,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlxlearn._kernels import svc_fused
-from mlxlearn._kernels.kernels import KernelSpec, _transform
+from mlxlearn._kernels import svc_cpu, svc_fused
+from mlxlearn._kernels.kernels import KernelSpec
 
 pytestmark = [
     pytest.mark.gpu,
@@ -17,16 +17,22 @@ pytestmark = [
 
 @pytest.mark.parametrize("kernel", ["linear", "rbf", "poly", "sigmoid"])
 @pytest.mark.parametrize("shape", [(1, 1), (3, 31), (17, 257)])
-def test_transform_matches_portable_on_odd_tiles(kernel, shape):
+def test_transform_matches_float64_formulas_on_odd_tiles(kernel, shape):
     rng = np.random.default_rng(771)
     a = mx.array(rng.normal(size=(shape[0], 33)).astype(np.float32))
     b = mx.array(rng.normal(size=(shape[1], 33)).astype(np.float32))
     spec = KernelSpec(kernel, gamma=0.03, coef0=-0.2, degree=3)
     dot = a @ b.T
     a_sq, b_sq = mx.sum(a * a, axis=1), mx.sum(b * b, axis=1)
-    expected = _transform(mx, spec, dot, a_sq, b_sq)
+    products = np.asarray(dot).astype(np.float64)
+    if kernel == "rbf":
+        norms = np.asarray(a_sq)[:, None].astype(np.float64) + np.asarray(b_sq)
+        expected = np.exp(-spec.gamma * np.maximum(norms - 2 * products, 0))
+    else:
+        expected = svc_cpu.from_products(spec, products)
     actual = svc_fused.transform(spec, dot, a_sq, b_sq)
-    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=3e-7, atol=1e-7)
+    # float32 products of 33 terms leave about 1e-5 in the RBF distance.
+    np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("degree", [0, 1, 2, 3, 8, 17, 2**32 + 1])
@@ -35,6 +41,15 @@ def test_transform_polynomial_preserves_integer_power_and_negative_bases(degree)
     spec = KernelSpec("poly", gamma=1.0, coef0=0, degree=degree)
     actual = np.asarray(svc_fused.transform(spec, mx.array(base)))
     np.testing.assert_allclose(actual, np.power(base.astype(np.float64), degree), atol=0, rtol=0)
+
+
+def test_sigmoid_is_accurate_for_every_argument():
+    # metal::tanh loses all digits of an argument near 1e-7 and returns NaN, or finite
+    # wrong values, from about 44 in MLX 0.32.
+    size = np.geomspace(1e-30, 1e30, 6000, dtype=np.float32)
+    z = np.concatenate([size, -size, [0.0, np.inf, -np.inf, np.nan]]).astype(np.float32).reshape(4, -1)
+    actual = np.asarray(svc_fused.transform(KernelSpec("sigmoid", gamma=1.0, coef0=0.0), mx.array(z)))
+    np.testing.assert_allclose(actual, np.tanh(z.astype(np.float64)), rtol=5e-7, atol=0)
 
 
 @pytest.mark.parametrize("features", [1, 7, 32, 33, 128, 129, 769, 4097])

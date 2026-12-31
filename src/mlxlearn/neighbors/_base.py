@@ -29,18 +29,21 @@ from .._common.arrays import NUMPY_FLOAT
 from .._common.base import BackendMixin, mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.diagnostics import record_event
-from .._common.preparation import cast_float32_checked
+from .._common.labels import encode_labels
+from .._common.preparation import prepare_float32, record_columns
 from .._common.validation import (
-    check_classification_targets,
-    check_float32_range,
     check_is_fitted,
+    matrix_shape,
+    plain_values,
     require_dense,
     require_supported_params,
     validate_data,
 )
 from .._kernels.distance import build_index
 from .._kernels.radius import prefer_integer_host_storage
-from ..exceptions import CapabilityError, UnsupportedParameterError
+from .._kernels.radius_router import METAL_MAX_FEATURES
+from ..exceptions import CapabilityError, UnsupportedInputError, UnsupportedParameterError
+from ._stock import capability_reason, stock_model, stock_query
 
 __all__ = ["MLXNeighborsMixin", "MLXRadiusMixin", "SUPPORTED_METRICS"]
 
@@ -128,6 +131,12 @@ class MLXNeighborsMixin(BackendMixin):
             tags.classifier_tags.multi_label = self._mlxlearn_allow_fallback
         return tags
 
+    def _forget_fit(self):
+        """Drop what belongs to an earlier fit alone, also if this one changes backend or fails."""
+        self._clear_backend()
+        for name in ("_knn_policy_", "_knn_query_state_", "_y_device_", "_y_checked_", "_sklearn_model_"):
+            self.__dict__.pop(name, None)
+
     def _fit_sklearn(self, X, y=None):
         model = _stock_neighbor_class(self._sklearn_class_name)(**self.get_params(deep=False))
         model.fit(X, y)
@@ -143,7 +152,8 @@ class MLXNeighborsMixin(BackendMixin):
             model = self._knn_query_state_.get("fallback")
         if model is None:
             # Old sklearn-fitted pickles stored the stock fitted attributes on
-            # this object. Recover their behavior without refitting.
+            # this object, as does code that sets them by hand. Recover their
+            # behavior without refitting.
             model = _stock_neighbor_class(self._sklearn_class_name)(**self.get_params(deep=False))
             model.__dict__.update({key: value for key, value in self.__dict__.items()
                                    if key not in {"_index_", "_knn_query_state_", "_sklearn_model_"}})
@@ -168,7 +178,7 @@ class MLXNeighborsMixin(BackendMixin):
     def _set_query_backend(self, backend):
         # Diagnostics and lazy search caches live inside fitted state; inference
         # does not add or replace estimator attributes (sklearn's contract).
-        self._knn_query_state_["backend"] = backend
+        self.__dict__.setdefault("_knn_query_state_", {})["backend"] = backend
 
     def _set_backend(self, backend):
         super()._set_backend(backend)
@@ -201,7 +211,10 @@ class MLXNeighborsMixin(BackendMixin):
         scikit-learn's generic post-conversion "contains infinity" ``ValueError``.
         """
         require_dense(X, estimator=type(self).__name__)
-        prepared, finite = _prepare_neighbors_input(X)
+        if self._mlxlearn_allow_fallback and _is_fitted_search(X):
+            raise UnsupportedInputError(
+                f"{type(self).__name__} was given a {type(X).__name__} instead of an array.")
+        prepared, finite = prepare_float32(X, scan=True)
 
         require_supported_params(
             {"algorithm": self.algorithm, "metric": self.metric},
@@ -233,14 +246,8 @@ class MLXNeighborsMixin(BackendMixin):
                 value=self.metric_params,
             )
 
-        weights = getattr(self, "weights", "uniform")
-        if callable(weights):
-            raise UnsupportedParameterError(
-                f"{type(self).__name__} does not implement a callable weights "
-                "function on the MLX path.",
-                parameter="weights",
-                value=weights,
-            )
+        if callable(getattr(self, "weights", None)):
+            self._check_weights()
 
         if y is not None:
             y_arr = np.asarray(y)
@@ -276,14 +283,7 @@ class MLXNeighborsMixin(BackendMixin):
             The chosen backend, or ``"sklearn"`` (Layer 2 only), in which case
             the caller must run scikit-learn's own ``fit``.
         """
-        self._clear_backend()
-        self.__dict__.pop("_knn_policy_", None)
-        self.__dict__.pop("_knn_query_state_", None)
-        # Targets cached on a device belong to this fit alone, including when a
-        # refit changes backend or fails partway through validation.
-        self.__dict__.pop("_y_device_", None)
-        self.__dict__.pop("_y_checked_", None)
-        self.__dict__.pop("_sklearn_model_", None)
+        self._forget_fit()
         self._validate_params()
         automatic = get_config().device == "auto" and not get_tuning().force_backend
         prepared_X, finite_checked = X, False
@@ -299,46 +299,34 @@ class MLXNeighborsMixin(BackendMixin):
             try:
                 check_capability()
             except CapabilityError as exc:
-                return self._handle_capability_error(exc, "fit", shape=_safe_shape(X))
+                return self._handle_capability_error(exc, "fit", shape=matrix_shape(X))
         else:
             backend = self._select_backend(
                 "fit",
                 capability_check=check_capability,
-                shape=_safe_shape(X),
+                shape=matrix_shape(X),
             )
             if backend == "sklearn":
                 return "sklearn"
 
-        if target is None:
-            if (automatic and type(prepared_X) is np.ndarray and prepared_X.ndim == 2
-                    and prepared_X.shape[0] <= 2048 and prepared_X.shape[1] <= 64
-                    and _canonical_float32_matrix(prepared_X)):
-                # This owned-search boundary needs exactly the same canonical
-                # matrix requirements as query validation. sklearn still resets
-                # feature metadata; other containers use its ordinary checks.
-                X_checked = validate_data(self, prepared_X, skip_check_array=True, reset=True)
-            else:
-                X_checked = validate_data(
-                    self, prepared_X, accept_sparse=False, dtype=NUMPY_FLOAT, order="C",
-                    ensure_min_samples=1, ensure_all_finite=not finite_checked, reset=True,
-                )
+        y_checked = plain_values(y)
+        if (_canonical_float32_matrix(prepared_X, finite_checked)
+                and (target is None or _plain_target(y_checked, len(prepared_X)))):
+            # Generic validation has nothing left to convert or to refuse, as for
+            # queries. scikit-learn still resets the feature metadata.
+            X_checked = validate_data(self, prepared_X, skip_check_array=True, reset=True)
         else:
-            X_checked, y_checked = validate_data(
-                self,
-                prepared_X,
-                y,
-                accept_sparse=False,
-                dtype=NUMPY_FLOAT,
-                order="C",
-                ensure_min_samples=1,
-                ensure_all_finite=not finite_checked,
-                multi_output=False,
-                y_numeric=target == "regression",
-                reset=True,
+            options = {} if target is None else {
+                "y": y, "multi_output": False, "y_numeric": target == "regression"}
+            X_checked = validate_data(
+                self, prepared_X, accept_sparse=False, dtype=NUMPY_FLOAT, order="C",
+                ensure_min_samples=1, ensure_all_finite=not finite_checked, reset=True, **options,
             )
-            if target == "classification":
-                check_classification_targets(y_checked)
-            self._y_checked_ = y_checked
+            if target is not None:
+                X_checked, y_checked = X_checked
+        if target is not None:
+            self._y_checked_ = encode_labels(y_checked) if target == "classification" else y_checked
+        record_columns(self, X, prepared_X)
 
         if automatic:
             n_samples, n_features = X_checked.shape
@@ -347,7 +335,9 @@ class MLXNeighborsMixin(BackendMixin):
             host_radius_fit = isinstance(self, MLXRadiusMixin) and (
                 (self.algorithm == "auto" and n_features <= 8 and n_samples < 2**31)
                 or prefer_integer_host_storage(X_checked))
-            if (host_radius_fit or (n_samples <= 2048 and n_features <= 64)
+            # Beyond the screen's width limit both automatic searches use the host.
+            if (n_features > METAL_MAX_FEATURES or host_radius_fit
+                    or (n_samples <= 2048 and n_features <= 64)
                     or (n_samples <= 16384 and n_features <= 32)):
                 backend = "cpu"
                 gpu_available = None
@@ -379,11 +369,12 @@ class MLXNeighborsMixin(BackendMixin):
         self._tree = None
         self._set_backend(backend)
         self._knn_policy_ = "auto" if automatic else "fixed"
-        if isinstance(self, MLXRadiusMixin):
-            # A patched radius call delegated to scikit-learn is answered by a
-            # stock twin configured as this fit was (sklearn's fit-time
-            # parameters do not follow later set_params calls).
-            self._radius_fit_params_ = self.get_params(deep=False)
+        if self._mlxlearn_allow_fallback:
+            # A patched query delegated to scikit-learn is answered by a stock
+            # twin configured as this fit was (sklearn's fit-time parameters do
+            # not follow later set_params calls).
+            self._stock_fit_params_ = {name: value for name, value in vars(self).items()
+                                       if name[0] != "_" and name[-1] != "_"}
         return backend
 
     # -------------------------------------------------------------- kneighbors
@@ -415,7 +406,11 @@ class MLXNeighborsMixin(BackendMixin):
             self._set_query_backend("sklearn")
             return self._sklearn_delegate().kneighbors(X, n_neighbors, return_distance)
 
-        Q, k, query_is_train = self._prepare_neighbor_query(X, n_neighbors)
+        try:
+            Q, k, query_is_train = self._prepare_neighbor_query(X, n_neighbors)
+        except CapabilityError as error:
+            twin, X = self._stock_for_query("kneighbors", X, error)
+            return twin.kneighbors(X, n_neighbors, return_distance)
         with mlx_guard(type(self).__name__, "kneighbors"):
             dist, idx = self._index_.query(
                 Q, k, return_distance=return_distance, exclude_self=query_is_train
@@ -453,6 +448,30 @@ class MLXNeighborsMixin(BackendMixin):
             require_dense(X, estimator=type(self).__name__, operation="kneighbors")
             Q = _validate_neighbor_query(self, X)
         return Q, k, query_is_train
+
+    def _stock_for_query(self, operation, X, error):
+        """A patched estimator's scikit-learn twin and the query to give it.
+
+        For a query outside the owned search, such as a sparse one. A direct
+        estimator raises ``error``, as does ``fallback_policy="raise"``.
+        """
+        try:
+            self._handle_capability_error(error, operation, shape=matrix_shape(X))
+        finally:
+            del error  # its traceback refers to this frame, and so to the query
+        self._set_query_backend("sklearn")
+        return stock_model(self), stock_query(X)
+
+    def _check_weights(self):
+        """Raise for ``weights`` set after the fit that the owned vote does not know."""
+        weights = self.weights
+        if callable(weights):
+            raise UnsupportedParameterError(
+                f"{type(self).__name__} does not implement a callable weights "
+                "function on the MLX path.", parameter="weights", value=weights)
+        if weights not in (None, "uniform", "distance"):
+            raise ValueError("weights not recognized: should be 'uniform' or 'distance', "
+                             f"got {weights!r}")
 
     def _record_neighbor_query(self, operation, shape):
         backend = self._index_.last_query_backend
@@ -501,17 +520,6 @@ class MLXNeighborsMixin(BackendMixin):
             return self.kneighbors(X, return_distance=True)
         return None, self.kneighbors(X, return_distance=False)
 
-    def _query_device_indices(self, X, *, need_distance: bool, squared: bool = False):
-        """Keep neighbors on-device for voting before any host conversion."""
-        Q, k, query_is_train = self._prepare_neighbor_query(X)
-        with mlx_guard(type(self).__name__, "kneighbors"):
-            result = self._index_.query_device(
-                Q, k, return_distance=need_distance, exclude_self=query_is_train,
-                _squared=squared,
-            )
-        self._record_neighbor_query("kneighbors", Q.shape)
-        return result
-
     def __getstate__(self):
         # Encoded labels remain in _y; device copies can be rebuilt lazily, just
         # like the search index, without embedding GPU buffers in the pickle.
@@ -526,9 +534,11 @@ class MLXNeighborsMixin(BackendMixin):
             state["_knn_query_state_"] = {
                 "backend": state["_knn_query_state_"].get("backend")
             }
-        if state.get("_execution_backend_") in {"mlx", "cpu"}:
-            # Preserve the prior pickle layout for existing model readers.
-            state["_fit_X"] = self._fit_X
+        index = state.get("_index_")
+        if index is not None and "_fit_X" not in state and index._host_X is not None:
+            # A mirror that was handed out may have been edited. An untouched one
+            # equals the training matrix, which the index stores.
+            state["_fit_X"] = index.X
         return state
 
     def __setstate__(self, state):
@@ -554,7 +564,8 @@ class MLXRadiusMixin:
     membership. An explicitly forced stock route also delegates the whole call.
     """
 
-    def _radius_parts(self, X, radius, *, need_distance, sort_results, operation, raw=False):
+    def _radius_parts(self, X, radius, *, need_distance, sort_results, operation, raw=False,
+                      ordered=True):
         """Return ``(parts, None)`` from the owned engines, or ``(None, (kind, reason))``.
 
         ``kind`` is ``"capability"`` when the call uses something the owned
@@ -562,7 +573,6 @@ class MLXRadiusMixin:
         state-free router predicts that scikit-learn is faster.
         """
         from .._kernels.radius import StockRoute
-        from ._radius_stock import capability_reason
 
         patched = self._mlxlearn_allow_fallback
         value = self.radius if radius is None else radius
@@ -591,7 +601,7 @@ class MLXRadiusMixin:
                 parts = self._index_.query_radius_csr(
                     Q, value, need_distance=need_distance, exclude_self=query_is_train,
                     sort_results=sort_results, algorithm=self.algorithm, n_jobs=self.n_jobs,
-                    patched=patched, raw=raw,
+                    patched=patched, raw=raw, ordered=ordered,
                 )
             except StockRoute as stock:
                 return None, ("router", stock.reason)
@@ -604,8 +614,6 @@ class MLXRadiusMixin:
         Capability delegations are fallbacks: ``"raise"`` refuses them and
         ``"warn"`` warns. Router delegations are ordinary dispatch.
         """
-        from ._radius_stock import stock_model
-
         kind, reason = stock
         name = type(self).__name__
         if kind == "capability":
@@ -625,11 +633,6 @@ class MLXRadiusMixin:
             record_event(name, operation, "sklearn", reason=f"radius: {reason}")
         self._set_query_backend("sklearn")
         return stock_model(self)
-
-    def _stock_query(self, X, stock):
-        from ._radius_stock import stock_query
-
-        return stock_query(X, stock[1])
 
     def radius_neighbors(self, X=None, radius=None, return_distance=True, sort_results=False):
         """Find every training row within ``radius`` of each query.
@@ -669,7 +672,7 @@ class MLXRadiusMixin:
                                           operation="radius_neighbors")
         if stock is not None:
             return self._radius_stock("radius_neighbors", stock).radius_neighbors(
-                self._stock_query(X, stock), radius, return_distance, sort_results)
+                stock_query(X), radius, return_distance, sort_results)
         from .._kernels.radius_result import to_ragged
 
         return to_ragged(parts, return_distance=return_distance)
@@ -690,59 +693,46 @@ class MLXRadiusMixin:
                                           operation="radius_neighbors_graph")
         if stock is not None:
             return self._radius_stock("radius_neighbors_graph", stock).radius_neighbors_graph(
-                self._stock_query(X, stock), radius, mode, sort_results)
+                stock_query(X), radius, mode, sort_results)
         from .._kernels.radius_result import to_graph
 
         return to_graph(parts, self.n_samples_fit_, mode=mode)
 
 
-def _safe_shape(X) -> tuple[int, ...] | None:
-    shape = getattr(X, "shape", None)
-    if shape is None or len(shape) != 2:
-        return None
-    return (int(shape[0]), int(shape[1]))
+def _is_fitted_search(X):
+    """Whether ``X`` is a tree or a fitted neighbors model, which scikit-learn's ``fit`` also takes."""
+    return not isinstance(X, np.ndarray) and (hasattr(X, "query_radius") or hasattr(X, "n_samples_fit_"))
 
 
-def _prepare_neighbors_input(X):
-    """Check dense float inputs once while preserving container metadata.
-
-    Wide-float ndarray casts allocate private contiguous float32 storage.
-    Finiteness is checked on that buffer in the same pipeline used by
-    logistic regression. Inspect the original only on failure to distinguish a
-    finite value outside float32's range from invalid NaN/Inf input.
-
-    For large native float32 arrays, the vectorized elementwise check avoids
-    sklearn's slower sum-based scan. Invalid arrays still go through sklearn's
-    normal validation and error messages. The input remains caller-owned.
-    """
-    if type(X) is np.ndarray and X.dtype == np.float32 and X.size >= 1 << 18:
-        return X, bool(np.isfinite(X).all())
-    if type(X) is np.ndarray and X.dtype.kind == "f" and X.dtype.itemsize > 4:
-        prepared, finite = cast_float32_checked(X)
-        if not finite:
-            check_float32_range(X)
-        return prepared, finite
-    check_float32_range(X)
-    return X, False
-
-
-def _canonical_float32_matrix(X):
+def _canonical_float32_matrix(X, finite=False):
     return (type(X) is np.ndarray and X.dtype == NUMPY_FLOAT and X.dtype.metadata is None
             and X.ndim == 2 and X.shape[0] > 0 and X.shape[1] > 0
-            and X.flags.c_contiguous and np.isfinite(X).all())
+            and X.flags.c_contiguous and (finite or np.isfinite(X).all()))
+
+
+def _plain_target(y, rows):
+    """Whether scikit-learn's validation returns the values of ``y`` unchanged."""
+    return (type(y) is np.ndarray and y.ndim == 1 and len(y) == rows and y.dtype.isnative
+            and (y.dtype.kind in "iub" or (y.dtype.kind == "f" and np.isfinite(y).all())))
 
 
 def _validate_neighbor_query(estimator, X):
     """Check an already canonical array without repeating generic conversion.
 
-    This narrow case satisfies every array requirement of the query boundary:
-    native float32, C order, two nonempty dimensions and finite coordinates.
-    sklearn still checks feature names and the fitted feature count. All other
-    inputs keep its ordinary conversion, validation and error messages.
+    A native float32 matrix in C order, with two nonempty dimensions and finite
+    coordinates, satisfies every array requirement of the query boundary; so
+    does a checked cast of a wider float array or a DataFrame. sklearn still
+    reports feature names and a wrong feature count. All other inputs keep its
+    ordinary conversion, validation and error messages.
     """
-    if _canonical_float32_matrix(X):
-        return validate_data(estimator, X, skip_check_array=True, reset=False)
-    prepared, finite = _prepare_neighbors_input(X)
+    canonical = _canonical_float32_matrix(X)
+    prepared, finite = (X, True) if canonical else prepare_float32(X, scan=True)
+    if canonical or (finite and prepared is not X and prepared.ndim == 2 and prepared.size):
+        # A checked cast is a private canonical matrix: nothing is left to scan.
+        if (type(X) is not np.ndarray or prepared.shape[1] != estimator.n_features_in_
+                or hasattr(estimator, "feature_names_in_")):
+            validate_data(estimator, X, skip_check_array=True, reset=False)
+        return prepared
     return validate_data(
         estimator, prepared, accept_sparse=False, dtype=NUMPY_FLOAT, order="C",
         ensure_all_finite=not finite, reset=False,

@@ -246,7 +246,6 @@ class MetalBuildExt(build_ext):
 
 
 extensions = []
-options = {}
 if sys.platform == "darwin" and platform.machine() == "arm64":
     # The framework Python may advertise a universal2 / macOS 10.13 target
     # even when building on Apple silicon. The native backend targets arm64,
@@ -265,6 +264,7 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         Extension(
             "mlxlearn._solvers._metal_loop",
             ["src/mlxlearn/_solvers/_metal_loop.mm"],
+            depends=["src/mlxlearn/_solvers/_metal_cg.h"],
             language="c++",
             define_macros=[("Py_LIMITED_API", "0x030A0000")],
             py_limited_api=True,
@@ -283,10 +283,10 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             [str(_KERNELS / name) for name in ("_ridge_cpu_native.cpp", "_ridge_metal_native.mm")],
             depends=[str(_KERNELS / name) for name in (
                 "_ridge_block.h", "_ridge_small.h", "_ridge_stream.h", "_coordinate_descent.h",
-                "_coordinate_gram.h", "_coordinate_metal.h", "_ridge_pipeline.h", "_ridge_sketch_factor.h",
+                "_coordinate_gram.h", "_coordinate_metal.h", "_gram_product.h", "_ridge_pipeline.h",
+                "_ridge_sketch_factor.h",
             )],
             language="c++",
-            define_macros=[("MLXLEARN_LINKED_RIDGE_METAL", "1")],
             extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off"],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal", "-framework", "Accelerate"],
             optional=True,
@@ -316,6 +316,9 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
             optional=True,
         )
     )
+    tree_headers = [
+        "_radius_common.h", "_sorting.h", "_forest_sort_networks.h", "_tree_builder.h", "_tree_query.h",
+    ]
     for module, source in (
         ("mlxlearn._kernels._tree_cpu_native", "src/mlxlearn/_kernels/_tree_cpu_native.cpp"),
         ("mlxlearn._kernels._forest_cpu_native", "src/mlxlearn/_kernels/_forest_cpu_native.cpp"),
@@ -325,16 +328,16 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
     ):
         depends = []
         if module == "mlxlearn._kernels._tree_cpu_native":
-            depends = ["src/mlxlearn/_kernels/_radius_common.h", "src/mlxlearn/_kernels/_tree_builder.h"]
+            depends = ["src/mlxlearn/_kernels/" + header for header in tree_headers]
         elif module == "mlxlearn._kernels._forest_cpu_native":
             depends = [
-                "src/mlxlearn/_kernels/_radius_common.h",
-                "src/mlxlearn/_kernels/_tree_builder.h",
-                "src/mlxlearn/_kernels/_forest_builder.h",
-                "src/mlxlearn/_kernels/_forest_fast_cpu.h",
-                "src/mlxlearn/_kernels/_forest_general.h",
-                "src/mlxlearn/_kernels/_forest_sort_networks.h",
+                "src/mlxlearn/_kernels/" + header
+                for header in [
+                    *tree_headers, "_forest_builder.h", "_forest_fast_cpu.h", "_forest_general.h", "_forest_query.h",
+                ]
             ]
+        elif "._solvers._smo_" in module:
+            depends = ["src/mlxlearn/_solvers/_smo_common.h"]
         extra_compile_args = ["-O3", "-std=c++17", "-fno-fast-math", "-ffp-contract=off"]
         if module == "mlxlearn._kernels._forest_cpu_native":
             extra_compile_args.append("-mcpu=apple-m1")
@@ -352,24 +355,23 @@ if sys.platform == "darwin" and platform.machine() == "arm64":
         )
     for module, sources, headers in (
         ("_tree_fit_metal", ["_tree_fit_metal.mm", "_tree_hist_metal.mm"],
-         ["_tree_builder.h", "_tree_fit_shaders.h"]),
-        ("_tree_metal_query", ["_tree_metal_query.mm"], []),
+         [*tree_headers, "_tree_fit_shaders.h"]),
+        ("_tree_metal_query", ["_tree_metal_query.mm"], ["_radius_common.h"]),
         ("_forest_metal", ["_forest_metal.mm"],
-         ["_tree_builder.h", "_forest_builder.h", "_forest_fast_cpu.h",
-          "_forest_shaders.h", "_forest_train_shaders.h"]),
+         [*tree_headers, "_forest_builder.h", "_forest_fast_cpu.h", "_forest_shaders.h", "_forest_train_shaders.h"]),
     ):
         directory = "src/mlxlearn/_kernels/"
         extensions.append(Extension(
             f"mlxlearn._kernels.{module}",
             [directory + source for source in sources],
-            depends=[directory + header for header in ["_radius_common.h", *headers]],
+            depends=[directory + header for header in headers],
             language="c++",
             extra_compile_args=["-O3", "-std=c++17", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off",
                                 *(["-mcpu=apple-m1"] if module == "_forest_metal" else [])],
             extra_link_args=["-framework", "Foundation", "-framework", "Metal"],
             optional=True,
         ))
-    # The CPU module uses Py_buffer, including on Python 3.10. Its wheel must
-    # carry the actual CPython ABI tag, even though the Metal module is abi3.
 
-setup(ext_modules=extensions, cmdclass={"build_ext": MetalBuildExt}, options=options)
+# There is no bdist_wheel py_limited_api option here: only the logistic Metal loop
+# uses the limited API, so the wheel must carry the actual CPython ABI tag.
+setup(ext_modules=extensions, cmdclass={"build_ext": MetalBuildExt})

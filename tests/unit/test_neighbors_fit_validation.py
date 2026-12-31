@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
 from mlxlearn._common.config import tuning_context
+from mlxlearn._common.preparation import prepare_float32
+from mlxlearn.exceptions import UnsupportedInputError
 from mlxlearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors, _base
 
 
@@ -29,7 +35,7 @@ def _observe_validation(monkeypatch):
 
 
 def _ordinary_fit(model, X):
-    prepared, finite = _base._prepare_neighbors_input(X)
+    prepared, finite = prepare_float32(X, scan=True)
     return _base.validate_data(
         model, prepared, accept_sparse=False, dtype=np.float32, order="C",
         ensure_min_samples=1, ensure_all_finite=not finite, reset=True,
@@ -153,34 +159,106 @@ def test_validated_float64_cast_remains_owned_after_small_fit():
 
 
 @pytest.mark.parametrize("shape", [(2049, 4), (16, 65), (50000, 32), (4096, 128)])
-def test_large_or_wide_fits_do_not_enter_the_extra_canonical_finiteness_scan(monkeypatch, shape):
+def test_large_and_wide_fits_are_scanned_once(monkeypatch, shape):
     X = np.random.default_rng(594).normal(size=shape).astype(np.float32)
+    original, scans = np.isfinite, []
 
-    def reject_extra_scan(values):
-        raise AssertionError("large/wide fit entered the small canonical validation check")
+    def count(values, *args, **kwargs):
+        scans.append(np.size(values))
+        return original(values, *args, **kwargs)
 
-    monkeypatch.setattr(_base, "_canonical_float32_matrix", reject_extra_scan)
     calls = _observe_validation(monkeypatch)
-    model = NearestNeighbors(n_neighbors=1).fit(X)
-    assert len(calls) == 1 and not calls[0][1].get("skip_check_array", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "isfinite", count)
+        model = NearestNeighbors(n_neighbors=1).fit(X)
+    assert [size for size in scans if size > 1] == [X.size]
+    assert len(calls) == 1 and calls[0][1] == {"skip_check_array": True, "reset": True}
     assert model.n_features_in_ == shape[1] and model.n_samples_fit_ == shape[0]
 
 
+def _outcome(call):
+    try:
+        value = call()
+    except Exception as error:
+        return type(error), str(error)
+    return value.dtype, value.tolist()
+
+
+_ROWS = 16
+_TARGETS = {
+    "integers": np.arange(_ROWS) % 3,
+    "booleans": np.arange(_ROWS) % 2 == 0,
+    "float32": np.arange(_ROWS, dtype=np.float32) % 3,
+    "float64": np.arange(_ROWS, dtype=np.float64) % 3,
+    "float16": np.arange(_ROWS, dtype=np.float16) % 3,
+    "strided": (np.arange(2 * _ROWS) % 3)[::2],
+    "swapped": (np.arange(_ROWS) % 3).astype(np.dtype(np.int64).newbyteorder("S")),
+    "column": (np.arange(_ROWS) % 3)[:, None],
+    "list": (np.arange(_ROWS) % 3).tolist(),
+    "objects": (np.arange(_ROWS) % 3).astype(object),
+    "strings": np.array(["a", "b"])[np.arange(_ROWS) % 2],
+    "continuous": np.linspace(0, 1, _ROWS),
+    "short": np.arange(_ROWS - 1) % 3,
+    "nan": np.where(np.arange(_ROWS) == 5, np.nan, 1.0),
+    "infinite": np.where(np.arange(_ROWS) == 5, np.inf, 1.0),
+    "complex": np.ones(_ROWS, dtype=complex),
+    "scalar": np.array(1.0),
+    "missing": None,
+}
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("target", _TARGETS)
 @pytest.mark.parametrize("estimator", [KNeighborsClassifier, KNeighborsRegressor])
-def test_supervised_small_fits_keep_target_validation(monkeypatch, estimator):
-    X = np.arange(64, dtype=np.float32).reshape(16, 4)
-    y = np.arange(len(X)) % 2
+def test_supervised_fits_treat_targets_as_ordinary_validation_does(monkeypatch, estimator, target):
+    X, y = np.arange(4 * _ROWS, dtype=np.float32).reshape(_ROWS, 4), _TARGETS[target]
+    classifier = estimator is KNeighborsClassifier
+
+    def fitted():
+        model = estimator(n_neighbors=1).fit(X, y)
+        return model.classes_[model._y] if classifier else model._y
+
+    outcome = _outcome(fitted)
+    monkeypatch.setattr(_base, "_plain_target", lambda y, rows: False)
     calls = _observe_validation(monkeypatch)
-    estimator(n_neighbors=1).fit(X, y)
+    assert _outcome(fitted) == outcome
     assert len(calls) == 1 and not calls[0][1].get("skip_check_array", False)
-    with pytest.raises(ValueError):
-        estimator(n_neighbors=1).fit(X, y[:-1])
 
 
-def test_explicit_cpu_fit_keeps_ordinary_validation(monkeypatch):
+def test_supervised_fits_of_plain_arrays_skip_redundant_validation(monkeypatch):
+    X, y = np.arange(4 * _ROWS, dtype=np.float32).reshape(_ROWS, 4), np.arange(_ROWS) % 2
+    calls = _observe_validation(monkeypatch)
+    models = [estimator(n_neighbors=1).fit(X, y) for estimator in (KNeighborsClassifier, KNeighborsRegressor)]
+    assert [options for _, options in calls] == [{"skip_check_array": True, "reset": True}] * 2
+    for model in models:
+        np.testing.assert_array_equal(model.predict(X), y)
+
+
+def test_explicit_cpu_fits_take_the_same_shortcut(monkeypatch):
     X = np.arange(64, dtype=np.float32).reshape(16, 4)
     calls = _observe_validation(monkeypatch)
     with tuning_context(force_backend="cpu"):
         model = NearestNeighbors(n_neighbors=1).fit(X)
     assert model.execution_policy_ == "fixed"
-    assert len(calls) == 1 and not calls[0][1].get("skip_check_array", False)
+    assert len(calls) == 1 and calls[0][1] == {"skip_check_array": True, "reset": True}
+
+
+@pytest.mark.parametrize("estimator, method", [
+    (KNeighborsClassifier, "predict"), (KNeighborsClassifier, "predict_proba"), (KNeighborsRegressor, "predict"),
+    (NearestNeighbors, "kneighbors"),
+])
+def test_a_rejected_query_is_released(estimator, method):
+    """The traceback of an error refers to the query, so no frame in it may refer to the error."""
+    X = np.random.default_rng(0).normal(size=(200, 4))
+    model, query = estimator().fit(X, X[:, 0] > 0), X[:50].copy()
+    query[3, 1] = 1e300  # beyond float32
+    released = weakref.ref(query)
+    gc.disable()
+    try:
+        with contextlib.suppress(UnsupportedInputError):
+            getattr(model, method)(query)
+            pytest.fail("the query was accepted")
+        del query
+        assert released() is None
+    finally:
+        gc.enable()

@@ -7,8 +7,8 @@ because the 0.2.x experimental MLX boundary will expose it.
 
 from __future__ import annotations
 
-from .arrays import INDEX_DTYPE, NUMPY_FLOAT, as_float32, sync, to_mlx, to_numpy
-from .base import BackendMixin, mlx_guard, problem_work
+from .arrays import INDEX_DTYPE, NUMPY_FLOAT, as_float32, sync, to_numpy
+from .base import BackendMixin, mlx_guard
 from .config import (
     Config,
     Tuning,
@@ -28,7 +28,7 @@ from .diagnostics import (
     get_last_backend_event,
     record_event,
 )
-from .rng import derive_seed, mlx_key, numpy_generator, resolve_seed
+from .rng import resolve_seed
 
 __all__ = [
     "INDEX_DTYPE",
@@ -41,7 +41,6 @@ __all__ = [
     "as_float32",
     "clear_backend_diagnostics",
     "config_context",
-    "derive_seed",
     "device_info",
     "diagnostics_summary",
     "get_backend_diagnostics",
@@ -50,16 +49,12 @@ __all__ = [
     "get_tuning",
     "gpu_available",
     "mlx_guard",
-    "mlx_key",
-    "numpy_generator",
-    "problem_work",
     "record_event",
     "reset_config",
     "resolve_device",
     "resolve_seed",
     "set_config",
     "sync",
-    "to_mlx",
     "to_numpy",
     "tuning_context",
     "use_device",

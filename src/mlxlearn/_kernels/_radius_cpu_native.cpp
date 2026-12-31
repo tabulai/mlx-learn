@@ -35,7 +35,7 @@ void group_by_row(const PairCall& call, const Index* rows, const Index* cols,
     const std::int64_t chunk = std::max<std::int64_t>(1 << 16, (k + 4 * threads - 1) / (4 * threads));
     const std::size_t n_chunks = k ? std::size_t((k + chunk - 1) / chunk) : 0;
     if (call.presorted) {
-        parallel_for(n_chunks, threads, double(k) * 1.5, [&](std::size_t c) {
+        parallel_for(n_chunks, threads, double(k) * .6, [&](std::size_t c) {
             const std::int64_t i0 = std::int64_t(c) * chunk, i1 = std::min(k, i0 + chunk);
             std::int64_t previous = i0 ? std::int64_t(rows[i0 - 1]) : 0;
             for (std::int64_t i = i0; i < i1; ++i) {
@@ -304,7 +304,7 @@ std::unique_ptr<Result> brute_impl(const BruteCall& call) {
         }
         if (!count_only && by_distance)
             sort_row(merged.cols.data() + begin, merged.d2.data() + begin, std::size_t(count), true,
-                     thr.R2, scratch);
+                     thr.R2, std::size_t(n), scratch);
         result->row_off[row] = std::int64_t(begin);
         result->row_cnt[row] = count;
     }
@@ -405,7 +405,7 @@ void fill_mean(const Result& result, const double* targets, bool weighted, doubl
     const auto bounds = row_blocks(result, threads);
     const double R2 = result.R2;
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    parallel_for(bounds.size() - 1, threads, double(result.nnz) * 3.0 + double(result.n_query),
+    parallel_for(bounds.size() - 1, threads, double(result.nnz) * 1.5 + double(result.n_query),
                  [&](std::size_t block) {
                      for (std::int64_t r = bounds[block]; r < bounds[block + 1]; ++r) {
                          const RowView row = row_view(result, r);
@@ -439,24 +439,6 @@ void fill_mean(const Result& result, const double* targets, bool weighted, doubl
 // ---------------------------------------------------------------------------
 // dispatch helpers
 // ---------------------------------------------------------------------------
-
-template <template <int> class Op, class... Args>
-auto dispatch_dimension(Py_ssize_t d, Args&&... args) {
-    switch (d) {
-        case 1: return Op<1>::run(std::forward<Args>(args)...);
-        case 2: return Op<2>::run(std::forward<Args>(args)...);
-        case 3: return Op<3>::run(std::forward<Args>(args)...);
-        case 4: return Op<4>::run(std::forward<Args>(args)...);
-        case 5: return Op<5>::run(std::forward<Args>(args)...);
-        case 6: return Op<6>::run(std::forward<Args>(args)...);
-        case 7: return Op<7>::run(std::forward<Args>(args)...);
-        case 8: return Op<8>::run(std::forward<Args>(args)...);
-        case 10: return Op<10>::run(std::forward<Args>(args)...);
-        case 12: return Op<12>::run(std::forward<Args>(args)...);
-        case 16: return Op<16>::run(std::forward<Args>(args)...);
-        default: return Op<0>::run(std::forward<Args>(args)...);
-    }
-}
 
 template <int D>
 struct FinishOp {
@@ -493,12 +475,6 @@ bool check_points(const Buffer& train, const Buffer& queries) {
         return false;
     }
     return true;
-}
-
-Result* get_result(PyObject* object) {
-    Result* result = unwrap_result(object);
-    if (!result) return nullptr;
-    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -665,15 +641,30 @@ PyObject* py_integer_gram(PyObject*, PyObject* args) {
                 Py_ssize_t col = 0;
 #if defined(__aarch64__)
                 const auto norm = vdupq_n_f32(qn[row]);
-                for (; col + 4 <= n; col += 4) {
-                    const auto sums = vaddq_f32(norm, vld1q_f32(xn + col));
-                    const auto s = vsubq_f32(sums, vmulq_n_f32(vld1q_f32(dot + col), 2.0f));
-                    if (!vmaxvq_u32(vcleq_f32(s, vdupq_n_f32(cut)))) continue;
-                    float values[4];
-                    vst1q_f32(values, s);
-                    for (int j = 0; j < 4; ++j)
-                        if (values[j] >= 0 && values[j] <= cut && col + j != self)
-                            sink.add(std::int32_t(col + j), values[j]);
+                // Distances are never negative, so their bits order like
+                // unsigned integers (and a negative value would be rejected).
+                const auto limit = vreinterpretq_u32_f32(vdupq_n_f32(cut));
+                static const std::uint32_t weights[4] = {1, 2, 4, 8};
+                const auto weight = vld1q_u32(weights);
+                float values[64];
+                uint32x4_t inside[16];
+                for (; col + 64 <= n; col += 64) {
+                    auto any = vdupq_n_u32(0);
+                    for (int j = 0; j < 16; ++j) {
+                        const auto sums = vaddq_f32(norm, vld1q_f32(xn + col + 4 * j));
+                        const auto s = vsubq_f32(sums, vmulq_n_f32(vld1q_f32(dot + col + 4 * j), 2.0f));
+                        vst1q_f32(values + 4 * j, s);
+                        inside[j] = vcleq_u32(vreinterpretq_u32_f32(s), limit);
+                        any = vorrq_u32(any, inside[j]);
+                    }
+                    if (!vmaxvq_u32(any)) continue;
+                    std::uint64_t hits = 0;
+                    for (int j = 0; j < 16; ++j)
+                        hits |= std::uint64_t(vaddvq_u32(vandq_u32(inside[j], weight))) << (4 * j);
+                    for (; hits; hits &= hits - 1) {
+                        const int j = __builtin_ctzll(hits);
+                        if (col + j != self) sink.add(std::int32_t(col + j), values[j]);
+                    }
                 }
 #endif
                 for (; col < n; ++col) {
@@ -724,7 +715,7 @@ PyObject* py_brute_query(PyObject*, PyObject* args) {
 PyObject* py_result_sizes(PyObject*, PyObject* args) {
     PyObject* object;
     if (!PyArg_ParseTuple(args, "O:result_sizes", &object)) return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     return Py_BuildValue("(nL)", result->n_query, static_cast<long long>(result->nnz));
 }
@@ -732,7 +723,7 @@ PyObject* py_result_sizes(PyObject*, PyObject* args) {
 PyObject* py_result_info(PyObject*, PyObject* args) {
     PyObject* object;
     if (!PyArg_ParseTuple(args, "O:result_info", &object)) return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     return Py_BuildValue("(nnLid)", result->n_query, result->n_train,
                          static_cast<long long>(result->nnz), result->mode, result->R2);
@@ -742,7 +733,7 @@ PyObject* py_result_info(PyObject*, PyObject* args) {
 PyObject* py_result_memory(PyObject*, PyObject* args) {
     PyObject* object;
     if (!PyArg_ParseTuple(args, "O:result_memory", &object)) return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     std::size_t bytes = sizeof(Result) + result->tasks.capacity() * sizeof(TaskOut);
     for (const TaskOut& out : result->tasks)
@@ -755,7 +746,7 @@ PyObject* py_result_memory(PyObject*, PyObject* args) {
 PyObject* py_result_counts(PyObject*, PyObject* args) {
     PyObject *object, *counts_object;
     if (!PyArg_ParseTuple(args, "OO:result_counts", &object, &counts_object)) return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     Buffer counts;
     if (!get_buffer(counts_object, counts, true, "counts", DType::i64, 1)) return nullptr;
@@ -773,7 +764,7 @@ PyObject* py_result_fill_csr(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OOOO|n:result_fill_csr", &object, &indptr_object, &indices_object,
                           &distances_object, &threads))
         return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     if (result->mode & COUNT_ONLY) {
         PyErr_SetString(PyExc_ValueError, "a count-only result has no columns");
@@ -821,7 +812,7 @@ PyObject* py_result_fill_votes(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OOnpOO|n:result_fill_votes", &object, &codes_object, &n_classes,
                           &weighted, &votes_object, &counts_object, &threads))
         return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     Buffer codes, votes, counts;
     if (!get_index_buffer(codes_object, codes, false, "codes") ||
@@ -863,6 +854,55 @@ PyObject* py_result_fill_votes(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// out[i] = values[indptr[i]:indptr[i + 1]] for an object array `out`.
+PyObject* py_row_views(PyObject*, PyObject* args) {
+    PyObject *values, *indptr_object, *out_object;
+    if (!PyArg_ParseTuple(args, "OOO:row_views", &values, &indptr_object, &out_object)) return nullptr;
+    Buffer indptr, out;
+    if (!get_buffer(indptr_object, indptr, false, "indptr", DType::i64, 1)) return nullptr;
+    if (PyObject_GetBuffer(out_object, &out.view, PyBUF_FORMAT | PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE) < 0)
+        return nullptr;
+    out.acquired = true;
+    const Py_ssize_t size = PySequence_Size(values), rows = out.view.len / Py_ssize_t(sizeof(PyObject*));
+    if (size < 0) return nullptr;
+    if (!out.view.format || std::strcmp(out.view.format, "O") != 0 || out.view.ndim != 1 ||
+        indptr.count() != rows + 1) {
+        PyErr_SetString(PyExc_ValueError, "out must be a 1-d object array with one entry per CSR row");
+        return nullptr;
+    }
+    const std::int64_t* bounds = indptr.data<const std::int64_t>();
+    PyObject** slots = static_cast<PyObject**>(out.view.buf);
+    for (Py_ssize_t i = 0; i < rows; ++i) {
+        if (bounds[i] < 0 || bounds[i + 1] < bounds[i] || bounds[i + 1] > size) {
+            PyErr_SetString(PyExc_ValueError, "indptr must be non-decreasing and inside values");
+            return nullptr;
+        }
+        PyObject* row = PySequence_GetSlice(values, Py_ssize_t(bounds[i]), Py_ssize_t(bounds[i + 1]));
+        if (!row) return nullptr;
+        Py_XSETREF(slots[i], row);
+    }
+    Py_RETURN_NONE;
+}
+
+// True when some row has neighbors but no exact match, so that its weights are
+// inverse distances instead of a zero-distance indicator.
+PyObject* py_result_inverse_weighted(PyObject*, PyObject* args) {
+    PyObject* object;
+    if (!PyArg_ParseTuple(args, "O:result_inverse_weighted", &object)) return nullptr;
+    Result* result = unwrap_result(object);
+    if (!result) return nullptr;
+    if ((result->mode & COUNT_ONLY) || !(result->mode & NEED_DISTANCE)) {
+        PyErr_SetString(PyExc_ValueError, "the result holds no distances");
+        return nullptr;
+    }
+    for (std::int64_t r = 0; r < result->n_query; ++r) {
+        const RowView row = row_view(*result, r);
+        if (row.count && std::none_of(row.d2, row.d2 + row.count, [](double value) { return value == 0.0; }))
+            Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
 PyObject* py_result_fill_mean(PyObject*, PyObject* args) {
     PyObject *object, *targets_object, *pred_object, *counts_object;
     Py_ssize_t threads = 1;
@@ -870,7 +910,7 @@ PyObject* py_result_fill_mean(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OOpOO|n:result_fill_mean", &object, &targets_object, &weighted,
                           &pred_object, &counts_object, &threads))
         return nullptr;
-    Result* result = get_result(object);
+    Result* result = unwrap_result(object);
     if (!result) return nullptr;
     Buffer targets, pred, counts;
     if (!get_buffer(targets_object, targets, false, "targets", DType::f64, 1) ||
@@ -1049,9 +1089,6 @@ PyMethodDef methods[] = {
      "tree_export(tree, perm_i32[n], points_f32[n*d], lo_f32[nodes*d], hi_f32[nodes*d]) -> None"},
     {"tree_query", py_tree_query, METH_VARARGS,
      "tree_query(tree, queries_f32, thresholds, q_offset, exclude_self, mode, threads) -> result"},
-    {"tree_fill", py_tree_fill, METH_VARARGS,
-     "tree_fill(tree, queries_f32, thresholds, q_offset, exclude_self, mode, threads, indptr, "
-     "indices, distances_or_none) -> None (two-pass fill into a counted CSR)"},
     {"tree_pilot", py_tree_pilot, METH_VARARGS,
      "tree_pilot(tree, queries_f32, R2, visit_cap, out_i64[s, 3][, threads]) -> None"},
     {"brute_query", py_brute_query, METH_VARARGS,
@@ -1068,6 +1105,9 @@ PyMethodDef methods[] = {
      "result_fill_csr(result, indptr_i64, indices_i64, distances_or_none[, threads]) -> None"},
     {"result_fill_votes", py_result_fill_votes, METH_VARARGS,
      "result_fill_votes(result, codes, n_classes, weighted, votes_f64, counts_i64[, threads]) -> None"},
+    {"row_views", py_row_views, METH_VARARGS, "Fill an object array with one view per CSR row."},
+    {"result_inverse_weighted", py_result_inverse_weighted, METH_VARARGS,
+     "True when some non-empty row has no zero distance."},
     {"result_fill_mean", py_result_fill_mean, METH_VARARGS,
      "result_fill_mean(result, targets_f64, weighted, pred_f64, counts_i64[, threads]) -> None"},
     {"canonical_distances", py_canonical_distances, METH_VARARGS,
@@ -1094,12 +1134,12 @@ PyModuleDef module = {PyModuleDef_HEAD_INIT,
 PyMODINIT_FUNC PyInit__radius_cpu_native() {
     PyObject* result = PyModule_Create(&mlx_radius::module);
     if (!result) return nullptr;
-    if (PyModule_AddStringConstant(result, "BUILD_VERSION", "1") < 0 ||
+    // INTERFACE is the version that the load_extension call in Python expects.
+    if (PyModule_AddIntConstant(result, "INTERFACE", 2) < 0 ||
         PyModule_AddIntConstant(result, "NEED_DISTANCE", mlx_radius::NEED_DISTANCE) < 0 ||
         PyModule_AddIntConstant(result, "SORT", mlx_radius::SORT) < 0 ||
         PyModule_AddIntConstant(result, "INTEGER_EXACT", mlx_radius::INTEGER_EXACT) < 0 ||
         PyModule_AddIntConstant(result, "COUNT_ONLY", mlx_radius::COUNT_ONLY) < 0 ||
-        PyModule_AddIntConstant(result, "TWO_PASS", mlx_radius::TWO_PASS) < 0 ||
         PyModule_AddIntConstant(result, "FAIL_TEST", mlx_radius::FAIL_TEST) < 0) {
         Py_DECREF(result);
         return nullptr;

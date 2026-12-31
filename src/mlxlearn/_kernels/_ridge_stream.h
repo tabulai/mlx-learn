@@ -40,8 +40,7 @@ void stream_block(void* context, size_t part) {
             }
             dest[d+k] = root;
         }
-        cblas_dsyrk(CblasRowMajor,CblasLower,CblasTrans,int(job.width),int(rows),1.,
-                    panel,int(stride),first==begin ? 0. : 1.,gram,int(job.width));
+        gram_product(CblasRowMajor,int(job.width),int(rows),panel,int(stride),first!=begin,gram,int(job.width));
     }
 }
 

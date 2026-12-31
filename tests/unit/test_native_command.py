@@ -35,6 +35,34 @@ def cpu():
         yield
 
 
+def test_extension_of_another_interface_counts_as_missing(monkeypatch, tmp_path):
+    """Its command loop would leave buffers of the generated kernels unbound."""
+    import mlxlearn_device._native as device_native
+
+    stale = tmp_path / "stale.py"
+    stale.write_text("def run(*args):\n    raise AssertionError('must not be called')\n")
+    load = importlib.util.spec_from_file_location
+
+    def copy_of(module):
+        spec = load(f"{module.__name__}_copy", module.__file__)
+        copy = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, copy)
+        spec.loader.exec_module(copy)
+        return copy
+
+    name = "mlxlearn._solvers._metal_loop"
+    monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    assert copy_of(native_command)._metal_loop is None
+    monkeypatch.setitem(sys.modules, name, SimpleNamespace(INTERFACE=native_command.LOOP_INTERFACE))
+    assert copy_of(native_command)._metal_loop is not None
+
+    monkeypatch.setattr(
+        importlib.util, "spec_from_file_location",
+        lambda name, path, **kwargs: load(name, stale if name == "_metal_loop" else path, **kwargs),
+    )
+    assert copy_of(device_native).metal_loop is None
+
+
 def _inputs(n=5, d=513):
     X = mx.ones((n, d), dtype=mx.float32)
     y = mx.array(np.arange(n) % 2, dtype=mx.float32)
@@ -78,8 +106,8 @@ def _run(X, y, parts, *, config=None, fun=None, weights=None, fit_intercept=True
 
 
 def test_native_source_specializes_weighted_progress():
-    unweighted = native_command._source(8, 512, 513, 10, 8, 1, 2, 16, 1, False)
-    weighted = native_command._source(8, 512, 513, 10, 8, 1, 2, 16, 1, True)
+    unweighted = native_command._source(512, 513, 10, 8, 2, 16, 1, False)
+    weighted = native_command._source(512, 513, 10, 8, 2, 16, 1, True)
     assert "#define WEIGHTED 0\n" in unweighted
     assert "#define WEIGHTED 1\n" in weighted
     assert "((WEIGHTED || D>=2048) ? 0.025f : 1.0f)" in weighted

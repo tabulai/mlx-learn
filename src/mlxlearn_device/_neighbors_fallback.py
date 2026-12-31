@@ -32,6 +32,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
 from ._neighbors_fused import _HEADER
 from ._neighbors_precision import PRECISION_HEADER
 
@@ -225,7 +226,7 @@ def _header():
 
 @lru_cache(maxsize=1)
 def _scan_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_uncertified_chunk_scan",
         input_names=["train", "queries", "candidate_distances", "candidate_indices",
                      "positions", "shape"],
@@ -236,7 +237,7 @@ def _scan_kernel():
 
 @lru_cache(maxsize=1)
 def _merge_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_uncertified_chunk_merge",
         input_names=["partial_distances", "partial_indices", "candidate_distances",
                      "candidate_indices", "certified", "positions", "train", "queries", "shape"],

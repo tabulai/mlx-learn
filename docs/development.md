@@ -14,7 +14,7 @@ src/mlxlearn/
 ├── _common/     configuration, device, arrays, validation, RNG, diagnostics, dispatch
 ├── _kernels/    MLX array operations; knows nothing about estimators
 ├── _solvers/    typed config in, typed state out; never sees an estimator or scikit-learn
-├── neighbors/ linear_model/ svm/   Layer 1 estimators
+├── cluster/ decomposition/ ensemble/ linear_model/ neighbors/ svm/ tree/   Layer 1 estimators
 └── patching/    Layer 2 — the only package allowed near scikit-learn's namespace
 tests/  benchmarks/  docs/  tools/  phase0/
 ```

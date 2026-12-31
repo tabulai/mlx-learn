@@ -66,6 +66,11 @@ def load_baseline(directory):
             source = archive.read(path)
             if hashlib.sha256(source).hexdigest() != manifest["files"][path]:
                 raise ValueError(f"Baseline source hash mismatch: {path}")
+            # The archived estimator must import the archived kernels and solver.
+            for module in ("_kernels.kernels", "_solvers.smo"):
+                package, _, stem = module.rpartition(".")
+                source = source.replace(f"from ..{module} import".encode(),
+                                        f"from ..{package}._svc_baseline_{stem} import".encode())
             file = Path(directory) / Path(path).name
             file.write_bytes(source)
             spec = importlib.util.spec_from_file_location(name, file)
@@ -73,14 +78,7 @@ def load_baseline(directory):
             sys.modules[name] = module
             spec.loader.exec_module(module)
             modules.append(module)
-    kernels, smo, estimator = modules
-    for name in (
-        "KernelSpec", "resolve_gamma", "kernel_diagonal", "kernel_matrix",
-        "build_kernel_rows", "kernel_combine",
-    ):
-        setattr(estimator, name, getattr(kernels, name))
-    estimator.solve_c_svc = smo.solve_c_svc
-    estimator.SMOConfig = smo.SMOConfig
+    _, smo, estimator = modules
     return estimator.SVC, smo
 
 

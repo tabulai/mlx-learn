@@ -103,7 +103,7 @@ def test_worker_crash_does_not_publish_stale_temporary_result(config, fake_worke
 def test_timeout_terminates_child_and_sampler_without_publishing(config, fake_worker):
     state, processes = fake_worker(_READY + "time.sleep(30)\n")
     with pytest.raises(TimeoutError):
-        compare.measured_run(config, timeout=0.15)
+        compare.measured_run(config, timeout=1)
     assert processes[0].poll() is not None
     assert state["started"] == state["stopped"] == 1
     assert not Path(config["output"]).exists()

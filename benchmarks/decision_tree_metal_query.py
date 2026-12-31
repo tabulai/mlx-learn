@@ -58,7 +58,7 @@ def measure(case_name, modules, rounds, batches):
     with config_context(device="cpu"):
         model = DecisionTreeClassifier(max_depth=CASES[case_name].depth, random_state=42).fit(X, y)
     expected = model.predict(query)
-    plans = {name: mod.prepare(model.tree_._packed, model._node_labels, X.shape[1])
+    plans = {name: mod.prepare(model.tree_._packed, model._node_labels[1], X.shape[1])
              for name, mod in modules.items()}
     samples = {name: [] for name in modules}
     dtype = model.classes_.dtype

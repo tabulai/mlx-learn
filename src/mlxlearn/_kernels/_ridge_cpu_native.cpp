@@ -6,29 +6,36 @@
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 #include "_coordinate_gram.h"
+#include "_gram_product.h"
 
-#ifdef MLXLEARN_LINKED_RIDGE_METAL
-PyMODINIT_FUNC PyInit__ridge_metal_native();
-#endif
+PyMODINIT_FUNC PyInit__ridge_metal_native();  // in _ridge_metal_native.mm
 
 namespace {
+// NumPy's longdouble ("g") is the same binary64 on Apple silicon.
+bool binary64(const Py_buffer& v) {
+    return v.format && v.itemsize == 8 && (!std::strcmp(v.format, "d") || !std::strcmp(v.format, "g"));
+}
+
 struct Buffer {
     Py_buffer v{};
     ~Buffer() { if (v.obj) PyBuffer_Release(&v); }
-    bool get(PyObject* object, int ndim, Py_ssize_t count = -1) {
-        if (PyObject_GetBuffer(object, &v, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) return false;
-        const bool f64 = v.format && std::strcmp(v.format, "d") == 0 && v.itemsize == 8;
+    bool get(PyObject* object, int ndim, Py_ssize_t count = -1, bool either_order = false) {
+        const int order = either_order ? PyBUF_ANY_CONTIGUOUS : PyBUF_C_CONTIGUOUS;
+        if (PyObject_GetBuffer(object, &v, order | PyBUF_FORMAT) < 0) return false;
+        const bool f64 = binary64(v);
         const bool f32 = v.format && std::strcmp(v.format, "f") == 0 && v.itemsize == 4;
         if ((!f64 && !(ndim == 2 && f32)) || v.ndim != ndim || !v.shape ||
-            !PyBuffer_IsContiguous(&v, 'C') || !v.buf || v.len <= 0 ||
+            !PyBuffer_IsContiguous(&v, either_order ? 'A' : 'C') || !v.buf || v.len <= 0 ||
             reinterpret_cast<uintptr_t>(v.buf) % v.itemsize || v.shape[0] <= 0 ||
             (ndim == 2 && (v.shape[1] <= 0 || v.shape[0] > PY_SSIZE_T_MAX / v.shape[1])) ||
             v.len / v.itemsize != (ndim == 2 ? v.shape[0]*v.shape[1] : v.shape[0]) ||
@@ -42,12 +49,29 @@ struct Buffer {
     const double* doubles() const { return static_cast<const double*>(v.buf); }
 };
 
+// Copy a list of feature numbers, all of which must exist.
+bool read_features(PyObject* object, size_t limit, std::vector<int64_t>& out) {
+    Py_buffer v;
+    if (PyObject_GetBuffer(object, &v, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) return false;
+    bool valid = v.ndim == 1 && v.shape[0] > 0 && v.itemsize == 8 && v.format
+        && (!std::strcmp(v.format, "l") || !std::strcmp(v.format, "q"));
+    if (valid) {
+        out.resize(size_t(v.shape[0]));
+        std::memcpy(out.data(), v.buf, size_t(v.len));
+        for (const int64_t j : out) valid &= j >= 0 && size_t(j) < limit;
+    }
+    PyBuffer_Release(&v);
+    if (!valid) PyErr_SetString(PyExc_ValueError, "Invalid feature numbers");
+    return valid;
+}
+
 struct Job {
     const void* x;
     const double *y, *coef, *xoff, *weight;
     double yoff;
     size_t n, d, parts;
     double* partial;
+    bool columns;    // column-major
 };
 
 inline float64x2_t load2(const double* src) { return vld1q_f64(src); }
@@ -129,6 +153,40 @@ inline void reduce_rows(const Job& job, size_t first, double* sum) {
     }
 }
 
+// A column-major design is read in blocks of rows whose residuals fit the L1 cache.
+constexpr size_t kBlockRows = 1024;
+
+template <typename T, Product Op, bool Center>
+void reduce_columns(const Job& job, size_t first, size_t count, double* sum) {
+#pragma clang fp reassociate(on) contract(fast)
+    double scales[kBlockRows];
+    const T* x = static_cast<const T*>(job.x) + first;
+    if constexpr (Op == Product::Sum) {
+        for (size_t i=0; i<count; ++i) scales[i] = job.weight ? job.weight[first+i] : 1.;
+    } else {
+        double energy = 0.;
+        for (size_t i=0; i<count; ++i) scales[i] = job.y ? job.y[first+i]-job.yoff : 0.;
+        for (size_t j=0; j<job.d; ++j) if (job.coef[j] != 0.) {
+            const T* column = x + j*job.n;
+            const double coef = job.coef[j], offset = Center ? job.xoff[j] : 0.;
+            for (size_t i=0; i<count; ++i) scales[i] -= coef*(double(column[i])-offset);
+        }
+        for (size_t i=0; i<count; ++i) {
+            const double residual = scales[i];
+            if (job.weight) scales[i] *= job.weight[first+i];
+            energy += scales[i]*residual;
+        }
+        if constexpr (with_energy<Op>) sum[job.d] += energy;
+    }
+    for (size_t j=0; j<job.d; ++j) {
+        const T* column = x + j*job.n;
+        const double offset = Center ? job.xoff[j] : 0.;
+        double total = 0.;
+        for (size_t i=0; i<count; ++i) total += scales[i]*(double(column[i])-offset);
+        sum[j] += total;
+    }
+}
+
 template <typename T, Product Op, bool Center>
 void accumulate(void* context, size_t part) {
     const auto& job = *static_cast<const Job*>(context);
@@ -136,6 +194,11 @@ void accumulate(void* context, size_t part) {
     const size_t end = row + job.n/job.parts + (part < job.n%job.parts);
     double* sum = job.partial;
     if constexpr (Op != Product::Forward) sum += part*(job.d+with_energy<Op>);
+    if constexpr (Op != Product::Forward && Op != Product::StockStatistics) if (job.columns) {
+        for (; row<end; row+=kBlockRows)
+            reduce_columns<T,Op,Center>(job,row,std::min(kBlockRows,end-row),sum);
+        return;
+    }
     if (job.d >= 4096 || (sizeof(T)==4 && (Op==Product::Gradient || with_energy<Op>) && job.d>=512)) {
         for (; row+4<=end; row+=4) reduce_rows<T,Op,Center,4>(job,row,sum);
     }
@@ -166,7 +229,7 @@ PyObject* reduce(PyObject* args, Product op) {
         if (!PyArg_ParseTuple(args, "OOOO", &x, &b, &offset, &weight)) return nullptr;
     } else if (!PyArg_ParseTuple(args, "OO|O", &x, &weight, &offset)) return nullptr;
     Buffer xv, yv, bv, offv, wv;
-    if (!xv.get(x,2)) return nullptr;
+    if (!xv.get(x,2,-1,op != Product::Forward && op != Product::StockStatistics)) return nullptr;
     const Py_ssize_t n = xv.v.shape[0], d = xv.v.shape[1];
     if (!wv.optional(weight,n) || !yv.optional(y,n) || !offv.optional(offset,d) ||
         (op != Product::Sum && !bv.get(b,1,d))) return nullptr;
@@ -177,7 +240,7 @@ PyObject* reduce(PyObject* args, Product op) {
         const size_t width = size_t(d) + (op == Product::Statistics || op == Product::StockStatistics);
         std::vector<double> partial(op == Product::Forward ? size_t(n) : parts*width, 0.);
         Job job{xv.v.buf, yv.doubles(), bv.doubles(), offv.doubles(), wv.doubles(), yoff,
-                size_t(n),size_t(d),parts,partial.data()};
+                size_t(n),size_t(d),parts,partial.data(),!PyBuffer_IsContiguous(&xv.v,'C')};
         Py_BEGIN_ALLOW_THREADS
         if (xv.v.itemsize == 8) run<double>(job,op);
         else run<float>(job,op);
@@ -199,15 +262,17 @@ PyObject* forward(PyObject*, PyObject* args) { return reduce(args,Product::Forwa
 PyObject* column_sum(PyObject*, PyObject* args) { return reduce(args,Product::Sum); }
 
 // Construct centered row panels that fit in cache. A single SYRK on [X | Y]
-// forms both sufficient statistics. Workers read disjoint slices of X.
+// forms both sufficient statistics. Workers read disjoint slices of X, of
+// which they can Pick some features. Values are ``across`` apart in a row.
 struct Moments {
     const void* x;
     const double *y, *xoff, *yoff, *root;
-    size_t n, d, k, width, stride, parts, panel_rows;
+    const int64_t* features;
+    size_t n, d, k, width, stride, parts, panel_rows, down, across;
     double *grams, *panels;
 };
 
-template <typename T, bool Stock>
+template <typename T, bool Stock, bool Pick>
 void panel_moments(void* context, size_t part) {
     auto& job = *static_cast<Moments*>(context);
     size_t begin = (job.n/job.parts)*part + std::min(part,job.n%job.parts);
@@ -217,10 +282,13 @@ void panel_moments(void* context, size_t part) {
     for (size_t first=begin; first<end; first+=job.panel_rows) {
         size_t rows = std::min(job.panel_rows, end-first);
         for (size_t i=0; i<rows; ++i) {
-            const auto* src = static_cast<const T*>(job.x) + (first+i)*job.d;
+            const auto* src = static_cast<const T*>(job.x) + (first+i)*job.down;
             double* row = panel + i*job.stride;
             double scale = job.root ? job.root[first+i] : 1.;
             size_t j=0;
+            if constexpr (Pick) for (; j<job.d; ++j) {
+                row[j] = (double(src[size_t(job.features[j])*job.across])-(job.xoff ? job.xoff[j] : 0.))*scale;
+            }
             for (; j+1<job.d; j+=2) {
                 auto x = load2(src+j);
                 if (job.xoff) x = vsubq_f64(x,vld1q_f64(job.xoff+j));
@@ -237,19 +305,23 @@ void panel_moments(void* context, size_t part) {
                 row[job.d+j] = (Stock ? T(centered) : centered)*scale;
             }
         }
-        cblas_dsyrk(CblasRowMajor, CblasLower, CblasTrans, int(job.width), int(rows), 1.,
-                    panel, int(job.stride), first==begin ? 0. : 1., gram, int(job.width));
+        gram_product(CblasRowMajor, int(job.width), int(rows), panel, int(job.stride), first!=begin,
+                     gram, int(job.width));
     }
 }
 
 template <bool Stock = false, size_t MaxFeatures = Stock ? 512 : 256>
 PyObject* moments(PyObject*, PyObject* args) {
-    PyObject *x, *y, *xoff, *yoff, *root;
-    if (!PyArg_ParseTuple(args, "OOOOO", &x,&y,&xoff,&yoff,&root)) return nullptr;
+    PyObject *x, *y, *xoff, *yoff, *root, *picked = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOOO|O", &x,&y,&xoff,&yoff,&root,&picked)) return nullptr;
     Buffer xv,yv,ox,oy,rv;
-    if (!xv.get(x,2) || !yv.get(y,2)) return nullptr;
-    const size_t n=xv.v.shape[0], d=xv.v.shape[1], k=yv.v.shape[1];
-    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>MaxFeatures || k>8 || (Stock && root!=Py_None)) {
+    if (!xv.get(x,2,-1,picked) || !yv.get(y,2)) return nullptr;
+    const size_t n=xv.v.shape[0], columns=xv.v.shape[1], k=yv.v.shape[1];
+    std::vector<int64_t> chosen;
+    if (picked && !read_features(picked,columns,chosen)) return nullptr;
+    const size_t d = picked ? chosen.size() : columns;
+    const bool by_column = !PyBuffer_IsContiguous(&xv.v,'C');
+    if (size_t(yv.v.shape[0])!=n || yv.v.itemsize!=8 || d>MaxFeatures || k>8 || (Stock && (root!=Py_None || picked))) {
         PyErr_SetString(PyExc_ValueError,"Unexpected dimensions or dtype for Ridge moments");
         return nullptr;
     }
@@ -259,10 +331,11 @@ PyObject* moments(PyObject*, PyObject* args) {
     const size_t parts=std::min({size_t(12), n, size_t(1+(n*d-1)/32768)});
     try {
         std::vector<double> grams(parts*width*width), panels(parts*rows*stride);
-        Moments job{xv.v.buf,yv.doubles(),ox.doubles(),oy.doubles(),rv.doubles(),
-                    n,d,k,width,stride,parts,rows,grams.data(),panels.data()};
+        Moments job{xv.v.buf,yv.doubles(),ox.doubles(),oy.doubles(),rv.doubles(),chosen.data(),
+                    n,d,k,width,stride,parts,rows,by_column ? 1 : columns,by_column ? n : 1,grams.data(),panels.data()};
         Py_BEGIN_ALLOW_THREADS
-        auto worker = xv.v.itemsize==8 ? panel_moments<double,Stock> : panel_moments<float,Stock>;
+        auto worker = xv.v.itemsize==8 ? (picked ? panel_moments<double,Stock,true> : panel_moments<double,Stock,false>)
+                                       : (picked ? panel_moments<float,Stock,true> : panel_moments<float,Stock,false>);
         dispatch_apply_f(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), &job,worker);
         for (size_t i=0; i<width; ++i) {
             for (size_t j=0; j<=i; ++j) {
@@ -304,7 +377,7 @@ bool finite_array(const void* ptr, size_t count) {
 }
 PyObject* all_finite(PyObject*, PyObject* object) {
     Buffer data;
-    if (!data.get(object,2)) return nullptr;
+    if (!data.get(object,2,-1,true)) return nullptr;
     bool ok;
     const size_t count=data.v.len/data.v.itemsize;
     Py_BEGIN_ALLOW_THREADS
@@ -346,6 +419,90 @@ PyObject* lattice(PyObject*, PyObject* args) {
         : on_lattice(static_cast<const float*>(data.v.buf),size,inverse_step,bound);
     Py_END_ALLOW_THREADS
     return PyBool_FromLong(exact);
+}
+
+// Copy a design to row order, converting float64 to float32 if the target holds that,
+// and report whether float32 results are finite. Large copies run near memory bandwidth
+// on several threads; from columns, a worker reads eight or 16 at a time and fills one
+// cache line per row.
+struct Copy {
+    const void* source;
+    void* target;
+    size_t n, d, step;
+    bool columns;
+    std::atomic<bool> finite;
+};
+template <typename S, typename T>
+void copy_part(void* context, size_t part) {
+    auto& job = *static_cast<Copy*>(context);
+    const S* source = static_cast<const S*>(job.source);
+    T* target = static_cast<T*>(job.target);
+    const size_t d = job.d, begin = part*job.step, end = std::min(job.n, begin+job.step);
+    const size_t block = job.columns ? 64 : 4096;
+    constexpr size_t lanes = 64/sizeof(S);
+    bool finite = true;
+    for (size_t first=begin; first<end; first+=block) {
+        const size_t last = std::min(end, first+block);
+        if (job.columns) {
+            size_t j=0;
+            for (; j+lanes<=d; j+=lanes)
+                for (size_t i=first; i<last; ++i)
+                    for (size_t q=0; q<lanes; ++q) target[i*d+j+q] = T(source[(j+q)*job.n+i]);
+            for (; j<d; ++j)
+                for (size_t i=first; i<last; ++i) target[i*d+j] = T(source[j*job.n+i]);
+        } else {
+            for (size_t i=first; i<last; ++i) target[i] = T(source[i]);
+        }
+        if constexpr (sizeof(T) == 4)
+            for (size_t k=first*d; k<last*d; ++k) finite &= std::isfinite(target[k]);
+    }
+    if (!finite) job.finite.store(false, std::memory_order_relaxed);
+}
+
+PyObject* copy_rows(PyObject*, PyObject* args) {
+    PyObject *x, *out;
+    int serial;
+    if (!PyArg_ParseTuple(args, "OOp", &x, &out, &serial)) return nullptr;
+    Py_buffer in{}, dest{};
+    if (PyObject_GetBuffer(x, &in, PyBUF_ANY_CONTIGUOUS | PyBUF_FORMAT) < 0) return nullptr;
+    if (PyObject_GetBuffer(out, &dest, PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE | PyBUF_FORMAT) < 0) {
+        PyBuffer_Release(&in);
+        return nullptr;
+    }
+    const auto binary32 = [](const Py_buffer& v) { return v.itemsize == 4 && !std::strcmp(v.format, "f"); };
+    const bool columns = !PyBuffer_IsContiguous(&in, 'C');
+    const size_t count = in.len/in.itemsize;
+    const bool valid = count > 0 && in.ndim == dest.ndim && std::equal(in.shape, in.shape+in.ndim, dest.shape)
+        && (!columns || in.ndim == 2)
+        && (binary32(dest) ? binary32(in) || binary64(in) : binary64(dest) && binary64(in))
+        && reinterpret_cast<uintptr_t>(in.buf) % in.itemsize == 0
+        && reinterpret_cast<uintptr_t>(dest.buf) % dest.itemsize == 0;
+    bool finite = true;
+    if (valid) {
+        const size_t n = columns ? in.shape[0] : count, d = columns ? in.shape[1] : 1;
+        // Below 50 us one thread is faster, and few threads reach the memory bandwidth.
+        const double ns = count*(columns ? .3 : .15);
+        const size_t threads = serial || ns < 50e3 ? 1 : std::max(4., 1+ns/60e3);
+        const size_t step = threads < 16 ? 1+(n-1)/threads : 32768/d;
+        Copy job{in.buf, dest.buf, n, d, std::max(size_t(8), step), columns, {true}};
+        const auto work = dest.itemsize == 8 ? copy_part<double,double>
+            : in.itemsize == 8 ? copy_part<double,float> : copy_part<float,float>;
+        const size_t parts = 1+(n-1)/job.step;
+        Py_BEGIN_ALLOW_THREADS
+        if (threads == 1)
+            for (size_t part=0; part<parts; ++part) work(&job, part);
+        else
+            dispatch_apply_f(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job, work);
+        Py_END_ALLOW_THREADS
+        finite = job.finite.load();
+    }
+    PyBuffer_Release(&dest);
+    PyBuffer_Release(&in);
+    if (!valid) {
+        PyErr_SetString(PyExc_ValueError, "Invalid format, extent or alignment for a row-major copy");
+        return nullptr;
+    }
+    return PyBool_FromLong(finite);
 }
 
 #include "_ridge_block.h"
@@ -452,18 +609,14 @@ PyObject* coordinate_syrk_collect(PyObject*, PyObject* args) {
     }
 }
 
-#ifdef MLXLEARN_LINKED_RIDGE_METAL
 PyObject* metal_runtime(PyObject*, PyObject*) { return PyInit__ridge_metal_native(); }
-#endif
 
 PyMethodDef methods[] = {
-#ifdef MLXLEARN_LINKED_RIDGE_METAL
     {"metal_runtime", metal_runtime, METH_NOARGS, "Expose the linked Metal fit functions."},
-#endif
     {"block_product", block_product, METH_VARARGS, "Batched original-precision Ridge products."},
     {"stream_moments", stream_moments, METH_VARARGS, "Fused Gram, cross products and column sums."},
     {"small_fit", small_fit, METH_VARARGS, "Fit a small unweighted Ridge system."},
-    {"all_finite", all_finite, METH_O, "Check a C-order floating-point design for finite values."},
+    {"all_finite", all_finite, METH_O, "Check a contiguous floating-point design for finite values."},
     {"forward", forward, METH_VARARGS, "Centered, scaled design times a vector."},
     {"column_sum", column_sum, METH_VARARGS, "Weighted column sums."},
     {"gradient", gradient, METH_VARARGS, "Centered weighted gradient in float64."},
@@ -476,9 +629,15 @@ PyMethodDef methods[] = {
     {"coordinate_syrk", coordinate_syrk, METH_VARARGS, "Float32 Gram with float64 centering."},
     {"coordinate_syrk_start", coordinate_syrk_start, METH_O, "Start parallel coordinate Gram panels."},
     {"coordinate_syrk_collect", coordinate_syrk_collect, METH_VARARGS, "Collect and center the Gram."},
+    {"copy_rows", copy_rows, METH_VARARGS, "Copy a design to row order, as float32 if the target is."},
     {"lattice", lattice, METH_VARARGS, "Check exact multiples of a fixed binary step."},
     {nullptr, nullptr, 0, nullptr}
 };
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_ridge_cpu_native", nullptr, -1, methods};
 }
-PyMODINIT_FUNC PyInit__ridge_cpu_native() { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit__ridge_cpu_native() {
+    PyObject* created = PyModule_Create(&module);
+    // The version that the load_extension call in Python expects.
+    if (created && PyModule_AddIntConstant(created, "INTERFACE", 2) < 0) Py_CLEAR(created);
+    return created;
+}

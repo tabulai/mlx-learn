@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 from mlxlearn._common.config import tuning_context
+from mlxlearn._common.preparation import prepare_float32
 from mlxlearn.exceptions import BackendExecutionError, UnsupportedInputError
 from mlxlearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
-from mlxlearn.neighbors._base import _prepare_neighbors_input
 
 _MIN_SIZE = 1 << 18
 _SHAPE = (_MIN_SIZE // 32, 32)
@@ -17,13 +17,13 @@ _SHAPE = (_MIN_SIZE // 32, 32)
 @pytest.mark.parametrize("size, checked", [(_MIN_SIZE - 1, False), (_MIN_SIZE, True)])
 def test_float32_finiteness_check_starts_at_size_boundary(size, checked):
     X = np.ones(size, dtype=np.float32)
-    prepared, finite = _prepare_neighbors_input(X)
+    prepared, finite = prepare_float32(X, scan=True)
     assert prepared is X
     assert finite is checked
 
 
 @pytest.mark.parametrize("kind", ["native", "non_native", "subclass"])
-def test_only_plain_native_float32_arrays_claim_checked_finiteness(kind):
+def test_only_plain_arrays_claim_checked_finiteness(kind):
     class ArraySubclass(np.ndarray):
         pass
 
@@ -32,9 +32,9 @@ def test_only_plain_native_float32_arrays_claim_checked_finiteness(kind):
         X = X.astype(X.dtype.newbyteorder("S"))
     elif kind == "subclass":
         X = X.view(ArraySubclass)
-    prepared, finite = _prepare_neighbors_input(X)
-    assert prepared is X
-    assert finite is (kind == "native")
+    prepared, finite = prepare_float32(X, scan=True)
+    assert prepared.dtype == np.float32 if kind == "non_native" else prepared is X
+    assert finite is (kind != "subclass")
 
 
 def test_finite_extremes_and_cancellation_do_not_require_arithmetic_reduction():
@@ -46,7 +46,7 @@ def test_finite_extremes_and_cancellation_do_not_require_arithmetic_reduction():
     before = X.view(np.uint32).copy()
     # Every element is finite even though summing same-sign blocks overflows.
     with np.errstate(over="raise", invalid="raise"):
-        prepared, finite = _prepare_neighbors_input(X)
+        prepared, finite = prepare_float32(X, scan=True)
     assert prepared is X and finite is True
     np.testing.assert_array_equal(X.view(np.uint32), before)
 
@@ -59,7 +59,7 @@ def test_nonfinite_tail_still_raises_validation_errors_at_fit_and_query(bad_valu
     X = np.ones(_SHAPE, dtype=np.float32)
     X.reshape(-1)[-len(bad_values) :] = bad_values
     with np.errstate(over="raise", invalid="raise"):
-        prepared, finite = _prepare_neighbors_input(X)
+        prepared, finite = prepare_float32(X, scan=True)
     assert prepared is X and finite is False
 
     with tuning_context(force_backend="cpu"):
@@ -80,8 +80,10 @@ def test_large_float32_layouts_are_checked_and_fit_keeps_owned_storage(layout):
     if layout == "readonly":
         X.setflags(write=False)
     expected = X.copy()
-    prepared, finite = _prepare_neighbors_input(X)
-    assert prepared is X and finite is True
+    prepared, finite = prepare_float32(X, scan=True)
+    assert (prepared is X) is (layout in ("c", "readonly")) and finite is True
+    assert prepared.flags.c_contiguous or prepared is X
+    np.testing.assert_array_equal(prepared, X)
 
     with tuning_context(force_backend="cpu"):
         model = NearestNeighbors(n_neighbors=1).fit(X)
@@ -94,7 +96,7 @@ def test_large_float32_layouts_are_checked_and_fit_keeps_owned_storage(layout):
 
     # Strides and read-only views must also expose invalid values to the check.
     source[-1, -2 if layout == "strided" else -1] = np.nan
-    prepared, finite = _prepare_neighbors_input(X)
+    prepared, finite = prepare_float32(X, scan=True)
     assert prepared is X and finite is False
     assert X.flags.writeable is (layout != "readonly")
 

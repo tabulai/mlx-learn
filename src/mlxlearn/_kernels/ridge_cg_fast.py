@@ -80,16 +80,17 @@ _PREPARE_HEADER = DOUBLE_NARROW_HEADER + """
 
 @cache
 def _prepare_kernel(dual):
-    import mlx.core as mx
+    from mlxlearn_device._mlx_release import metal_kernel
 
     # Primal: a lane owns a feature through a row panel; the same register
     # feeds the resident design, Jacobi diagonal, and right-hand side.
     primal_source = """
         const uint j = thread_position_in_grid.x, block = threadgroup_position_in_grid.y;
         if (j >= D) return;
+        const uint n = data_shape[0], blocks = threadgroups_per_grid.y;
         const uint lo = CENTER ? mean[2*j] : 0u, hi = CENTER ? mean[2*j+1] : 0u;
         float diag = 0, rhs = 0;
-        for (uint row = block*ROWS; row < min(uint(N), (block+1)*ROWS); ++row) {
+        for (uint row = block*ROWS; row < min(n, (block+1)*ROWS); ++row) {
             size_t offset = size_t(row)*D + j;
             float val = ridge_unpack<WIDE,CENTER>(data, offset, lo, hi);
             if (WEIGHTED) val *= weight[row];
@@ -98,12 +99,13 @@ def _prepare_kernel(dual):
             rhs = fma(val, target[row], rhs);
         }
         partial[size_t(block)*D+j] = diag;
-        partial[(size_t(BLOCKS)+block)*D+j] = rhs;
+        partial[(size_t(blocks)+block)*D+j] = rhs;
     """
     # Dual: transpose a 32-by-64 tile through padded shared memory. Each
     # observation has its squared norm reduced in its own SIMD group, so
     # preparing a fit never needs a row-major copy of the device design.
     dual_source = """
+        const uint n = data_shape[0];
         uint tid = thread_position_in_threadgroup.x, lane = tid % 32, simd = tid / 32;
         uint row0 = 32 * threadgroup_position_in_grid.y;
         uint col0 = 64 * threadgroup_position_in_grid.x;
@@ -114,7 +116,7 @@ def _prepare_kernel(dual):
             for (uint h = 0; h < 2; ++h) {
                 uint c = lane+h*32, col = col0+c;
                 float val = 0;
-                if (row < N && col < D) {
+                if (row < n && col < D) {
                     uint lo = CENTER ? mean[2*col] : 0u, hi = CENTER ? mean[2*col+1] : 0u;
                     val = ridge_unpack<WIDE,CENTER>(data, size_t(row)*D+col, lo, hi);
                     if (WEIGHTED) val *= weight[row];
@@ -123,16 +125,16 @@ def _prepare_kernel(dual):
                 norm = fma(val,val,norm);
             }
             norm = simd_sum(norm);
-            if (lane == 0 && row < N) partial[size_t(col0/64)*N+row] = norm;
+            if (lane == 0 && row < n) partial[size_t(col0/64)*n+row] = norm;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint row = row0+lane;
         for (uint j = simd; j < 64; j += 8) {
             uint col = col0+j;
-            if (col < D && row < N) design[size_t(col)*N+row] = tile[lane][j];
+            if (col < D && row < n) design[size_t(col)*n+row] = tile[lane][j];
         }
     """
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_pack_dual" if dual else "mlxlearn_ridge_pack_primal",
         input_names=["data", "mean", "weight", "target"],
         output_names=["design", "partial"],
@@ -164,7 +166,7 @@ def prepare_cg(X, y, x_offset, weight, dual):
     has_weight = weight is not None
     if not has_weight:
         weight = mx.array([1], dtype=mx.float32)
-    template = [("N", n), ("D", d), ("WIDE", wide), ("CENTER", x_offset is not None),
+    template = [("D", d), ("WIDE", wide), ("CENTER", x_offset is not None),
                 ("WEIGHTED", has_weight)]
     if dual:
         blocks = (d+63)//64
@@ -176,7 +178,7 @@ def prepare_cg(X, y, x_offset, weight, dual):
         # With no transforms, retain the original float32 Metal buffer. This
         # pass forms only the moments and has no design-sized output.
         store_design = wide or x_offset is not None or has_weight
-        template += [("ROWS", rows), ("BLOCKS", blocks), ("STORE", store_design)]
+        template += [("ROWS", rows), ("STORE", store_design)]
         grid, group = (((d+127)//128)*128, blocks, 1), (128, 1, 1)
         shapes = [(n,d) if store_design else (1,), (2,blocks,d)]
     design, partial = _prepare_kernel(dual)(

@@ -12,7 +12,7 @@ import numpy as np
 from .._common.arrays import INDEX_DTYPE
 from .radius_result import RadiusCSR
 
-__all__ = ["distance_weights", "mean_of_parts", "reduce_mean_csr", "reduce_votes_csr",
+__all__ = ["distance_weights", "inverse_weighted", "mean_of_parts", "reduce_mean_csr", "reduce_votes_csr",
            "votes_of_parts"]
 
 
@@ -92,3 +92,16 @@ def mean_of_parts(parts, targets: np.ndarray, *, weighted: bool) -> tuple[np.nda
         return pieces[0]
     return (np.concatenate([p[0] for p in pieces]),
             np.concatenate([p[1] for p in pieces]))
+
+
+def inverse_weighted(parts) -> bool:
+    """True when a query has neighbors but no exact match, so its weights are ``1/d``."""
+    for part in parts:
+        if not isinstance(part, RadiusCSR):
+            found = part.inverse_weighted()
+        else:
+            exact = np.bincount(part.row_ids()[part.distances == 0.0], minlength=part.n_query)
+            found = bool(np.any((part.lengths() > 0) & (exact == 0)))
+        if found:
+            return True
+    return False

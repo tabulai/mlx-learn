@@ -96,16 +96,7 @@ def _linked_margins(scores, cell, probes, child):
     return labels, margins
 
 
-def _scan(name):
-    """The scan to test, skipping the tiled one where this MLX release cannot build it."""
-    from mlxlearn._kernels.o_means import tiled_scan_available
-
-    if name == "tiled" and not tiled_scan_available():
-        pytest.skip("this MLX release cannot build the tiled scan")
-    return name
-
-
-def _device(metal, x, centers, cells, n_probe, *, child=None, precision="float32", scan="auto",
+def _device(metal, x, centers, cells, n_probe, *, child=None, precision="float32", scan="tiled",
             second=True):
     from mlxlearn._kernels.o_means import probe_cells, sorted_mirror, two_level_assign
 
@@ -164,7 +155,6 @@ SHAPES = [
 def test_scans_keep_the_second_score_of_every_probed_cell(metal, scan, precision, n, k, d, n_cells, n_probe):
     from mlxlearn._kernels.o_means import probe_cells, scalar_scan, sorted_mirror, tiled_scan
 
-    scan = _scan(scan)
     rng = np.random.default_rng(31 * n + k)
     x, centers = _mixture(rng, n, k, d)
     cells = _cells(metal, centers, n_cells)
@@ -206,7 +196,7 @@ def test_margin_matches_double_oracle_and_leaves_the_assignment_unchanged(
     x, centers = _mixture(rng, n, k, d)
     cells = _cells(metal, centers, n_cells)
     moved, child, children = _links(rng, centers)
-    options = {"child": child, "precision": precision, "scan": _scan(scan)}
+    options = {"child": child, "precision": precision, "scan": scan}
     plain = _device(metal, x, moved, cells, n_probe, second=False, **options)
     labels, best, evaluated, margins, probes = _device(metal, x, moved, cells, n_probe, **options)
     np.testing.assert_array_equal(labels, plain[0])
@@ -260,7 +250,7 @@ def test_linked_centroids_count_once_in_the_margin(metal, scan, child, expected_
     x = np.array([[0.1, 0], [0.9, 0], [2.2, 0], [2.9, 0]], np.float32)
     cells = _hand_cells(metal, [2, 2], [[0.5, 0], [50, 50]])
     labels, _, _, margins, probes = _device(metal, x, centers, cells, 1, child=np.array(child),
-                                           scan=_scan(scan))
+                                           scan=scan)
     np.testing.assert_array_equal(probes[:, 0], [0, 0, 0, 0])
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_allclose(margins, expected, rtol=0, atol=2e-5)
@@ -274,7 +264,6 @@ def test_linked_centroids_count_once_in_the_margin(metal, scan, child, expected_
 @pytest.mark.parametrize("scan", ["tiled", "scalar"])
 @pytest.mark.parametrize("precision", ["float32", "bfloat16"])
 def test_margin_is_zero_between_duplicates_and_infinite_without_a_second_centroid(metal, scan, precision):
-    scan = _scan(scan)
     rng = np.random.default_rng(55)
     base = rng.normal(size=(70, 24)).astype(np.float32)
     x = (base[rng.integers(0, 70, 300)] + rng.normal(size=(300, 24)).astype(np.float32) * 0.01)
@@ -334,7 +323,6 @@ def test_probing_every_cell_gives_the_margins_of_a_full_search(metal, precision)
 def test_second_scan_takes_new_batch_sizes_without_new_kernels(metal, monkeypatch):
     from mlxlearn._kernels import o_means
 
-    _scan("tiled")
     rng = np.random.default_rng(41)
     x, centers = _mixture(rng, 300, 500, 24)
     cells = _cells(metal, centers, 8)
@@ -812,42 +800,6 @@ def test_rows_of_moved_centroids_are_assigned_again_with_the_search_of_the_fit(m
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("assignment", ["two_level", "dense"])
-@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
-def test_closing_compiles_nothing_for_the_number_of_rows_it_assigns_again(metal, monkeypatch, assignment, precision):
-    from mlxlearn._kernels import e_means as kernels
-    from mlxlearn.cluster import OMeans, _o_means
-
-    # The full search and the BF16 gather are compiled per number of rows. The
-    # number of stale rows differs from fit to fit, so the closing must reach
-    # those kernels with sizes that recur: training batches or powers of two.
-    x, _ = _blobs(11, rows=3000, blobs=40, d=8, spread=3.0)
-    sizes = {"gather": [], "search": []}
-    gather, search = _o_means.gather_bf16, kernels.assign
-
-    def recording_gather(data, order):
-        sizes["gather"].append(order.shape[0])
-        return gather(data, order)
-
-    def recording_search(data, centers, **options):
-        sizes["search"].append(data.shape[0])
-        return search(data, centers, **options)
-
-    monkeypatch.setattr(_o_means, "gather_bf16", recording_gather)
-    monkeypatch.setattr(_o_means, "assign", recording_search)
-    model = OMeans(96, max_iter=1.5, batch_size=250, random_state=4, revival="cost", n_cells=8, n_probe=3,
-                   assignment=assignment, precision=precision, compute_labels=False).fit(x)
-    assert model.n_splits_ > 20 and model.recipe_["search"] == assignment
-    recurring = {250} | {128 * 2 ** power for power in range(4)}
-    assert set(sizes["gather"]) <= recurring and set(sizes["search"]) <= recurring
-    # The fit did assign rows again: under the full search in padded calls, counted here.
-    if assignment == "dense":
-        assert len(sizes["search"]) > 18
-    if precision == "bfloat16":
-        assert len(sizes["gather"]) >= 18
-
-
-@pytest.mark.gpu
 @pytest.mark.parametrize("stash_bytes", [None, 1])
 @pytest.mark.parametrize("epochs,passes,recency", [(1.5, [160, 320], True), (2.5, [320, 160, 320], False)])
 def test_closing_does_not_depend_on_how_many_checks_are_kept_at_once(
@@ -1027,10 +979,10 @@ def test_closing_compares_rows_with_the_float32_positions_of_the_centroids(metal
     x, _, options = _oracle_case(metal, [160, 320], True, 2)
     walked, halves, route = [], [], _o_means.reroute_stats
 
-    def recording(data, order, counted, labels, since, splits, centers, weights=None, *, half=False):
+    def recording(data, order, counted, labels, since, splits, centers, weights=None, *, half=False, **others):
         walked.append(np.array(centers))
         halves.append(half)
-        return route(data, order, counted, labels, since, splits, centers, weights, half=half)
+        return route(data, order, counted, labels, since, splits, centers, weights, half=half, **others)
 
     monkeypatch.setattr(_o_means, "reroute_stats", recording)
     model = OMeans(max_iter=1.5, assignment="two_level", precision=precision, **options)

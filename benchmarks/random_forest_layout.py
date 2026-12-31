@@ -1,10 +1,11 @@
-"""Calibrate RandomForestClassifier's dense query layouts: breadth-first vs preorder.
+"""Calibrate RandomForestClassifier's dense query layouts: sibling pairs vs preorder.
 
 For each forest, both CPU plan layouts answer the same dense queries; outputs must
 agree bit for bit. The script prints the forest's path statistics (the inputs of
-the automatic layout rule in `_forest_cpu_native.cpp`), the layout the rule picks,
+the automatic layout rule in `_forest_query.h`), the layout the rule picks,
 and both timings. With --metal it also times Metal against the CPU's automatic
-layout, which sets `_METAL_MAX_PATH_DEPTH` in `mlxlearn/ensemble/_forest.py`.
+layout, which sets `_METAL_MAX_PATH_DEPTH` and the row limit of
+`_cpu_queries_faster` in `mlxlearn/ensemble/_forest.py`.
 
 Run with:
     python -m benchmarks.random_forest_layout
@@ -194,14 +195,14 @@ def run_case(case, n_estimators, rows, repeats, metal):
     )
     threads = _forest._resolve_threads(forest.n_jobs)
     check = not np.isnan(query).any()
-    bfs, pre = _plan(forest, 0), _plan(forest, 1)
+    siblings, pre = _plan(forest, 0), _plan(forest, 1)
     info = native.forest_plan_info(_plan(forest, 2))
     outputs = [
         [
             bytes(native.predict_forest(plan, query, mode, None, check, False, threads))
             for mode in (0, 1, 2)
         ]
-        for plan in (bfs, pre)
+        for plan in (siblings, pre)
     ]
     if outputs[0] != outputs[1]:
         raise AssertionError(f"{case}: layouts disagree")
@@ -212,9 +213,10 @@ def run_case(case, n_estimators, rows, repeats, metal):
         "path_depth": info["path_depth"],
         "minority_share": info["minority_share"],
         "depth_cv": info["depth_cv"],
-        "auto": "preorder" if info["preorder"] else "breadth-first",
-        "breadth_first_ms": _median_ms(
-            lambda: native.predict_forest(bfs, query, 0, None, check, False, threads), repeats
+        "auto": "preorder" if info["preorder"] else "siblings",
+        "siblings_ms": _median_ms(
+            lambda: native.predict_forest(siblings, query, 0, None, check, False, threads),
+            repeats,
         ),
         "preorder_ms": _median_ms(
             lambda: native.predict_forest(pre, query, 0, None, check, False, threads), repeats
@@ -253,8 +255,8 @@ def main():
         line = (
             f"{case:22s} q={res['query_shape'][0]:6d}x{res['query_shape'][1]:<5d} "
             f"depth={res['path_depth']:6.1f} minority={res['minority_share']:.2f} cv={res['depth_cv']:.2f} "
-            f"auto={res['auto']:13s} bfs={res['breadth_first_ms']:8.2f}ms pre={res['preorder_ms']:8.2f}ms "
-            f"bfs/pre={res['breadth_first_ms'] / res['preorder_ms']:5.2f}"
+            f"auto={res['auto']:8s} siblings={res['siblings_ms']:8.2f}ms pre={res['preorder_ms']:8.2f}ms "
+            f"siblings/pre={res['siblings_ms'] / res['preorder_ms']:5.2f}"
         )
         if args.metal:
             line += f" metal={res['metal_ms']:7.2f}ms cpu={res['cpu_auto_ms']:7.2f}ms"

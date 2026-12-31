@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -56,6 +56,13 @@ __all__ = ["SMOConfig", "SMOState", "solve_c_svc"]
 #: step that the box clipping immediately saturates, which is the intended
 #: behavior and not an error.
 _TAU = 1e-12
+
+
+def contiguous(x, dtype) -> np.ndarray:
+    """``x`` in the layout that the native solvers read, without a copy where it has it."""
+    if type(x) is np.ndarray and x.dtype == dtype and x.flags.c_contiguous and x.flags.aligned:
+        return x
+    return np.require(x, dtype=dtype, requirements=["C", "A"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +88,9 @@ class SMOConfig:
         Enable active-set shrinking in the native pair solver. The portable
         implementation and the hierarchical working-set solver ignore this
         speed heuristic; all paths retain a full-problem stopping criterion.
+    stop : ndarray of one float64, optional
+        A native solve ends with ``KeyboardInterrupt`` soon after another thread
+        writes a nonzero value here. Signals only reach the main thread.
     """
 
     tol: float = 1e-3
@@ -88,6 +98,7 @@ class SMOConfig:
     cache_rows: int = 256
     tau: float = _TAU
     shrinking: bool = False
+    stop: np.ndarray | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not self.tol > 0.0:

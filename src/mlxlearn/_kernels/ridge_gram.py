@@ -12,16 +12,18 @@ from functools import cache
 
 import numpy as np
 
+from .._common.device import use_device
 from .ridge_cg_fast import DOUBLE_NARROW_HEADER, _import_array, prepare_cg
+from .ridge_host import precompiled_gram_layout
 
-__all__ = ["ridge_cg", "ridge_cg_system", "ridge_gram", "ridge_gram_depth"]
+__all__ = ["ridge_cg_system", "ridge_gram", "ridge_gram_depth"]
 
 
 @cache
 def _narrow_kernel():
-    import mlx.core as mx
+    from mlxlearn_device._mlx_release import metal_kernel
 
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_center_double",
         input_names=["words", "offset", "weight", "features"],
         output_names=["out"],
@@ -94,14 +96,13 @@ def _weights(sqrt_weight):
 
 @cache
 def _syrk_kernel():
-    import mlx.core as mx
-
     from mlxlearn_device._binary32 import GEMM_TILE_HEADER, GEMM_TILE_SOURCE
+    from mlxlearn_device._mlx_release import metal_kernel
 
     # The existing binary32 matrix kernel accepts both stored orientations.
     # Every lower-triangular tile writes itself and its transposed partner.
     # Only the lower triangle of a diagonal tile writes, avoiding racing stores.
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_symmetric_gram",
         input_names=["a", "shape"],
         output_names=["out"],
@@ -182,11 +183,26 @@ def _gram_parts(x, dual, *, block_solve=False):
     )[0]
 
 
-@cache
-def _skinny_cross_kernel():
+def symmetric_gram(x, *, dual=False):
+    """``x.T @ x``, or ``x @ x.T`` with ``dual``, of a 2D float32 array on the GPU, lazily.
+
+    Computes one triangle and mirrors it. Narrow products keep the plain GEMM.
+    """
     import mlx.core as mx
 
-    return mx.fast.metal_kernel(
+    from mlxlearn_device._binary32 import matmul
+
+    if (x.shape[0] if dual else x.shape[1]) < 128:
+        return matmul(x, x, transpose_a=not dual, transpose_b=dual)
+    parts = _gram_parts(x, dual)
+    return parts[0] if parts.shape[0] == 1 else mx.sum(parts, axis=0)
+
+
+@cache
+def _skinny_cross_kernel():
+    from mlxlearn_device._mlx_release import metal_kernel
+
+    return metal_kernel(
         name="mlxlearn_ridge_skinny_cross",
         input_names=["x", "y"],
         output_names=["partial"],
@@ -195,7 +211,7 @@ def _skinny_cross_kernel():
             uint block = threadgroup_position_in_grid.y;
             if (j >= D) return;
             float total = 0.0f;
-            for (uint i = block * 128; i < min(uint(N), (block + 1) * 128u); ++i)
+            for (uint i = block * 128; i < min(uint(x_shape[0]), (block + 1) * 128u); ++i)
                 total = fma(x[ulong(i)*D+j], y[i], total);
             partial[ulong(block)*D+j] = total;
         """,
@@ -210,7 +226,7 @@ def _skinny_cross(x, y):
     width = ((d + 31) // 32) * 32
     p = _skinny_cross_kernel()(
         inputs=[x, y],
-        template=[("N", n), ("D", d)],
+        template=[("D", d)],
         grid=(width, groups, 1),
         threadgroup=(width, 1, 1),
         output_shapes=[(groups, d)],
@@ -218,13 +234,6 @@ def _skinny_cross(x, y):
         stream=mx.gpu,
     )[0]
     return mx.sum(p, axis=0)[:, None]
-
-
-def precompiled_gram_layout(x, y):
-    n, d = x.shape
-    return (32768 <= n <= 262144 and 128 <= d <= 1024 and d % 8 == 0
-            and y.size == n and x.flags.c_contiguous and x.flags.aligned
-            and x.dtype in (np.float32, np.float64))
 
 
 def precompiled_primal_gram(x, y, *, x_offset=None, y_offset=None, sqrt_weight=None):
@@ -238,8 +247,6 @@ def precompiled_primal_gram(x, y, *, x_offset=None, y_offset=None, sqrt_weight=N
     if runtime is None:
         return None, None
     native, path = runtime
-    if not hasattr(native, "gram"):
-        return None, None
 
     def vector(a):
         return None if a is None else np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
@@ -262,9 +269,8 @@ def ridge_gram(X, Y=None, *, dual=False, x_offset=None, y_offset=None, sqrt_weig
     and returns no cross moment. Tall, narrow Grams reduce on the GPU;
     other partial Grams accumulate in host float64.
     """
-    import mlx.core as mx
 
-    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
+    with use_device("gpu"), np.errstate(over="ignore", invalid="ignore"):
         parts, cross, device_reduced = _device_moments(X, Y, dual, x_offset, y_offset, sqrt_weight)
         return _host_moments(parts, cross, device_reduced)
 
@@ -312,7 +318,7 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
 
     from .ridge_gram_fast import shifted_gram_solver
 
-    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
+    with use_device("gpu"), np.errstate(over="ignore", invalid="ignore"):
         parts, cross, device_reduced = _device_moments(
             X, Y, dual, x_offset, y_offset, sqrt_weight, block_solve=len(alpha) >= 32)
         g = parts if device_reduced else (parts[0] if parts.shape[0] == 1 else mx.sum(parts, axis=0))
@@ -322,7 +328,7 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
     def direct_moments():
         # Opposite overflowing tile sums may cancel to NaN. The solver
         # rejects nonfinite moments and recomputes them in double precision.
-        with np.errstate(over="ignore", invalid="ignore"):
+        with use_device("gpu"), np.errstate(over="ignore", invalid="ignore"):
             return _host_moments(parts, cross, device_reduced)
 
     return solve, cross, trace, direct_moments
@@ -330,9 +336,9 @@ def ridge_block_system(X, Y, alpha, *, dual, iterations, x_offset, y_offset, sqr
 
 @cache
 def _wide_hvp_kernel():
-    import mlx.core as mx
+    from mlxlearn_device._mlx_release import metal_kernel
 
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_wide_hvp",
         input_names=["design", "direction"],
         output_names=["parts"],
@@ -347,6 +353,7 @@ def _wide_hvp_kernel():
             constexpr uint tiles = (width + stride - 1) / stride;
             const device float4* rows = (const device float4*)design;
             const device float4* v = (const device float4*)direction;
+            const uint rows_in = design_shape[0];
             threadgroup float partial_dot[THREADS / 32];
             float4 acc[tiles];
             for (uint t = 0; t < tiles; ++t) acc[t] = 0.0f;
@@ -357,7 +364,7 @@ def _wide_hvp_kernel():
                 float dotp = 0.0f;
                 for (uint t = 0; t < tiles; ++t) {
                     uint j = tid + t * stride;
-                    values[t] = (row < N && j < width) ? rows[ulong(row)*width + j] : float4(0);
+                    values[t] = (row < rows_in && j < width) ? rows[ulong(row)*width + j] : float4(0);
                     if (j < width) dotp += dot(values[t], v[j]);
                 }
                 dotp = simd_sum(dotp);
@@ -385,7 +392,7 @@ def _wide_hvp(design, direction, penalty):
     blocks = (n + rows - 1) // rows
     parts = _wide_hvp_kernel()(
         inputs=[design, direction],
-        template=[("N", n), ("D", d), ("ROWS", rows), ("THREADS", threads)],
+        template=[("D", d), ("ROWS", rows), ("THREADS", threads)],
         grid=(blocks * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(blocks, d)],
@@ -397,9 +404,9 @@ def _wide_hvp(design, direction, penalty):
 
 @cache
 def _cg_step():
-    import mlx.core as mx
+    from mlxlearn_device._mlx_release import metal_kernel
 
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_pcg_step",
         input_names=["x", "r", "p", "hp", "precond", "rr", "threshold", "shape"],
         output_names=["x_next", "r_next", "p_next", "rr_next"],
@@ -537,13 +544,13 @@ def _sketched_iterations(rhs, basis, apply, iterations):
 
 
 def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations,
-               to_features, sketch_rank=0):
+               sketch_rank=0):
     import mlx.core as mx
 
     from mlxlearn_device._binary32 import matmul
     from mlxlearn_device._hessian_vector import _fused_hvp
 
-    with mx.stream(mx.gpu), np.errstate(over="ignore", invalid="ignore"):
+    with use_device("gpu"), np.errstate(over="ignore", invalid="ignore"):
         weight = _weights(sqrt_weight)
         y = _on_device(np.asarray(Y).reshape(len(X), -1), y_offset, weight)
         prepared = prepare_cg(np.asarray(X), y, x_offset, weight, dual)
@@ -592,8 +599,6 @@ def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iteration
         scale = mx.max(mx.abs(rhs), axis=0)
         rhs = rhs / mx.where(scale > 0, scale, 1)
         solution = solve_device(rhs, iterations) * scale
-        if dual and to_features:
-            solution = matmul(x, solution, transpose_a=True, stream=mx.gpu)
         mx.eval(solution, trace)
         result = np.asarray(solution, dtype=np.float64)
     if not np.isfinite(result).all():
@@ -604,7 +609,7 @@ def _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iteration
         # Normalize *before* converting so small corrections remain resolvable.
         residual = np.asarray(residual, dtype=np.float64).reshape(size, targets)
         scale = np.max(np.abs(residual), axis=0)
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             normalized = mx.array((residual / np.where(scale > 0, scale, 1)).astype(np.float32))
             correction = solve_device(normalized, iterations)
             correction = np.asarray(correction, dtype=np.float64) * scale
@@ -635,11 +640,4 @@ def ridge_cg_system(X, Y, penalties, *, dual=False, x_offset=None, y_offset=None
     if runtime_ready is not None and not runtime_ready():
         return None, None
     return _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations,
-                      False, sketch_rank)
-
-
-def ridge_cg(X, Y, penalties, *, dual=False, x_offset=None, y_offset=None,
-             sqrt_weight=None, iterations=12):
-    """Return approximate feature-major coefficients, forming no dense Gram."""
-    coef, _ = _cg_system(X, Y, penalties, dual, x_offset, y_offset, sqrt_weight, iterations, True)
-    return coef
+                      sketch_rank)

@@ -241,9 +241,9 @@ def test_patched_low_dimensional_radius_reuses_a_cpu_tree(rng):
     first_dist, first_idx = nn.radius_neighbors(Q)
     assert nn.last_query_backend_ == "cpu"
     assert nn._index_._radius_search.last_plan.route == "tree"
-    tree = nn._index_._radius_search._trees[0]
+    tree = nn._index_._radius_search._tree
     warm_dist, warm_idx = nn.radius_neighbors(Q)
-    assert nn._index_._radius_search._trees[0] is tree
+    assert nn._index_._radius_search._tree is tree
     restored = pickle.loads(pickle.dumps(nn))
     restored_dist, restored_idx = restored.radius_neighbors(Q)
     _bitwise_equal(warm_idx, first_idx)

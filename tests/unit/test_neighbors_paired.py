@@ -1,11 +1,15 @@
 """Query grouping preserves each original direct-distance accumulation."""
 
+from functools import partial
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlxlearn_device._neighbors_fused import fused_neighbors
-from mlxlearn_device._neighbors_paired import paired_neighbors
+from mlxlearn_device._neighbors_screen import screen_neighbors
+
+paired_neighbors = partial(screen_neighbors, paired=True)
 
 pytestmark = [
     pytest.mark.gpu,

@@ -1,5 +1,12 @@
 # Benchmarks
 
+## 0.1.13 library review
+
+The [December 31 benchmark report](library-review-benchmarks-2026-12-31.md)
+covers 321 workloads on Apple M4 Max against stock scikit-learn and mlx-learn
+0.1.12. It includes targeted follow-ups for wide ElasticNet, standalone tree
+prediction, and sparse prediction by regression forests and their members.
+
 ## 0.1.12 regression trees and forests
 
 Decision Tree, Random Forest, and Extra Trees regression share a native CPU

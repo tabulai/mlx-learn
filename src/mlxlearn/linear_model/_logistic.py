@@ -6,7 +6,7 @@ parameter constraints and the estimator tags are all inherited, so ``clone``,
 ``Pipeline``, ``GridSearchCV`` and ``isinstance`` keep working, and
 ``super().fit(...)`` *is* stock scikit-learn for the patching layer to fall back to.
 
-Scope for 0.1.0 is one solver — L-BFGS on an L2-penalized (or unpenalized)
+The scope is one solver — L-BFGS on an L2-penalized (or unpenalized)
 objective — and everything outside it raises a
 :class:`~mlxlearn.exceptions.CapabilityError` naming the parameter. That is
 narrower than the ancestor, which accepted ``multi_class='ovr'`` and silently fit a
@@ -18,28 +18,29 @@ from __future__ import annotations
 
 import math
 import warnings
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 import numpy as np
+import sklearn
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression as _SkLogisticRegression
 
 from .._common.arrays import NUMPY_FLOAT
-from .._common.base import BackendMixin, mlx_guard
-from .._common.config import get_tuning
+from .._common.base import BackendMixin, mlx_guard, quiet_products
+from .._common.config import get_config, get_tuning
 from .._common.device import use_device
-from .._common.preparation import cast_float32_checked
+from .._common.labels import encode_labels, encoded_class_weight
+from .._common.preparation import prepare_float32, record_columns
 from .._common.validation import (
     check_array,
-    check_finite_float32,
     check_float32_range,
-    check_is_fitted,
     check_sample_weight,
-    compute_class_weight,
+    convert_array_like,
+    matrix_shape,
+    reject_negative_weights,
     require_dense,
     require_supported_params,
-    type_of_target,
     validate_data,
 )
 from .._solvers.logistic import (
@@ -49,6 +50,7 @@ from .._solvers.logistic import (
     solve_logistic,
 )
 from ..exceptions import UnsupportedInputError, UnsupportedParameterError
+from ._prediction import direct_scores, note_prediction
 
 __all__ = ["LogisticRegression", "MLXLogisticMixin"]
 
@@ -74,16 +76,13 @@ class MLXLogisticMixin(BackendMixin):
 
         * **1.7** — ``penalty`` is real, default ``"l2"``; ``l1_ratio`` defaults
           to ``None``.
-        * **1.9** — ``penalty`` defaults to the sentinel ``"deprecated"`` and the
+        * **1.8 on** — ``penalty`` defaults to the sentinel ``"deprecated"`` and the
           effective penalty comes from ``l1_ratio`` (0 → l2, 1 → l1, else
           elasticnet), with ``C=inf`` meaning unpenalized. ``l1_ratio`` defaults
           to ``0.0``.
 
-        Reading the raw attributes broke on both sides of that change: ``penalty``
-        read as the literal string ``"deprecated"`` and was rejected as
-        unsupported, and the old ``l1_ratio is not None`` guard rejected 1.9's
-        own default. Capability is decided on the *resolved* value instead, so
-        the same request means the same thing on every supported version.
+        Capability is decided on the *resolved* value, so the same request means
+        the same thing on every supported version.
         """
         penalty = getattr(self, "penalty", "deprecated")
         if penalty != "deprecated":
@@ -100,7 +99,7 @@ class MLXLogisticMixin(BackendMixin):
 
     # --------------------------------------------------------------- capability
 
-    def _check_logistic_capability(self, X, y):
+    def _check_logistic_capability(self, X, y, *, convert=True):
         """Check capabilities and return a safely prepared dense input."""
         name = type(self).__name__
         require_dense(X, estimator=name)
@@ -118,10 +117,8 @@ class MLXLogisticMixin(BackendMixin):
             "warm_start": (False,),
         }
 
-        # scikit-learn 1.9 removed multi_class outright; 1.7 and 1.8 still carry it
-        # as a deprecated sentinel. Reading it unconditionally raised AttributeError
-        # on 1.9 — a version pair pyproject.toml declares supported and CI schedules.
-        # Checked only where it exists, rather than pinned away.
+        # scikit-learn 1.7 still carries multi_class as a deprecated sentinel; 1.8
+        # removed it.
         if hasattr(self, "multi_class"):
             params["multi_class"] = self.multi_class
             supported["multi_class"] = _SUPPORTED_MULTI_CLASS
@@ -159,7 +156,10 @@ class MLXLogisticMixin(BackendMixin):
                 "OneVsRestClassifier for multi-label targets.",
                 reason="multi-label-target",
             )
-        return _prepare_logistic_input(X, return_finite=True)
+        if not convert:
+            check_float32_range(X)
+            return X, False
+        return prepare_float32(X)
 
     def _below_crossover(self, n_samples: int, n_features: int) -> tuple[bool, str]:
         """Whether stock scikit-learn is expected to win at this size.
@@ -202,7 +202,9 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
     Parameters
     ----------
     penalty : {"l2", None}, default="l2"
-        ``"l1"`` and ``"elasticnet"`` are not implemented and raise.
+        ``"l1"`` and ``"elasticnet"`` are not implemented and raise. scikit-learn
+        1.8 deprecated the parameter: keep its default there and use ``C=inf`` for
+        no penalty.
     dual : bool, default=False
         Only ``False`` is implemented.
     tol : float, default=1e-4
@@ -221,17 +223,19 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
     solver : {"lbfgs"}, default="lbfgs"
     max_iter : int, default=100
     multi_class : str, default="deprecated"
-        Only scikit-learn 1.7's default is implemented — multinomial for three or
-        more classes, a single weight vector for two. ``"ovr"`` and
-        ``"multinomial"`` raise rather than being reinterpreted.
+        scikit-learn 1.7 only. The default is the one implemented choice —
+        multinomial for three or more classes, a single weight vector for two.
+        ``"ovr"`` and ``"multinomial"`` raise rather than being reinterpreted.
     verbose : int, default=0
         Accepted and ignored.
     warm_start : bool, default=False
         Only ``False`` is implemented.
     n_jobs : int, default=None
         Accepted and ignored; the MLX path is not joblib-parallel.
-    l1_ratio : float, default=None
-        Only ``None`` is accepted.
+    l1_ratio : float, default=0.0
+        From scikit-learn 1.8 on, 0 or None means an L2 penalty and other values
+        raise. scikit-learn 1.7 (default None) ignores it for the penalties
+        implemented here.
 
     Attributes
     ----------
@@ -298,30 +302,41 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
         self._validate_params()
 
         self._clear_backend()
+        shape = matrix_shape(X)
+        if shape is None and not hasattr(X, "shape"):
+            X, shape = convert_array_like(X)
+        below, detail = False, ""
+        # An explicit device="cpu" keeps its meaning at every size.
+        if shape is not None and min(shape) > 0 and get_config().device != "cpu":
+            below, detail = self._below_crossover(*shape)
+        # A fit scikit-learn will serve needs the float32 range check, not the
+        # conversion: scikit-learn converts and validates the caller's X itself.
+        hand_over = below and self._mlxlearn_allow_fallback and not get_tuning().force_backend
         prepared_X = X
         finite_checked = False
 
         def check_capability():
             nonlocal prepared_X, finite_checked
-            prepared_X, finite_checked = self._check_logistic_capability(X, y)
+            prepared_X, finite_checked = self._check_logistic_capability(X, y, convert=not hand_over)
+            if not hand_over:
+                reject_negative_weights(sample_weight)
 
         backend = self._select_backend(
             "fit",
             capability_check=check_capability,
-            shape=_safe_shape(X),
+            below_crossover=below,
+            crossover_detail=detail,
+            shape=shape,
         )
         if backend == "sklearn":
-            super().fit(X, y, sample_weight)
+            # The parameters were validated above; do not pay for it twice.
+            with sklearn.config_context(skip_parameter_validation=True):
+                super().fit(X, y, sample_weight)
             self._set_backend("sklearn")
             return self
 
-        shape = _safe_shape(prepared_X)
         gpu_validation = (
-            backend == "mlx"
-            and type(prepared_X) is np.ndarray
-            and prepared_X.dtype == np.float32
-            and shape is not None
-            and (get_tuning().force_backend == "mlx" or not self._below_crossover(*shape)[0])
+            backend == "mlx" and type(prepared_X) is np.ndarray and prepared_X.dtype == np.float32
         )
         X_checked, y_checked = validate_data(
             self,
@@ -334,23 +349,8 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
             ensure_all_finite=not (finite_checked or gpu_validation),
             reset=True,
         )
-        check_finite_float32(X_checked)
-        _check_classification_target(y_checked)
-
-        below, detail = self._below_crossover(*X_checked.shape)
-        if below and backend != "cpu":
-            backend = self._select_backend(
-                "fit",
-                below_crossover=True,
-                crossover_detail=detail,
-                shape=X_checked.shape,
-            )
-            if backend == "sklearn":
-                super().fit(X, y, sample_weight)
-                self._set_backend("sklearn")
-                return self
-
-        self.classes_, y_encoded = _encode_labels(y_checked)
+        record_columns(self, X, prepared_X)
+        self.classes_, y_encoded = encode_labels(y_checked, dtype=np.int32)
         n_classes = self.classes_.shape[0]
         if n_classes < 2:
             # scikit-learn's wording, verbatim: code written against its error
@@ -360,7 +360,7 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
                 f"the data contains only one class: {self.classes_[0]!r}"
             )
 
-        weights = self._resolve_weights(X_checked, y_checked, y_encoded, sample_weight)
+        weights = self._resolve_weights(X_checked, y_encoded, sample_weight)
 
         # Resolved rather than read, so that C=inf on scikit-learn 1.9 means
         # "unpenalized" here exactly as it does there.
@@ -374,6 +374,15 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
         else:
             C = float(self.C)
 
+        if weights is not None:
+            # Only the products C * weight matter, so a common factor that float32
+            # cannot hold moves into C instead of flushing every weight to zero.
+            largest = float(weights.max())
+            if largest > 0.0 and not 1e-30 <= largest <= 1e30:
+                factor = math.ldexp(1.0, math.frexp(largest)[1] - 1)
+                weights = weights / factor
+                C *= factor
+
         tuning = get_tuning()
         config = LogisticConfig(
             C=C,
@@ -386,24 +395,23 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
             sketch_size=tuning.lbfgs_sketch_size,
         )
 
-        device_input = center = initial_parts = None
-        with mlx_guard(type(self).__name__, "fit"), ExitStack() as input_lifetime:
-            if backend == "mlx" and (finite_checked or gpu_validation):
-                # Read caller storage only while this context owns the borrowed
-                # wrapper. The owned copy is independent, centered when an
-                # intercept can absorb the shift, and the binary solver's
-                # initialization shares its required write.
-                targets = 1 if n_classes == 2 else n_classes
-                device_input, center, finite, initial_parts = input_lifetime.enter_context(
-                    _prepare_centered_logistic_input(
-                        X_checked, y_encoded, weights,
-                        native=_use_native_solver(config, targets, X_checked.shape[1]),
-                        center=config.fit_intercept,
-                    )
-                )
-                if not finite:
-                    # mlx_guard passes normal validation errors through intact.
-                    check_array(X_checked, dtype=NUMPY_FLOAT, input_name="X", estimator=self)
+        prepared = nullcontext((None, None, True, None))
+        if backend == "mlx" and (finite_checked or gpu_validation):
+            # Read caller storage only while this context owns the borrowed
+            # wrapper. The owned copy is independent, centered when an
+            # intercept can absorb the shift, and the binary solver's
+            # initialization shares its required write. (ExitStack would keep an
+            # interrupt, and with it the device scope, in a reference cycle.)
+            targets = 1 if n_classes == 2 else n_classes
+            prepared = _prepare_centered_logistic_input(
+                X_checked, y_encoded, weights,
+                native=_use_native_solver(config, targets, X_checked.shape[1]),
+                center=config.fit_intercept,
+            )
+        with mlx_guard(type(self).__name__, "fit"), prepared as (device_input, center, finite, initial_parts):
+            if not finite:
+                # mlx_guard passes normal validation errors through intact.
+                check_array(X_checked, dtype=NUMPY_FLOAT, input_name="X", estimator=self)
 
             if config.sketch_size and not sketch_supported(
                 config, 1 if n_classes == 2 else n_classes, X_checked.shape[1], initial_parts
@@ -414,7 +422,7 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
                 config = replace(config, sketch_size=0)
             solution = solve_logistic(
                 X_checked,
-                y_encoded.astype(np.int32, copy=False),
+                y_encoded,
                 n_classes=n_classes,
                 sample_weight=weights,
                 config=config,
@@ -450,7 +458,7 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
 
     # ------------------------------------------------------------------ weights
 
-    def _resolve_weights(self, X, y, y_encoded, sample_weight):
+    def _resolve_weights(self, X, y_encoded, sample_weight):
         """Combine ``sample_weight`` and ``class_weight`` the way scikit-learn does.
 
         The order matters and is not arbitrary: class weights multiply the sample
@@ -468,13 +476,10 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
             weights = np.ones(X.shape[0], dtype=np.float64)
         else:
             weights = weights.copy()
-        # compute_class_weight is given the sample weights as well, because
+        # The class weights depend on the sample weights as well, because
         # "balanced" means "inversely proportional to the *weighted* class
         # frequencies" in scikit-learn 1.7.
-        class_weights = compute_class_weight(
-            self.class_weight, classes=self.classes_, y=y, sample_weight=weights
-        )
-        weights *= np.asarray(class_weights, dtype=np.float64)[y_encoded]
+        weights *= encoded_class_weight(self.class_weight, self.classes_, y_encoded, weights)[y_encoded]
         return weights
 
     # ---------------------------------------------------------------- inference
@@ -483,9 +488,9 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
     # classes_, in float64, and an MLX fit populates exactly those attributes with
     # exactly those shapes. Reimplementing them in MLX would trade float64
     # exactness for nothing: the work is one (n, d) x (d, K) matmul, far below any
-    # crossover. So these overrides add only the sticky-backend bookkeeping —
-    # _note_inference asserts that a fit completed and records which backend owns
-    # this estimator — and then defer. The ancestor did reimplement them, in
+    # crossover. So these overrides record which backend owns this estimator and
+    # defer, except that decision_function skips scikit-learn's input validation
+    # for ordinary arrays that need none. The ancestor did reimplement them, in
     # float32, with `score >= 0` where scikit-learn uses `score > 0`, so its
     # predict and its decision_function could disagree on the decision boundary.
 
@@ -501,9 +506,12 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
         scores : ndarray of shape (n_samples,) or (n_samples, n_classes)
             One-dimensional for binary problems.
         """
-        check_is_fitted(self)
-        self._note_inference("decision_function", shape=_safe_shape(X))
-        return super().decision_function(X)
+        note_prediction(self, "decision_function", X)
+        with quiet_products():
+            scores = direct_scores(self, X)
+            if scores is None:
+                return super().decision_function(X)
+        return scores.reshape(-1) if scores.ndim > 1 and scores.shape[1] == 1 else scores
 
     def predict(self, X):
         """Predict class labels.
@@ -517,8 +525,7 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
         y : ndarray of shape (n_samples,)
             Labels drawn from ``classes_``.
         """
-        check_is_fitted(self)
-        self._note_inference("predict", shape=_safe_shape(X))
+        note_prediction(self, "predict", X)
         return super().predict(X)
 
     def predict_proba(self, X):
@@ -533,61 +540,8 @@ class LogisticRegression(MLXLogisticMixin, _SkLogisticRegression):
         p : ndarray of shape (n_samples, n_classes)
             float64, rows sum to 1, columns ordered by ``classes_``.
         """
-        check_is_fitted(self)
-        self._note_inference("predict_proba", shape=_safe_shape(X))
+        note_prediction(self, "predict_proba", X)
         return super().predict_proba(X)
-
-
-def _check_classification_target(y: np.ndarray) -> None:
-    """Reject regression targets with scikit-learn's message.
-
-    Uses the public ``type_of_target`` rather than scikit-learn's
-    ``check_classification_targets``, which is not part of its documented API.
-    """
-    # A validated 1-D integer/bool target is discrete by construction. Avoid
-    # sorting all labels merely to distinguish binary from multiclass here.
-    if y.ndim == 1 and y.dtype.kind in "biu":
-        return
-    target_type = type_of_target(y, input_name="y")
-    if target_type in ("binary", "multiclass"):
-        return
-    if target_type in ("multilabel-indicator", "multiclass-multioutput", "continuous-multioutput"):
-        raise UnsupportedInputError(
-            "LogisticRegression implements single-output classification only; got a "
-            f"{target_type!r} target.",
-            reason="multi-label-target",
-        )
-    raise ValueError(f"Unknown label type: {target_type!r}")
-
-
-def _encode_labels(y):
-    """Sorted class encoding without sorting every row of a binary target."""
-    if y.dtype.kind in "biu" and y.size:
-        low, high = y.min(), y.max()
-        positive = y == high
-        if np.all(positive | (y == low)):
-            classes = np.array([low] if low == high else [low, high], dtype=y.dtype)
-            codes = positive.astype(np.int32) if low != high else np.zeros(y.size, np.int32)
-            return classes, codes
-    classes = np.unique(y)
-    return classes, np.searchsorted(classes, y).astype(np.int32)
-
-
-def _prepare_logistic_input(X, *, return_finite=False):
-    """Reuse a checked float32 cast instead of scanning float64 twice first.
-
-    Only NumPy arrays take this path, preserving DataFrame feature names and
-    ordinary validation for other containers. On conversion overflow, inspect
-    the original values so finite overflow remains a capability error, while
-    NaN/Inf remain invalid-input errors raised by ``validate_data``.
-    """
-    if type(X) is np.ndarray and X.dtype.kind == "f" and X.dtype.itemsize > 4:
-        prepared, finite = cast_float32_checked(X)
-        if not finite:
-            check_float32_range(X)
-        return (prepared, finite) if return_finite else prepared
-    check_float32_range(X)
-    return (X, False) if return_finite else X
 
 
 @contextmanager
@@ -622,10 +576,3 @@ def _prepare_centered_logistic_input(X, y, weights, *, native, center=True):
             # while the NumPy-backed wrapper is still owned on this thread, so
             # releasing the caller's Python buffer cannot block a GPU worker.
             mx.synchronize()
-
-
-def _safe_shape(X) -> tuple[int, ...] | None:
-    shape = getattr(X, "shape", None)
-    if shape is None or len(shape) != 2:
-        return None
-    return (int(shape[0]), int(shape[1]))

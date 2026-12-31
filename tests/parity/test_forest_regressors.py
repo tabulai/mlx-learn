@@ -35,7 +35,9 @@ from mlxlearn.exceptions import UnsupportedInputError, UnsupportedParameterError
 SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 # scikit-learn 1.7 treated a feature whose non-missing values were all equal as
 # constant even when values were missing, and its final partition skipped one
-# sample; 1.8 fixed both. The forests follow the fixed behavior.
+# sample; 1.8 fixed both. The forests follow the fixed behavior. scikit-learn 1.8.0
+# can still take a column with missing values for a complete one when several
+# columns have them, so its trees can differ then; 1.9 does not.
 needs_fixed_missing = pytest.mark.skipif(
     SKLEARN < (1, 8), reason="scikit-learn 1.7 mishandles missing values in trees"
 )
@@ -479,11 +481,11 @@ def test_lopsided_forests_answer_dense_queries_with_preorder_plans(estimator, re
     "outputs, params",
     [
         (1, {"n_estimators": 4}),
-        # A depth cap keeps these paths even, which selects the breadth-first plan.
+        # A depth cap keeps these paths even, which rules out the preorder plan.
         (2, {"n_estimators": 12, "max_depth": 20}),
     ],
 )
-def test_large_forests_use_the_wide_breadth_first_walk(outputs, params):
+def test_large_forests_answer_many_rows(outputs, params):
     # More than 2 MB of 16-byte nodes and at least 512 query rows.
     rng = np.random.default_rng(113)
     X = rng.standard_normal((30_000, 5)).astype(np.float32)

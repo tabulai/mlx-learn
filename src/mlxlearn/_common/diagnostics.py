@@ -15,7 +15,6 @@ estimator that falls back once inside a loop falls back every iteration.
 
 from __future__ import annotations
 
-import threading
 import warnings
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -80,46 +79,40 @@ class BackendEvent:
 
 
 class _Recorder:
-    """Process-wide, lock-guarded ring buffer.
+    """Process-wide ring buffer.
 
     Process-wide rather than thread-local on purpose: a user debugging why their
     fit fell back should not have to know which thread scikit-learn's ``n_jobs``
     machinery happened to run it on.
+
+    Every method is one atomic operation of a deque or dict. A lock could stay
+    locked after Ctrl-C, and then every later fit would wait for it.
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
         self._events: deque[BackendEvent] = deque(maxlen=get_tuning().diagnostics_capacity)
-        self._warned: set[tuple[str, str]] = set()
+        self._warned: dict[tuple[str, str], object] = {}
 
     def record(self, event: BackendEvent) -> None:
-        with self._lock:
-            self._events.append(event)
+        self._events.append(event)
 
     def should_warn(self, estimator: str, reason: str) -> bool:
-        key = (estimator, reason)
-        with self._lock:
-            if key in self._warned:
-                return False
-            self._warned.add(key)
-            return True
+        first = object()
+        return self._warned.setdefault((estimator, reason), first) is first
 
     def events(self) -> list[BackendEvent]:
-        with self._lock:
-            return list(self._events)
+        return list(self._events.copy())
 
     def last(self) -> BackendEvent | None:
-        with self._lock:
-            return self._events[-1] if self._events else None
+        events = self.events()
+        return events[-1] if events else None
 
     def clear(self) -> None:
-        with self._lock:
-            self._events.clear()
-            self._warned.clear()
+        self._events.clear()
+        self._warned.clear()
 
     def resize(self, capacity: int) -> None:
-        with self._lock:
-            self._events = deque(self._events, maxlen=capacity)
+        self._events = deque(self._events.copy(), maxlen=capacity)
 
 
 _recorder = _Recorder()
@@ -153,16 +146,9 @@ def record_event(
         it to an estimator without re-deriving it.
     """
     config = get_config()
-    event = BackendEvent(
-        estimator=estimator,
-        operation=operation,
-        backend=backend,
-        reason=reason,
-        detail=detail,
-        shape=tuple(shape) if shape is not None else None,
-        fallback=fallback,
-        extra=dict(extra),
-    )
+    # By position: every prediction records an event, and keywords cost 0.3 us more.
+    shape = None if shape is None else tuple(shape)
+    event = BackendEvent(estimator, operation, backend, reason, detail, shape, fallback, extra)
     if config.diagnostics:
         _recorder.record(event)
 

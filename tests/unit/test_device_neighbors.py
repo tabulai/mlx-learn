@@ -79,17 +79,15 @@ sys.meta_path.insert(0, BlockHostLibraries())
 import mlx.core as mx
 from mlxlearn_device import fit_neighbors
 assert 'mlxlearn_device._logistic' not in sys.modules
-from mlxlearn_device._neighbors import class_probabilities, regression_predictions
+from mlxlearn_device._neighbors_votes import class_probabilities
 for device in ('gpu', 'cpu'):
     X = mx.array([[0., 0.], [1., 0.], [2., 0.]])
     model = fit_neighbors(X, device=device)
     d, i = model.query(mx.array([[.25, 0.]]), 2)
     p = class_probabilities(i, mx.array([0, 1, 1]), 2, distances=d)
-    r = regression_predictions(i, mx.array([1., 3., 5.]), distances=d)
-    mx.eval(d, i, p, r)
+    mx.eval(d, i, p)
     assert i.tolist() == [[0, 1]]
     assert abs(p.tolist()[0][0] - .75) < 1e-6
-    assert abs(r.item() - 1.5) < 1e-6
     if device == 'gpu':
         large = mx.arange(8192 * 8, dtype=mx.float32).reshape(8192, 8)
         d, i = fit_neighbors(large).query(large[:33], 5)

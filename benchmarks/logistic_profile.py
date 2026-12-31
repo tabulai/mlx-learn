@@ -75,9 +75,10 @@ def instrument(estimator, solver, native):
             return wrapper
 
         for name, key in (
-            ("_prepare_logistic_input", "conversion_and_range_check_ms"),
+            ("prepare_float32", "conversion_and_range_check_ms"),
             ("validate_data", "public_validation_ms"),
-            # Only frozen reference packages still define this stage.
+            # Only frozen reference packages still define these stages.
+            ("_prepare_logistic_input", "conversion_and_range_check_ms"),
             ("_upload_logistic_input", "owned_upload_and_finite_check_ms"),
             ("solve_logistic", "solver_inclusive_ms"),
         ):

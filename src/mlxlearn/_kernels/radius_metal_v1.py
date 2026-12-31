@@ -32,15 +32,12 @@ may be changed by another thread at any time.
 from __future__ import annotations
 
 import math
-import re
-import threading
 from collections import deque
-from contextlib import nullcontext
-from functools import lru_cache
 
 import numpy as np
 
 from .._common.arrays import INDEX_DTYPE
+from .._common.device import use_device
 from .radius_contract import Thresholds
 from .radius_host import refine
 from .radius_result import RadiusCSR, concatenate, empty_result, from_grouped
@@ -72,46 +69,24 @@ _SENTINEL = np.uint32(0xFFFFFFFF)
 
 
 class _Counters:
-    """Totals for tests and diagnostics. Never holds arrays."""
-
-    _FIELDS = ("calls", "screened_pairs", "candidates", "waves", "tiles",
-               "overflow_launches", "overflow_rows")
+    """Totals for tests; concurrent queries may lose a few. Never holds arrays."""
 
     def __init__(self):
-        self._lock = threading.Lock()
         self.reset()
 
     def reset(self) -> None:
-        with self._lock:
-            for name in self._FIELDS:
-                setattr(self, name, 0)
+        self.calls = self.screened_pairs = self.candidates = self.waves = self.tiles = 0
+        self.overflow_launches = self.overflow_rows = 0
 
     def add(self, **amounts) -> None:
-        with self._lock:
-            for name, amount in amounts.items():
-                setattr(self, name, getattr(self, name) + int(amount))
-
-    def snapshot(self) -> dict:
-        with self._lock:
-            return {name: getattr(self, name) for name in self._FIELDS}
+        for name, amount in amounts.items():
+            setattr(self, name, getattr(self, name) + int(amount))
 
 
 #: Module-level counters: ``candidates`` is the number of screened pairs that
 #: reached host refinement (self pairs included), ``screened_pairs`` is
 #: ``n_query * n_train`` summed over calls.
 debug = _Counters()
-
-_PREPARE_LOCK = threading.Lock()
-_SERIAL_LOCK = threading.RLock()
-
-
-@lru_cache(maxsize=1)
-def _serialize_gpu() -> bool:
-    """MLX before 0.32 aborts or rebuilds kernels unsafely under threaded GPU work."""
-    import mlx.core as mx
-
-    match = re.match(r"(\d+)\.(\d+)", str(getattr(mx, "__version__", "")))
-    return match is None or (int(match.group(1)), int(match.group(2))) < (0, 32)
 
 
 def _plan(n: int, n_query: int) -> tuple[int, int, int]:
@@ -147,21 +122,6 @@ def _capacity(cap_hint, width: int, rows: int = 0) -> int:
         target = 2 * math.ceil(hint) + 64
         capacity = 1 << (target - 1).bit_length()
     return max(1, min(max(capacity, _MIN_CAPACITY), width, _MAX_CAPACITY))
-
-
-def _prepared(device_index):
-    """The index's centred training rows, centre and centred norms, evaluated."""
-    import mlx.core as mx
-
-    with _PREPARE_LOCK:
-        if device_index._train is None:
-            # The preparation is an mx.compile'd graph without stream
-            # arguments; build it under the GPU stream.
-            with mx.stream(mx.gpu):
-                device_index._prepare_gram()
-        arrays = (device_index._center, device_index._train, device_index._train_sq)
-        mx.eval(*arrays)
-    return arrays
 
 
 def _sort_block(packed: np.ndarray, lengths: np.ndarray, width: int,
@@ -292,7 +252,9 @@ class _Query:
         self.factor = float(thr.gram_factor)
         self.floor = float(thr.gram_floor)
 
-        self.center, train, self.train_sq = _prepared(device_index)
+        if device_index._train is None:
+            device_index._prepare_gram()
+        self.center, train, self.train_sq = device_index._center, device_index._train, device_index._train_sq
         self.n = n = int(train.shape[0])
         self.n_query = len(queries32)
         self.width, self.block_rows, self.per_wave = _plan(n, self.n_query)
@@ -589,8 +551,8 @@ def metal_query(device_index, train32: np.ndarray, queries32: np.ndarray, thr: T
     be certified for this dimension (``thr.gram_cut is None``), in which case
     the caller must use another route.
 
-    The caller routes rows outside the float32-safe range elsewhere; such rows
-    stay exact here, but the screen admits all of their pairs.
+    Results are exact for all finite rows. Where a float32 product underflows,
+    the screen admits the pair and leaves the decision to the finisher.
     """
     if thr.gram_cut is None:
         return None
@@ -602,7 +564,7 @@ def metal_query(device_index, train32: np.ndarray, queries32: np.ndarray, thr: T
         raise ValueError("train32 must hold the device index's training rows")
     if len(queries32) == 0:
         return empty_result(0, need_distance=need_distance, route=ROUTE)
-    with _SERIAL_LOCK if _serialize_gpu() else nullcontext():
+    with use_device("gpu"):
         try:
             return _Query(device_index, train32, queries32, thr, exclude_self=exclude_self,
                           q_offset=q_offset, need_distance=need_distance, cap_hint=cap_hint,

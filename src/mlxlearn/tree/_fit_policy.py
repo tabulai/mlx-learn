@@ -4,7 +4,7 @@ import os
 from collections import deque
 from functools import lru_cache
 from statistics import median
-from threading import Lock
+from threading import RLock
 from time import monotonic_ns, process_time_ns
 
 from ._structure import host_cpu_ticks
@@ -12,7 +12,7 @@ from ._structure import host_cpu_ticks
 
 class HostActivity:
     def __init__(self):
-        self.lock = Lock()
+        self.lock = RLock()
         self.previous = None
         self.busy = None
         self.external = None
@@ -50,7 +50,7 @@ class HostActivity:
 
 class FitHistory:
     def __init__(self):
-        self.lock = Lock()
+        self.lock = RLock()
         self.times = {False: deque(maxlen=5), True: deque(maxlen=5)}
         self.last_gpu = None
         self.steady_fits = 0

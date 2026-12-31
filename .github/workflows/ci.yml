@@ -151,7 +151,8 @@ jobs:
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
               for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native",
-                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query"):
+                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query",
+                             "_kernels/_radius_cpu_native", "_kernels/_forest_cpu_native", "_kernels/_forest_metal"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           print(name)
@@ -195,7 +196,8 @@ jobs:
               cpu = "mlxlearn/_kernels/_neighbors_cpu_native" + sysconfig.get_config_var("EXT_SUFFIX")
               assert cpu in wheel.namelist(), cpu
               for module in ("_solvers/_smo_native", "_solvers/_smo_block_native", "_kernels/_svc_cpu_native", "_kernels/_ridge_cpu_native",
-                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query"):
+                             "_kernels/_tree_cpu_native", "_kernels/_tree_fit_metal", "_kernels/_tree_metal_query",
+                             "_kernels/_radius_cpu_native", "_kernels/_forest_cpu_native", "_kernels/_forest_metal"):
                   native = "mlxlearn/" + module + sysconfig.get_config_var("EXT_SUFFIX")
                   assert native in wheel.namelist(), native
           PY
@@ -222,6 +224,14 @@ jobs:
               module = importlib.util.module_from_spec(spec)
               spec.loader.exec_module(module)
               print(module.__file__)
+              # An argument format that only newer interpreters accept fails when
+              # run() is called, not on import. Rejecting these needs no GPU.
+              try:
+                  module.run("", (), 1, 1, 2, 1, 1, 1, 1, 1.0, 1e-4, 1e-4, 1e-12, (), b"", None, 0, None, 1)
+              except ValueError as error:
+                  print("run() parsed its arguments:", error)
+              else:
+                  raise AssertionError("run() accepted an empty program")
           PY
       - uses: actions/upload-artifact@v4
         with:

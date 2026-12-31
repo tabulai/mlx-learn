@@ -22,24 +22,13 @@ match :mod:`radius_reduce` bitwise, without building the CSR.
 
 from __future__ import annotations
 
-import importlib
-import os
-
 import numpy as np
 
 from .._common.arrays import INDEX_DTYPE, NUMPY_FLOAT
+from .._common.native import load_extension
+from .._common.threads import radius_threads
 from .radius_contract import Thresholds
 from .radius_result import RadiusCSR
-
-try:
-    # import_module (not "from . import") raises ModuleNotFoundError naming the
-    # extension when it is absent, so AVAILABLE becomes False instead of the
-    # whole wrapper failing to import.
-    _native = importlib.import_module(f"{__package__}._radius_cpu_native")
-except ModuleNotFoundError as exc:  # pragma: no cover - depends on the build
-    if exc.name != f"{__package__}._radius_cpu_native":
-        raise
-    _native = None
 
 __all__ = [
     "AVAILABLE",
@@ -48,16 +37,14 @@ __all__ = [
     "brute_query",
     "build_tree",
     "canonical_distances",
-    "cpu_count",
     "default_leaf_size",
     "finish_mask",
     "finish_pairs",
-    "resolve_threads",
     "tree_pilot",
     "tree_query",
-    "tree_query_csr",
 ]
 
+_native = load_extension(f"{__package__}._radius_cpu_native", 2)
 AVAILABLE = _native is not None
 
 #: Mode bits of the native entry points.
@@ -65,46 +52,13 @@ NEED_DISTANCE = 1
 SORT = 2
 INTEGER_EXACT = 4
 COUNT_ONLY = 8
-TWO_PASS = 16
 _FAIL_TEST = 1 << 20  # test hook: the last task raises
+_UNORDERED = 1 << 24  # rows in scan order: enough for uniform votes
 _NO_SCREEN = 1 << 21  # disable the float32 pre-screen (same output; for A/B runs)
 
 
-# ----------------------------------------------------------------------------------
-# thread policy
-# ----------------------------------------------------------------------------------
-
-
-def cpu_count() -> int:
-    """Logical CPUs of this machine (P and E cores; GCD balances them)."""
-    return os.cpu_count() or 1
-
-
-def resolve_threads(n_jobs=None) -> int:
-    """Worker threads for the native radius engines.
-
-    ``Tuning.radius_threads`` when it is positive, else ``n_jobs`` when it is at
-    least 1, else every core: ``None`` and ``-1`` both mean all cores, and
-    ``n_jobs <= -2`` follows joblib (``cpu_count() + 1 + n_jobs``, at least 1).
-    Workers pull tasks from a shared counter, so P and E cores stay balanced;
-    small calls run on the calling thread regardless.
-    """
-    from .._common.config import get_tuning
-
-    configured = int(getattr(get_tuning(), "radius_threads", 0) or 0)
-    if configured > 0:
-        return configured
-    if n_jobs is not None:
-        n_jobs = int(n_jobs)
-        if n_jobs >= 1:
-            return n_jobs
-        if n_jobs <= -2:
-            return max(1, cpu_count() + 1 + n_jobs)
-    return cpu_count()
-
-
 def _threads(threads) -> int:
-    return resolve_threads(None) if threads is None else max(1, int(threads))
+    return radius_threads() if threads is None else max(1, int(threads))
 
 
 # ----------------------------------------------------------------------------------
@@ -181,10 +135,6 @@ class NativeResult:
         return bool(self.mode & NEED_DISTANCE) and not self.mode & COUNT_ONLY
 
     @property
-    def sorted_by_distance(self) -> bool:
-        return bool(self.mode & SORT)
-
-    @property
     def count_only(self) -> bool:
         return bool(self.mode & COUNT_ONLY)
 
@@ -242,6 +192,10 @@ class NativeResult:
                                  self._threads)
         return pred, counts
 
+    def inverse_weighted(self) -> bool:
+        """True when some row has neighbors but no zero distance."""
+        return _native.result_inverse_weighted(self._capsule)
+
 
 # ----------------------------------------------------------------------------------
 # tree
@@ -249,8 +203,8 @@ class NativeResult:
 
 
 def default_leaf_size(d: int) -> int:
-    """Points per leaf: 16 up to four features, 32 above."""
-    return 16 if d <= 4 else 32
+    """Points per leaf: 64 up to four features, 128 above."""
+    return 64 if d <= 4 else 128
 
 
 class NativeTree:
@@ -300,7 +254,8 @@ def _check_tree(tree: NativeTree, train32, queries32) -> np.ndarray:
 def tree_query(tree: NativeTree, train32, queries32, thr: Thresholds, *,
                exclude_self: bool = False, q_offset: int = 0, need_distance: bool = True,
                sort: bool = False, threads: int | None = None,
-               count_only: bool = False, screen: bool = True) -> NativeResult:
+               count_only: bool = False, screen: bool = True,
+               ordered: bool = True) -> NativeResult:
     """Exact radius neighbors of ``queries32`` from the tree.
 
     ``train32`` is only checked against the tree's shape (the tree holds its own
@@ -314,37 +269,11 @@ def tree_query(tree: NativeTree, train32, queries32, thr: Thresholds, *,
         mode = (mode & ~(NEED_DISTANCE | SORT)) | COUNT_ONLY
     if not screen:
         mode |= _NO_SCREEN
+    if not (ordered or need_distance or sort):
+        mode |= _UNORDERED
     capsule = native.tree_query(tree._capsule, queries32, threshold_tuple(thr), int(q_offset),
                                 bool(exclude_self), mode, workers)
     return NativeResult(capsule, workers)
-
-
-def tree_query_csr(tree: NativeTree, train32, queries32, thr: Thresholds, *,
-                   exclude_self: bool = False, q_offset: int = 0, need_distance: bool = True,
-                   sort: bool = False, threads: int | None = None, route: str = "tree",
-                   screen: bool = True) -> RadiusCSR:
-    """Two-pass mode for dense outputs: count, then fill the exact-size CSR directly.
-
-    Peak memory is the CSR itself plus one row of scratch per task; the tree is
-    traversed twice.
-    """
-    native = _require()
-    queries32 = _check_tree(tree, train32, queries32)
-    workers = _threads(threads)
-    counted = tree_query(tree, None, queries32, thr, exclude_self=exclude_self,
-                         q_offset=q_offset, threads=workers, count_only=True, screen=screen)
-    counts = counted.counts()
-    del counted
-    indptr = np.zeros(len(queries32) + 1, dtype=INDEX_DTYPE)
-    np.cumsum(counts, out=indptr[1:])
-    nnz = int(indptr[-1])
-    indices = np.empty(nnz, dtype=INDEX_DTYPE)
-    need = need_distance or sort
-    distances = np.empty(nnz, dtype=np.float64) if need else None
-    mode = _mode(thr, need_distance=need, sort=sort) | TWO_PASS | (0 if screen else _NO_SCREEN)
-    native.tree_fill(tree._capsule, queries32, threshold_tuple(thr), int(q_offset),
-                     bool(exclude_self), mode, workers, indptr, indices, distances)
-    return RadiusCSR(indptr, indices, distances, route)
 
 
 def tree_pilot(tree: NativeTree, queries32, R2: float, visit_cap: int,
@@ -431,11 +360,19 @@ def integer_gram_parts(train, queries, train_norms, thr, *, q_offset, exclude_se
         block = queries[start:start + block_rows]
         norms = np.einsum("ij,ij->i", block, block)
         tile = products[:len(block)]
-        np.matmul(block, train.T, out=tile)
+        with np.errstate(all="ignore"):  # NumPy 2.2 on Accelerate sets spurious flags
+            np.matmul(block, train.T, out=tile)
         capsule = native.integer_gram(tile, train_norms, norms, params,
                                       q_offset + start, exclude_self, mode, workers)
         parts.append(NativeResult(capsule, workers))
     return parts
+
+
+def row_views(indptr, values) -> np.ndarray:
+    """An object array of 1-d views of ``values``, one per CSR row."""
+    out = np.empty(len(indptr) - 1, dtype=object)
+    _require().row_views(values, np.ascontiguousarray(indptr, dtype=INDEX_DTYPE), out)
+    return out
 
 
 def finish_mask(train32, queries32, mask, thr, *, q_offset, exclude_self, need_distance,

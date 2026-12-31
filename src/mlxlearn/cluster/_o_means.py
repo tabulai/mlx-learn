@@ -25,13 +25,17 @@ from numbers import Integral
 import mlx.core as mx
 import numpy as np
 
+from mlxlearn_device._mlx_release import gpu_info
+
+from .._common.device import use_device
 from .._kernels.e_means import (
-    assign,
-    batch_stats,
-    ema_update,
+    add_totals,
+    batch_totals,
+    ema_totals,
     gather_bf16,
-    removal_stats,
-    removal_update,
+    removal_scale,
+    removal_totals,
+    removal_update_totals,
     selected_distances,
 )
 from .._kernels.o_means import (
@@ -42,7 +46,6 @@ from .._kernels.o_means import (
     record_splits,
     reroute_stats,
     sorted_mirror,
-    tiled_scan_available,
     two_level_assign,
 )
 from ._e_means import (
@@ -52,14 +55,16 @@ from ._e_means import (
     EMeans,
     PreparedEMeansFit,
     _normalize,
-    _search_chunks,
     epoch_seed,
     removal_plan,
     revive,
     revive_by_cost,
     split_plan,
+    steps_per_submission,
 )
+from ._inputs import configuration_signature
 from ._o_schedule import closing_weight, expected_fraction, resolve_schedule
+from ._orders import pass_orders
 from ._recipe import scheduled_alpha
 
 # Largest centroid count of the two-level search: its cell sort stays inside
@@ -85,14 +90,14 @@ _VALIDATED_DEVICES = frozenset(_SHORT_FIT_FRACTION)
 
 
 def _device_name():
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    info = gpu_info()
     return info.get("device_name")
 
 
 @lru_cache(maxsize=1)
 def _two_level_device():
-    """Whether the fast two-level scan is validated on this GPU."""
-    return _device_name() in _VALIDATED_DEVICES and tiled_scan_available()
+    """Whether the two-level search is validated on this GPU."""
+    return _device_name() in _VALIDATED_DEVICES
 
 
 @lru_cache(maxsize=1)
@@ -196,8 +201,9 @@ class OMeans(EMeans):
 
     Labels captured during training come from the approximate search against
     moving centroids. ``labels_``, ``predict`` and ``score`` always use a full
-    search. Batch sums use float32 atomics, so repeated fits can differ in
-    the last bits. This estimator requires MLX's Metal GPU.
+    search. Batch sums are exact fixed-point totals, so a fixed
+    ``random_state`` repeats a fit bit for bit on the same machine. This
+    estimator requires MLX's Metal GPU.
     """
 
     recipe = "faiss"
@@ -259,13 +265,9 @@ class OMeans(EMeans):
         ):
             raise ValueError("assignment_batch_size must be a positive integer or None")
 
-    def _assign(self, data, centers, *, second=False):
-        """Full search over every centroid, used outside the training search."""
-        if self.precision != "bfloat16":
-            data, centers = data - self._offset_mx, centers - self._offset_mx
-        return assign(data, centers, batch_size=self.assignment_batch_size,
-                      method="auto", precision=self.precision,
-                      **({"second": True} if second else {}))
+    def _assign(self, data, centers, *, second=False, queued=False):
+        """Full search over every centroid."""
+        return super()._assign(data, centers, second=second, queued=queued, method="auto")
 
     def _resolve_recipe(self, n, d):
         recipe = resolve_schedule(
@@ -315,7 +317,7 @@ class OMeans(EMeans):
         """Recipe entry naming what a move does to the closing mean ``closing`` names."""
         return {"closing_moves": "rerouted_rows"}
 
-    def _sort_out_closing(self, data, order, log, centers, batches, search, padded):
+    def _sort_out_closing(self, prepared, order, log, batches, centers, search):
         """Sort out the closing rows of a fit whose centroids moved while they were assigned.
 
         ``order`` lists the closing rows in the order of assignment and
@@ -331,30 +333,20 @@ class OMeans(EMeans):
         sums, and the rows each centroid holds in the end are counted batch
         by batch with integer atomics, as exactly as training counts them.
         The host reads the revival checks and one row mask, which finds the
-        stale rows. The full search and the
-        BF16 gather are compiled per number of rows: ``padded`` pads the calls
-        that assign the stale rows to sizes that recur, and the two-level
-        search, which takes any number of rows, gathers them without that
-        kernel. Returns what :func:`reroute_stats` returns for the moved rows,
+        stale rows. Returns what :func:`reroute_stats` returns for the moved rows,
         the weight each centroid holds, and the final labels.
         """
-        bf16, k = self.precision == "bfloat16", int(self.n_clusters)
+        data, bf16, k = prepared.data, self.precision == "bfloat16", int(self.n_clusters)
         labels, stale, since, splits = log.finish()
         counted = current = labels
         positions = np.flatnonzero(np.asarray(stale))
         if positions.size:
             batch_size = self.recipe_["batch_size"]
-            chunks = (_search_chunks(positions.size, batch_size) if padded else
-                      [(min(batch_size, positions.size - start),) * 2
-                       for start in range(0, positions.size, batch_size)])
-            found, start = [], 0
-            for taken, size in chunks:
-                rows = order[mx.array(np.resize(positions[start:start + taken], size).astype(np.int32))]
-                batch = data[rows].astype(mx.bfloat16) if bf16 and not padded else (
-                    gather_bf16(data, rows) if bf16 else data[rows])
-                found.append(search(batch)[:taken])
+            found = []
+            for start in range(0, positions.size, batch_size):
+                rows = order[mx.array(positions[start:start + batch_size].astype(np.int32))]
+                found.append(search(gather_bf16(data, rows) if bf16 else data[rows]))
                 mx.eval(found[-1])
-                start += taken
             found = (found[0] if len(found) == 1 else mx.concatenate(found)).astype(mx.uint32)
             # The stale rows take what was found for them, in their order.
             rank = mx.cumsum(stale.astype(mx.int32)) - 1
@@ -362,7 +354,8 @@ class OMeans(EMeans):
             counted = mx.where(stale, mx.array(UNCOUNTED, mx.uint32), labels)
         weights = None if batches is None else mx.array(np.repeat(
             np.array([weight for weight, _ in batches], np.float32), [rows for _, rows in batches]))
-        moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights, half=bf16)
+        moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights,
+                                      half=bf16, reach=prepared.reach)
         if batches is None:
             return moved, histogram(routed, k).astype(mx.float32), routed
         # One float32 accumulator per centroid over the whole fit would round
@@ -391,10 +384,10 @@ class OMeans(EMeans):
         then, one int32 per centroid each; where they would exceed 128 MiB
         (512 checks at 65,536 centroids) they are read back during training.
         """
-        if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != self._configuration_signature():
+        if not isinstance(prepared, PreparedEMeansFit) or prepared.signature != configuration_signature(self):
             raise ValueError("prepared inputs do not match this estimator configuration")
         started = time.perf_counter()
-        with mx.stream(mx.gpu):
+        with use_device("gpu"):
             data, centers = prepared.data, prepared.initial
             n, d = data.shape
             k = int(self.n_clusters)
@@ -409,6 +402,8 @@ class OMeans(EMeans):
             recency = recipe["closing"] == "recency_weighted"
             cell_count, n_probe = recipe["n_cells"], recipe["n_probe"]
             batch_size = recipe["batch_size"]
+            group = 1 if two_level else steps_per_submission(batch_size, k, d, self.precision)
+            pending = []
             mass = mx.full((k,), recipe["init_usage"], dtype=mx.float32)
             split_rng = np.random.RandomState(prepared.seed)
             cell_rng = np.random.RandomState((prepared.seed * 7919 + 17) % 2**32)
@@ -423,13 +418,15 @@ class OMeans(EMeans):
             if cost:
                 # Unit starting axes from a fixed key, so that a seed's fit repeats.
                 axes = _normalize(mx.random.normal((k, d), key=mx.random.key(prepared.seed)))
+                cost_scale = removal_scale(prepared.reach, batch_size)
                 long_axis, removal = mx.zeros((k, d), mx.float32), mx.zeros((k,), mx.float32)
                 # The rows behind the closing mean are sorted out when training ends.
                 closing_log, window, weights = ClosingLog(k), [], []
+            orders = pass_orders((epoch_seed(prepared.seed, epoch, distinct=cost)
+                                  for epoch in range(len(recipe["epoch_rows"]))), n)
             for epoch, rows in enumerate(recipe["epoch_rows"]):
                 epoch_start = time.perf_counter()
-                order = mx.array(np.random.RandomState(
-                    epoch_seed(prepared.seed, epoch, distinct=cost)).permutation(n), dtype=mx.int32)
+                order = mx.array(next(orders))
                 objectives, evaluations = [], []
                 # Comparisons of the searches alone; cell builds are amortized.
                 scans, scanned_rows = [], 0
@@ -438,7 +435,6 @@ class OMeans(EMeans):
                     batch_order = order[start:min(start + batch_size, rows)]
                     count = batch_order.shape[0]
                     batch = gather_bf16(data, batch_order) if bf16 else data[batch_order]
-                    pending = []
                     if two_level:
                         # Most splits happen during the first pass: re-file the
                         # centroids after every revival check there, so that new
@@ -474,19 +470,19 @@ class OMeans(EMeans):
                         scanned_rows += count
                     else:
                         if cost:
-                            labels, distances, margins = self._assign(batch, centers, second=True)
+                            labels, distances, margins = self._assign(batch, centers, second=True, queued=True)
                         else:
-                            labels, distances = self._assign(batch, centers)
+                            labels, distances = self._assign(batch, centers, queued=True)
                         evaluations.append(mx.array(float(count * k)))
                     rows_done += count
-                    sums, counts = batch_stats(batch, labels, k)
+                    totals = batch_totals(batch, labels, k, prepared.scale)
                     if cost:
-                        axis_sums, costs = removal_stats(batch, labels, margins, centers, axes)
+                        moments = removal_totals(batch, labels, margins, centers, axes, cost_scale)
                     objectives.append(mx.sum(distances))
                     omega = closing_weight(recipe, n, epoch, rows_done)
                     if omega is not None:
-                        close_sums = close_sums + (sums if omega == 1.0 else omega * sums)
-                        close_counts = close_counts + (counts if omega == 1.0 else omega * counts)
+                        close_sums, close_counts = add_totals(
+                            close_sums, close_counts, totals, prepared.scale, omega)
                         if cost:
                             closing_log.rows(labels)
                             weights.append((omega, count))
@@ -495,15 +491,13 @@ class OMeans(EMeans):
                         final_labels.append(labels)
                     alpha = scheduled_alpha(recipe["alpha0"], step, recipe["total_steps"])
                     previous_mass = mass
-                    if bf16:
-                        centers, mass = ema_update(centers, mass, sums, counts, alpha, decay=1.0 - alpha)
-                    else:
-                        centers, mass = ema_update(centers, mass, sums, counts, alpha)
+                    centers, mass = ema_totals(centers, mass, totals, prepared.scale, alpha,
+                                               decay=1.0 - alpha if bf16 else None)
                     if alpha == 1.0:
-                        mass = mx.where(counts > 0, mass, previous_mass)
+                        mass = mx.where(mass > 0, mass, previous_mass)
                     if cost:
-                        long_axis, removal, axes, lengths = removal_update(
-                            long_axis, removal, axis_sums, costs, axes, alpha)
+                        long_axis, removal, axes, lengths = removal_update_totals(
+                            long_axis, removal, moments, cost_scale, axes, alpha)
                     check = (step + 1) % recipe["check_unused_every"] == 0
                     if check and cost:
                         plan = removal_plan(removal, mass, lengths)
@@ -539,8 +533,10 @@ class OMeans(EMeans):
                         pending.extend(recorded)
                     if (capture_assignments and epoch == last_epoch) or (cost and omega is not None):
                         pending.append(labels)
-                    mx.async_eval(*pending)
                     step += 1
+                    if step % group == 0 or start + batch_size >= rows:
+                        mx.async_eval(*pending)
+                        pending = []
                     if guarded and two_level and step in (1, recipe["check_unused_every"]):
                         if float(mx.sum(mx.stack(scans)).item()) > _AUTO_MAX_FRACTION * scanned_rows * k:
                             two_level, recipe["search_fallback_step"] = False, step
@@ -584,8 +580,8 @@ class OMeans(EMeans):
                     def search(batch):
                         return self._assign(batch, centers)[0]
                 moved, held, rerouted = self._sort_out_closing(
-                    data, window[0] if len(window) == 1 else mx.concatenate(window), closing_log, centers,
-                    weights if recency else None, search, padded=not two_level)
+                    prepared, window[0] if len(window) == 1 else mx.concatenate(window), closing_log,
+                    weights if recency else None, centers, search)
                 # A centroid's sums follow its rows: what moved, measured from
                 # its position, and its position times the weight it gained.
                 close_sums = close_sums + moved + centers * (held - close_counts)[:, None]

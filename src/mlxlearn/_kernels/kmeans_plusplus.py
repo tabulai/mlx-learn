@@ -2,8 +2,9 @@
 
 Each k-means++ step compares every row with a few candidate centers, but only
 rows nearer to a candidate than to their current center change anything. The
-screens prove most (candidate, row) pairs unchanged in float32 and return the
-rest for the host to evaluate with its reference float64 arithmetic.
+screens prove most (candidate, row) pairs unchanged in float32 and evaluate the
+others in double-float arithmetic. Only pairs whose reference value that cannot
+settle are left for the host's float64 arithmetic.
 
 :func:`candidate_screen` reads every row. :func:`projected_screen` first
 bounds each distance from below in a low-dimensional image of the rows and
@@ -15,6 +16,8 @@ from __future__ import annotations
 from functools import lru_cache
 
 import mlx.core as mx
+
+from mlxlearn_device._mlx_release import metal_kernel
 
 # A pair is proved unchanged when
 #
@@ -28,32 +31,83 @@ import mlx.core as mx
 # arithmetic itself. ``e2`` bounds the error of the host's float64 expansion
 # |x|^2 - 2 x.c + |c|^2, at most 2 (D + 2) 2^-53 (|x|^2 + |c|^2), doubled; the
 # norm inputs are upper bounds. ``tiny`` covers products lost to underflow.
-# The same slack brackets the reference's float32 distance of an unproved
-# pair: it lies between max(s - slack, 0) and s + slack.
+# Other pairs are summed again as double-float numbers (``kpp_bracket``), which
+# brackets the reference's float32 distance, nearly always by equal ends.
 _HEADER = r"""
 inline float kpp_expansion(uint D) { return float(4 * (D + 2)) * 0x1p-53f; }
 inline float kpp_tiny(uint D) { return float(4 * (D + 16)) * FLT_MIN; }
 inline float kpp_slack(float s, float norms, uint D) {
     return s * (float(2 * (D + 16)) * 0x1p-24f) + norms * kpp_expansion(D) + kpp_tiny(D);
 }
+// The sum over LANES neighboring threads; all of them get the same bits.
+template <uint LANES>
+inline float kpp_total(float s) {
+    for (ushort step = LANES / 2; step > 0; step /= 2) s += simd_shuffle_xor(s, step);
+    return s;
+}
 inline float4 kpp_load(const device float* p) { return float4(*(const device packed_float4*)p); }
+
+// Adds the squares of four differences a - b to four double-float sums.
+// Every step below is an error-free transformation except the products of
+// low parts, so each term and each addition errs by less than 2^-44 of the sum.
+inline void kpp_accumulate(float4 a, float4 b, thread float4& high, thread float4& low) {
+    const float4 h = a - b, bb = h - a;
+    const float4 l = (a - (h - bb)) - (b + bb);
+    const float4 p = h * h;
+    const float4 e = fma(h, h, -p) + 2.0f * h * l;
+    const float4 s = high + p, v = s - high;
+    const float4 r = low + (((high - (s - v)) + (p - v)) + e);
+    high = s + r;
+    low = r - (high - s);
+}
+// Sum of two double-float numbers, normalized.
+inline float2 kpp_add(float2 a, float2 b) {
+    const float s = a.x + b.x, v = s - a.x;
+    const float r = ((a.x - (s - v)) + (b.x - v)) + a.y + b.y;
+    const float x = s + r;
+    return float2(x, r - (x - s));
+}
+// Bounds of the reference's float32 distance between two rows. They are equal
+// unless a rounding boundary lies within the error of the double-float sum and
+// of the reference's float64 expansion. LANES neighboring threads of a SIMD group
+// share the features, four at a time, and all return the same bounds.
+template <uint LANES>
+inline float2 kpp_bracket(const device float* row, const device float* other, float norms, uint D, ushort thread_id) {
+    float4 high = float4(0.0f), low = float4(0.0f);
+    const ushort lane = thread_id % LANES;
+    uint f = 4 * lane;
+    for (; f + 4 <= D; f += 4 * LANES) kpp_accumulate(kpp_load(row + f), kpp_load(other + f), high, low);
+    if (f < D) {
+        float4 a = float4(0.0f), b = float4(0.0f);
+        for (uint j = 0; f + j < D; ++j) { a[j] = row[f + j]; b[j] = other[f + j]; }
+        kpp_accumulate(a, b, high, low);
+    }
+    float2 sum = kpp_add(kpp_add(float2(high.x, low.x), float2(high.y, low.y)),
+                         kpp_add(float2(high.z, low.z), float2(high.w, low.w)));
+    for (ushort step = LANES / 2; step > 0; step /= 2) sum = kpp_add(sum, simd_shuffle_xor(sum, step));
+    if (LANES > 1) sum = simd_shuffle(sum, ushort(thread_id - lane));
+    const float error = sum.x * (float(D + 16) * 0x1p-44f) + norms * kpp_expansion(D) + kpp_tiny(D);
+    return float2(sum.x + (sum.y - error), sum.x + (sum.y + error));
+}
 """
 
-# One thread per row accumulates the direct differences to every candidate, so
-# the input is read once per step. Unproved pairs store their bracket, capped
-# by the row's bounds, and set the candidate's bit in the row's mask;
-# ``touched`` flags rows with any such pair, as bytes NumPy scans quickly.
+# One thread per row, or eight for a wide one, accumulate the direct differences
+# to every candidate, so the input is read once per step. Unproved
+# pairs store their bracket, capped by the row's bounds. If its ends differ, the
+# pair is open and sets the candidate's bit in the row's mask; ``touched`` flags
+# rows with any open pair, as bytes NumPy scans quickly.
 _SCREEN = r"""
     const uint N = shape[0], D = shape[1];
-    const uint i = thread_position_in_grid.x;
+    const uint i = thread_position_in_grid.x / LANES;
     if (i >= N) return;
+    const uint lane = thread_index_in_simdgroup % LANES;
     const device float* row = x + size_t(i) * D;
     float4 wide[T];
     float narrow[T];
     #pragma clang loop unroll(full)
     for (uint t = 0; t < T; ++t) { wide[t] = float4(0.0f); narrow[t] = 0.0f; }
-    uint f = 0;
-    for (; f + 4 <= D; f += 4) {
+    uint f = 4 * lane;
+    for (; f + 4 <= D; f += 4 * LANES) {
         const float4 value = kpp_load(row + f);
         #pragma clang loop unroll(full)
         for (uint t = 0; t < T; ++t) {
@@ -72,14 +126,23 @@ _SCREEN = r"""
     uint open = 0;
     #pragma clang loop unroll(full)
     for (uint t = 0; t < T; ++t) {
-        const float s = (wide[t].x + wide[t].y) + (wide[t].z + wide[t].w) + narrow[t];
+        const float s = kpp_total<LANES>((wide[t].x + wide[t].y) + (wide[t].z + wide[t].w) + narrow[t]);
         const float slack = kpp_slack(s, norms[i] + norms[ids[t]], D);
-        const bool unchanged = s - slack >= above;
+        bool unchanged = s - slack >= above, settled = unchanged;
+        float2 bracket = float2(0.0f);
+        if (!unchanged) {
+            bracket = kpp_bracket<LANES>(row, x + size_t(ids[t]) * D, norms[i] + norms[ids[t]], D,
+                                         thread_index_in_simdgroup);
+            unchanged = bracket.x >= above;
+            settled = unchanged || bracket.x == bracket.y;
+        }
+        open |= settled ? 0u : (1u << t);
+        if (lane > 0) continue;
         const size_t at = size_t(t) * N + i;
-        table[at] = unchanged ? below : min(below, max(s - slack, 0.0f));
-        table[size_t(T) * N + at] = unchanged ? above : min(above, s + slack);
-        open |= unchanged ? 0u : (1u << t);
+        table[at] = unchanged ? below : min(below, max(bracket.x, 0.0f));
+        table[size_t(T) * N + at] = unchanged ? above : min(above, bracket.y);
     }
+    if (lane > 0) return;
     mask[i] = open;
     touched[i] = open != 0u;
 """
@@ -96,8 +159,9 @@ _SCREEN = r"""
 # root covers its rounding and sigma, which the host keeps below 1 + 2^-22.
 #
 # Pairs that fail it need the full rows. Each thread group of G rows packs its
-# failed pairs into one list, shares them out evenly among its threads, and
-# settles them as the dense screen does, storing their table entries. A
+# failed pairs into one list, shares them out evenly among teams of eight
+# threads, and settles them as the dense screen does, storing their table
+# entries. A
 # group's work thus follows its number of failed pairs: with none left, only
 # the images are read, and with all of them the kernel does the dense screen's
 # work.
@@ -151,14 +215,15 @@ _PROJECTED = r"""
     for (uint t = 0; t < T; ++t)
         if ((failed >> t) & 1u) list[at++] = ushort((tid << 5) | t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint p = tid; p < total; p += G) {
+    const uint lane = thread_index_in_simdgroup % LANES;
+    for (uint p = (simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup) / LANES; p < total; p += G / LANES) {
         const uint pair = list[p];
         const uint r = first + (pair >> 5), t = pair & 31u;
         const device float* row = x + size_t(r) * D;
         const device float* other = x + size_t(ids[t]) * D;
         float4 wide = float4(0.0f), second = float4(0.0f);
-        uint f = 0;
-        for (; f + 8 <= D; f += 8) {
+        uint f = 8 * lane;
+        for (; f + 8 <= D; f += 8 * LANES) {
             const float4 a = kpp_load(row + f) - kpp_load(other + f);
             const float4 b = kpp_load(row + f + 4) - kpp_load(other + f + 4);
             wide += a * a;
@@ -170,14 +235,21 @@ _PROJECTED = r"""
             narrow += delta * delta;
         }
         wide += second;
-        const float s = (wide.x + wide.y) + (wide.z + wide.w) + narrow;
+        const float s = kpp_total<LANES>((wide.x + wide.y) + (wide.z + wide.w) + narrow);
         const float slack = kpp_slack(s, norms[r] + norms[ids[t]], D);
         const float below = low[r], above = high[r];
-        const bool unchanged = s - slack >= above;
+        bool unchanged = s - slack >= above, settled = unchanged;
+        float2 bracket = float2(0.0f);
+        if (!unchanged) {
+            bracket = kpp_bracket<LANES>(row, other, norms[r] + norms[ids[t]], D, thread_index_in_simdgroup);
+            unchanged = bracket.x >= above;
+            settled = unchanged || bracket.x == bracket.y;
+        }
+        if (lane > 0) continue;
         const size_t entry = size_t(t) * N + r;
-        table[entry] = unchanged ? below : min(below, max(s - slack, 0.0f));
-        table[size_t(T) * N + entry] = unchanged ? above : min(above, s + slack);
-        verdict[p] = unchanged ? uchar(0) : uchar(1);
+        table[entry] = unchanged ? below : min(below, max(bracket.x, 0.0f));
+        table[size_t(T) * N + entry] = unchanged ? above : min(above, bracket.y);
+        verdict[p] = settled ? uchar(0) : uchar(1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!valid) return;
@@ -187,7 +259,7 @@ _PROJECTED = r"""
     #pragma clang loop unroll(full)
     for (uint t = 0; t < T; ++t) {
         if ((failed >> t) & 1u) {
-            // Settled above, by the thread that also stored its table entries.
+            // Settled above, by the threads that also stored its table entries.
             open |= verdict[at++] == uchar(0) ? 0u : (1u << t);
         } else {
             const size_t entry = size_t(t) * N + i;
@@ -201,40 +273,26 @@ _PROJECTED = r"""
 
 _GROUP = 256
 
-# The error bounds assume IEEE rounding of every float32 operation.
-_SAFE = {"math_mode": "safe"}
-
 
 @lru_cache(None)
 def _kernel(name):
     if name == "screen":
-        return mx.fast.metal_kernel(
-            name="kmeans_plusplus_screen", input_names=["x", "low", "high", "norms", "ids", "shape"],
-            output_names=["table", "mask", "touched"], source=_SCREEN, header=_HEADER,
-            compile_options=_SAFE)
+        return metal_kernel(
+            name="kmeans_plusplus_screen_df", input_names=["x", "low", "high", "norms", "ids", "shape"],
+            output_names=["table", "mask", "touched"], source=_SCREEN, header=_HEADER)
     if name == "projected":
-        return mx.fast.metal_kernel(
-            name="kmeans_plusplus_projected",
+        return metal_kernel(
+            name="kmeans_plusplus_projected_df",
             input_names=["x", "z", "eps", "low", "high", "norms", "ids", "shape"],
             output_names=["table", "mask", "touched", "settled"], source=_PROJECTED,
-            header=_HEADER, compile_options=_SAFE)
+            header=_HEADER)
     raise ValueError(name)
 
 
-@lru_cache(maxsize=1)
-def _safe_math():
-    try:
-        _kernel("screen")
-    except TypeError:
-        # Earlier supported MLX releases cannot select Metal's safe math mode.
-        return False
-    return True
-
-
 def screen_supported(n, d, trials):
-    """Whether the screens cover this problem on this MLX release."""
+    """Whether the screens cover this problem."""
     # Inputs shorter than eight elements are bound in another address space.
-    return n >= 8 and trials <= 32 and n <= 2**32 - 1 and _safe_math()
+    return n >= 8 and trials <= 32 and n <= 2**32 - 1
 
 
 def candidate_ids(ids):
@@ -259,14 +317,18 @@ def candidate_screen(x, low, high, norms, ids, trials):
     ``table[0, t, i]`` and ``table[1, t, i]`` bound row ``i``'s closest
     distance once candidate ``t`` is added. Where the candidate provably
     leaves the row unchanged they are ``low[i]`` and ``high[i]``; otherwise
-    bit ``t`` of ``mask[i]`` is set and they bracket the smaller of the row's
-    bounds and the reference's float32 distance to the candidate.
+    they bracket the smaller of the row's bounds and the reference's float32
+    distance to the candidate. Bit ``t`` of ``mask[i]`` is set where that
+    distance is not settled, so that the host has to evaluate it.
     ``touched[i]`` is 1 where ``mask[i]`` is nonzero.
     """
     n, d = x.shape
+    # A thread per row leaves most of the GPU idle when rows are few and wide.
+    # Lanes read the candidates more often, which costs more with many rows.
+    lanes = 8 if d >= 64 and n * trials <= 3000 * d else 1
     return _kernel("screen")(
-        inputs=[x, low, high, norms, ids, _shape(n, d)], template=[("T", trials)],
-        grid=(n, 1, 1), threadgroup=(64, 1, 1),
+        inputs=[x, low, high, norms, ids, _shape(n, d)], template=[("T", trials), ("LANES", lanes)],
+        grid=(-(-n * lanes // 64) * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(2, trials, n), (n,), (n,)],
         output_dtypes=[mx.float32, mx.uint32, mx.uint8], stream=mx.gpu)
 
@@ -278,15 +340,14 @@ def projected_screen(x, z, eps, low, high, norms, ids, trials):
     spectral norm is at most 1 + 2^-22, and ``eps`` (n,) bounds each image's
     distance from its exact value; ``m`` is a multiple of four. The first
     three outputs have the meaning of :func:`candidate_screen`'s: a pair is
-    left open only if the full rows cannot prove it unchanged either. The
-    fourth, ``settled``, counts per thread group the pairs that needed the
-    full rows.
+    left open only if the full rows cannot settle it either. The fourth,
+    ``settled``, counts per thread group the pairs that needed the full rows.
     """
     n, d = x.shape
     groups = -(-n // _GROUP)
     return _kernel("projected")(
         inputs=[x, z, eps, low, high, norms, ids, _shape(n, d, z.shape[1])],
-        template=[("T", trials), ("G", _GROUP)],
+        template=[("T", trials), ("G", _GROUP), ("LANES", 8)],
         grid=(groups * _GROUP, 1, 1), threadgroup=(_GROUP, 1, 1),
         output_shapes=[(2, trials, n), (n,), (n,), (groups,)],
         output_dtypes=[mx.float32, mx.uint32, mx.uint8, mx.uint32], stream=mx.gpu)

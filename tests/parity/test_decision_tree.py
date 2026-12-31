@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from sklearn.tree import DecisionTreeClassifier as SkDecisionTreeClassifier
 
+from mlxlearn import clear_backend_diagnostics, get_backend_diagnostics
 from mlxlearn.tree import DecisionTreeClassifier, _classification, _structure
 
 
@@ -298,7 +299,10 @@ def test_binary_columns_pure_mixed_negative_zero_subnormal_and_nonfinite(monkeyp
 
     X_sub_only = np.zeros((32, 1), dtype=np.float32)
     X_sub_only[16:, 0] = np.float32(1e-40)
-    assert DecisionTreeClassifier(random_state=0).fit(X_sub_only, np.arange(32) >= 16).get_depth() == 0
+    y_sub_only = np.arange(32) >= 16
+    # scikit-learn 1.7 has no tolerance and splits here; later releases do not.
+    stock_depth = SkDecisionTreeClassifier(random_state=0).fit(X_sub_only, y_sub_only).get_depth()
+    assert DecisionTreeClassifier(random_state=0).fit(X_sub_only, y_sub_only).get_depth() == stock_depth
 
     # Non-finite entries in an otherwise {0, 1} column must be rejected.
     for bad in (np.nan, np.inf, -np.inf):
@@ -383,18 +387,18 @@ def test_compact_cpu_plan_nan_routing_float64_overflow_and_lifecycle(monkeypatch
     y = rng.integers(3, size=256, dtype=np.int32)
     model = DecisionTreeClassifier(max_depth=6, random_state=4).fit(X, y)
     assert model.tree_.node_count >= 16
-    assert "_cpu_plan" not in vars(model)
+    assert model.tree_._plan is None
 
     # Trigger lazy _cpu_plan via predict_proba (payload=None), then reuse across predict/apply/path.
     q32 = rng.standard_normal((131, 8), dtype=np.float32)
     q64 = q32.astype(np.float64)
     proba = model.predict_proba(q32)
-    assert "_cpu_plan" in vars(model)
-    plan = model._cpu_plan
+    assert model.tree_._plan is not None
+    plan = model.tree_._plan
     pred32 = model.predict(q32)
     pred64 = model.predict(q64)
     leaves64 = model.apply(q64)
-    assert model._cpu_plan is plan
+    assert model.tree_._plan is plan
 
     # NaN routing with check_input=False across >8 rows (8-lane ILP loop + scalar tail).
     q32_nan = q32.copy()
@@ -429,10 +433,10 @@ def test_compact_cpu_plan_nan_routing_float64_overflow_and_lifecycle(monkeypatch
 
     # Pickle and refit both drop the unpicklable capsule.
     restored = pickle.loads(pickle.dumps(model))
-    assert "_cpu_plan" not in vars(restored)
+    assert restored.tree_._plan is None
     np.testing.assert_array_equal(restored.predict(q32), pred32)
     model.fit(X, y)
-    assert "_cpu_plan" not in vars(model)
+    assert model.tree_._plan is None
 
 
 def test_native_encode_labels_dtypes_gaps_and_fallbacks():
@@ -483,3 +487,64 @@ def test_native_encode_labels_dtypes_gaps_and_fallbacks():
         exp_classes = np.unique(y_fb)
         assert clf.classes_.dtype == exp_classes.dtype
         np.testing.assert_array_equal(clf.classes_, exp_classes)
+
+
+def _assert_same_tree(ours, stock):
+    for name in ("children_left", "children_right", "feature", "threshold", "impurity",
+                 "n_node_samples", "weighted_n_node_samples", "value"):
+        np.testing.assert_array_equal(getattr(ours, name), getattr(stock, name), err_msg=name)
+
+
+@pytest.mark.parametrize("params", [
+    {},
+    {"max_depth": 4, "min_samples_leaf": 3},
+    {"class_weight": "balanced"},
+    {"min_weight_fraction_leaf": 0.02},
+    {"ccp_alpha": 0.002},
+])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_uneven_sample_weights_give_the_same_tree_as_stock(params, dtype):
+    # The order in which scikit-learn adds up weights decides near-ties.
+    rng = np.random.default_rng(7)
+    X = np.round(rng.normal(size=(400, 6)), 1).astype(dtype)
+    y = rng.integers(0, 3, 400)
+    weights = rng.uniform(0.1, 3, 400)
+    weights[::9] = 0
+    for seed in range(5):
+        model = DecisionTreeClassifier(random_state=seed, **params).fit(X, y, sample_weight=weights)
+        ref = SkDecisionTreeClassifier(random_state=seed, **params).fit(X, y, sample_weight=weights)
+        _assert_same_tree(model.tree_, ref.tree_)
+        np.testing.assert_array_equal(model.predict_proba(X), ref.predict_proba(X))
+        assert model.max_features_ == ref.max_features_ and model.n_outputs_ == ref.n_outputs_
+
+
+def test_uneven_weights_without_the_forest_extension(monkeypatch, multiclass_data):
+    X, y, grid = multiclass_data
+    weights = np.linspace(0.5, 2, len(X))
+    monkeypatch.setattr(_classification, "_forest_engine_available", lambda: False)
+    model = DecisionTreeClassifier(random_state=0).fit(X, y, sample_weight=weights)
+    ref = SkDecisionTreeClassifier(random_state=0).fit(X, y, sample_weight=weights)
+    np.testing.assert_array_equal(model.predict(grid), ref.predict(grid))
+    np.testing.assert_allclose(model.predict_proba(grid), ref.predict_proba(grid))
+
+
+@pytest.mark.parametrize("weights", [None, "equal", "uneven"])
+def test_random_state_instances_are_consumed_like_stock(weights):
+    rng = np.random.default_rng(3)
+    X, y = rng.integers(0, 4, (200, 6)).astype(float), rng.integers(0, 3, 200)
+    sample_weight = {None: None, "equal": np.full(200, 2.0), "uneven": rng.uniform(0.5, 2, 200)}[weights]
+    ours, stock = np.random.RandomState(5), np.random.RandomState(5)
+    for _ in range(3):
+        model = DecisionTreeClassifier(random_state=ours).fit(X, y, sample_weight=sample_weight)
+        ref = SkDecisionTreeClassifier(random_state=stock).fit(X, y, sample_weight=sample_weight)
+        np.testing.assert_array_equal(model.tree_.feature, ref.tree_.feature)
+    assert ours.randint(2**31) == stock.randint(2**31)
+
+
+def test_weighted_fit_records_one_event_under_the_estimators_name(multiclass_data):
+    X, y, _ = multiclass_data
+    clear_backend_diagnostics()
+    DecisionTreeClassifier().fit(X, y, sample_weight=np.linspace(0.5, 2, len(X)))
+    assert [(e.estimator, e.operation) for e in get_backend_diagnostics()] == [
+        ("DecisionTreeClassifier", "fit")
+    ]

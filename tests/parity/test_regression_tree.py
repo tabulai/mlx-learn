@@ -10,13 +10,16 @@ from mlxlearn.ensemble._forest_regression import (
     _ForestRegressionTree,
     native_predict,
 )
-from mlxlearn.tree import DecisionTreeRegressor
+from mlxlearn.tree import DecisionTreeRegressor, _structure
 
 
 @pytest.mark.skipif(native_predict is None, reason="requires the packed tree walker")
 @pytest.mark.parametrize(
     "estimator, reference",
-    [(DecisionTreeRegressor, SklearnDecisionTreeRegressor), (_ForestExtraRegressionTree, ExtraTreeRegressor)],
+    [
+        (DecisionTreeRegressor, SklearnDecisionTreeRegressor),
+        (_ForestExtraRegressionTree, ExtraTreeRegressor),
+    ],
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("outputs", [1, 3])
@@ -35,7 +38,7 @@ def test_packed_tree_queries_preserve_lazy_values(estimator, reference, dtype, o
     np.testing.assert_array_equal(model.apply(query), ref.apply(query))
     assert (model.decision_path(query) != ref.decision_path(query)).nnz == 0
     assert model.tree_._value_cache is None
-    assert model._plans.cpu is None
+    assert model.tree_._leaf_plans is None
 
     # The value array becomes authoritative once exposed to the caller.
     model.tree_.value[...] += 2.0
@@ -54,6 +57,68 @@ def test_packed_tree_queries_defer_nonfinite_coordinates_to_validation():
         model.predict(np.array([[0.0, 1e100]]))
 
 
+@pytest.mark.skipif(
+    _structure._tree_cpu_native is None
+    or not hasattr(_structure._tree_cpu_native, "prepare_regression_query"),
+    reason="requires the indexed regression query plan",
+)
+def test_large_regression_plan_preserves_leaf_ids_and_missing_value_routing():
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(5_000, 8)).astype(np.float32)
+    y = rng.normal(size=(len(X), 2))
+    X[::19, 0] = np.nan
+    model = DecisionTreeRegressor(random_state=0).fit(X, y)
+    tree = model.tree_
+    assert tree.node_count >= 8_192
+
+    def walk(queries):
+        # Check traversal on the fitted tree. Older scikit-learn versions
+        # can learn different splits from the same multi-output NaN data.
+        rows = np.arange(len(queries))
+        leaves = np.zeros(len(queries), dtype=np.intp)
+        left, right = tree.children_left, tree.children_right
+        feature, threshold = tree.feature, tree.threshold
+        missing_left = tree.missing_go_to_left
+        queries = queries.astype(np.float32)
+        while len(rows):
+            rows = rows[left[leaves[rows]] != -1]
+            current = leaves[rows]
+            values = queries[rows, feature[current]]
+            go_left = np.where(np.isnan(values), missing_left[current], values <= threshold[current])
+            leaves[rows] = np.where(go_left, left[current], right[current])
+        return leaves
+
+    query = rng.normal(size=(3_000, X.shape[1]))
+    leaves = walk(query)
+    predictions = [model.predict(query) for _ in range(3)]
+    np.testing.assert_array_equal(model.apply(query), leaves)
+    expected_path = tree.decision_path_from_leaves(leaves)
+    assert (model.decision_path(query) != expected_path).nnz == 0
+    for prediction in predictions:
+        np.testing.assert_array_equal(prediction, tree.value[leaves, :, 0])
+
+    query[0, 0] = query[-1, 0] = np.nan
+    leaves = walk(query)
+    np.testing.assert_array_equal(model.predict(query), tree.value[leaves, :, 0])
+    np.testing.assert_array_equal(model.apply(query), leaves)
+    with np.errstate(over="ignore"), pytest.raises(ValueError, match="infinity|too large"):
+        query[-1, -1] = 1e100
+        model.predict(query)
+
+    # Replace the first right edge with one already owned by the left
+    # subtree. Forward indices alone cannot detect this invalid tree.
+    nodes = model.tree_.nodes.copy()
+    branches = np.flatnonzero(nodes["left"] >= 0)
+    nodes[0]["right"] = nodes[branches[1]]["right"]
+    assert nodes[0]["right"] != nodes[0]["left"]
+    broken = nodes.tobytes()
+    plan = _structure.native_prepare_regression_query(broken, X.shape[1])
+    with pytest.raises(ValueError, match="tree|leaf"):
+        _structure.native_predict(
+            np.zeros((5_000, X.shape[1]), dtype=np.float32), broken, None, True, False, plan
+        )
+
+
 @pytest.mark.parametrize("outputs", [1, 3])
 def test_parallel_tied_features_keep_sklearn_order(outputs):
     # Every column has more than 256 levels (presorted) but many repeated
@@ -70,7 +135,10 @@ def test_parallel_tied_features_keep_sklearn_order(outputs):
 
 @pytest.mark.parametrize(
     "estimator, reference",
-    [(DecisionTreeRegressor, SklearnDecisionTreeRegressor), (_ForestExtraRegressionTree, ExtraTreeRegressor)],
+    [
+        (DecisionTreeRegressor, SklearnDecisionTreeRegressor),
+        (_ForestExtraRegressionTree, ExtraTreeRegressor),
+    ],
 )
 @pytest.mark.parametrize("outputs", [4, 5, 9])
 def test_multi_output_split_score_rounding(estimator, reference, outputs):

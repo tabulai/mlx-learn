@@ -19,16 +19,11 @@ import scipy.sparse.linalg
 
 from mlxlearn_device._binary32 import addmm, matmul
 
-from .._common.arrays import to_numpy
-from .._common.preparation import cast_float32_checked
-from .._kernels.pca_input import pca_stats, prepare_pca_centered
-
-
-def ensure_f32_2d(array: np.ndarray) -> np.ndarray:
-    """Return ``array`` as C-contiguous float32, narrowing large float64 input in parallel."""
-    if array.dtype == np.float32:
-        return np.asarray(array, dtype=np.float32, order="C")
-    return cast_float32_checked(array)[0]
+from .._common.arrays import apply_row, row_products, to_numpy
+from .._common.preparation import cast_float32
+from .._kernels.pca_input import pca_stats
+from .._kernels.ridge_gram import symmetric_gram
+from .._kernels.ridge_host import row_major
 
 
 def to_mlx_f32(array: np.ndarray) -> mx.array:
@@ -53,6 +48,7 @@ __all__ = [
     "pca_transform",
     "pca_transform_uses_gpu",
     "solve_pca",
+    "whitening_scale",
 ]
 
 SvdSolver = Literal["auto", "full", "covariance_eigh", "arpack", "randomized"]
@@ -85,13 +81,50 @@ class PCASolution:
     mean: np.ndarray
     n_components: int
     n_samples: int
-    n_features: int
     noise_variance: float | np.floating
-    fit_svd_solver: str
     used_gpu: bool
     transformed: np.ndarray | None = None
-    device_mean: mx.array | None = None
-    device_components: mx.array | None = None
+
+
+def _orthonormal_basis(Y: np.ndarray) -> np.ndarray:
+    """Orthonormal basis of the columns of a tall host block, in the dtype of ``Y``.
+
+    Accelerate's blocked ``geqrf``, which ``scipy.linalg.qr`` runs, overruns a heap
+    buffer for some shapes on macOS 26 (float64 602 x 250 for one), so it is never
+    called here. Two rounds of Cholesky QR in float64 are also two to five times
+    faster on large blocks. Small and ill-conditioned blocks take the unblocked
+    Householder kernel, LAPACK's choice for a minimal workspace, and so do fewer
+    than eight columns, whose products are slow in Accelerate.
+    """
+    rows, cols = Y.shape
+    if rows >= cols >= 8 and Y.size >= 1 << 16:
+        Q = Y.astype(np.float64, copy=False)
+        identity = np.eye(cols)
+        # NumPy 2.2 with Accelerate raises spurious floating-point flags from matmul.
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            try:
+                for second in (False, True):
+                    gram = Q.T @ Q
+                    scale = np.sqrt(np.diagonal(gram))
+                    if second and not np.max(np.abs(gram - identity)) < 1e-2:
+                        break
+                    if not (np.all(scale > 0.0) and np.all(np.isfinite(scale))):
+                        break
+                    R = scipy.linalg.cholesky(gram / np.outer(scale, scale), lower=False, check_finite=False)
+                    if not np.min(np.diagonal(R)) ** 2 >= 1e-10:
+                        break
+                    Q = scipy.linalg.blas.dtrsm(1.0, R * scale, Q.T, trans_a=1).T
+                else:
+                    return np.ascontiguousarray(Q, dtype=Y.dtype)
+            except scipy.linalg.LinAlgError:
+                pass
+    geqrf, orgqr = scipy.linalg.get_lapack_funcs(("geqrf", "orgqr"), (Y,))
+    qr, tau, _, info = geqrf(np.asfortranarray(Y))
+    if info == 0:
+        Q, _, info = orgqr(qr[:, : min(rows, cols)], tau, overwrite_a=1)
+    if info:
+        raise scipy.linalg.LinAlgError(f"Householder QR returned info={info}")
+    return Q
 
 
 def _svd_flip(
@@ -120,54 +153,66 @@ def _svd_flip(
     return u, v
 
 
-def _assess_dimension(spectrum: np.ndarray, rank: int, n_samples: int) -> float:
-    """Compute Minka's log-likelihood for a given rank on a non-increasing spectrum."""
-    n_features = spectrum.shape[0]
-    if not 1 <= rank < n_features:
-        raise ValueError(f"the tested rank should be in [1, n_features - 1], got {rank}")
+def _rank_log_likelihoods(spectrum, n_samples):
+    """Minka's log-likelihood of every rank 0 .. d - 1 on a non-increasing spectrum (rank 0 is -inf)."""
+    s = np.asarray(spectrum, dtype=np.float64)
+    d, eps, log_n = s.shape[0], 1e-15, math.log(n_samples)
+    ll = np.full(d, -np.inf)
+    top = int(np.count_nonzero(s[:-1] >= eps))      # ranks 1 .. top have a usable eigenvalue
+    if top == 0:
+        return ll
+    r = np.arange(1, top + 1)
+    head, inverse = s[:top], 1.0 / s[:top]
+    v = np.maximum(eps, np.cumsum(s[::-1])[::-1][1 : top + 1] / (d - r))   # mean of the discarded tail
+    half = (d - r + 1) / 2.0
+    pu = np.cumsum([math.lgamma(h) for h in half]) - np.cumsum(half) * math.log(math.pi) - r * math.log(2.0)
+    pl = -np.cumsum(np.log(head)) * n_samples / 2.0
+    pv = -np.log(v) * n_samples * (d - r) / 2.0
+    m = d * r - r * (r + 1.0) / 2.0
+    pp = math.log(2.0 * math.pi) * (m + r) / 2.0
 
-    eps = 1e-15
-    if spectrum[rank - 1] < eps:
-        return -np.inf
-
-    pu = -rank * math.log(2.0)
-    for i in range(1, rank + 1):
-        pu += (
-            math.lgamma((n_features - i + 1) / 2.0)
-            - math.log(math.pi) * (n_features - i + 1) / 2.0
-        )
-
-    pl = float(np.sum(np.log(spectrum[:rank])))
-    pl = -pl * n_samples / 2.0
-
-    v = max(eps, float(np.sum(spectrum[rank:]) / (n_features - rank)))
-    pv = -math.log(v) * n_samples * (n_features - rank) / 2.0
-
-    m = n_features * rank - rank * (rank + 1.0) / 2.0
-    pp = math.log(2.0 * math.pi) * (m + rank) / 2.0
-
-    pa = 0.0
-    spectrum_ = spectrum.astype(np.float64, copy=True)
-    spectrum_[rank:n_features] = v
-    for i in range(rank):
-        si = float(spectrum[i])
-        inv_si = 1.0 / float(spectrum_[i])
-        for j in range(i + 1, n_features):
-            diff_term = (si - float(spectrum[j])) * (1.0 / float(spectrum_[j]) - inv_si)
-            if diff_term <= 0.0:
-                diff_term = eps
-            pa += math.log(diff_term) + math.log(n_samples)
-
-    return float(pu + pl + pv + pp - pa / 2.0 - rank * math.log(n_samples) / 2.0)
+    # pa(r) sums log((s_i - s_j) * (1/t_j - 1/s_i)) over i < r, j > i, where t_j is s_j inside the
+    # head and v(r) in the tail. Head pairs do not depend on r. In a head-tail pair the factors
+    # separate, and the log(s_i - s_j) part changes by one row and one column from rank to rank.
+    log_eps = math.log(eps)
+    pairs = np.empty(top)
+    inside = across = 0.0          # sum over head pairs; sum of log(s_i - s_j) over head-tail pairs
+    for k in range(top):           # rank k + 1: eigenvalue k moves from the tail into the head
+        above = s[:k] - s[k]
+        tied = int(np.count_nonzero(above <= 0.0))      # ties are contiguous: they end at k - 1
+        with np.errstate(divide="ignore"):
+            log_above = np.log(above[: k - tied])
+        term = above * (inverse[k] - inverse[:k])
+        inside += float(np.sum(np.log(np.where(term <= 0.0, eps, term))))
+        below = s[k] - s[k + 1 :]
+        positive = below > 0.0
+        across += float(np.sum(np.log(below[positive]))) - float(np.sum(log_above))
+        # Head-tail pairs whose first factor is zero count as eps whatever the second one is.
+        factor = 1.0 / v[k] - inverse[: k + 1]
+        counts = np.full(k + 1, d - k - 1)
+        run = int(np.count_nonzero(s[k + 1 :] == s[k]))   # tail entries tied with the last head entry
+        if run:
+            counts[k - int(np.count_nonzero(s[:k] == s[k])) :] -= run
+        good = factor > 0.0
+        total = float(np.dot(counts[good], np.log(factor[good])))
+        clamped = (k + 1) * (d - k - 1) - int(np.sum(counts[good]))
+        spill = 0.0
+        if not good.all():
+            # A zero second factor clamps the whole row: take its log(s_i - s_j) back out.
+            for i in np.flatnonzero(~good):
+                gap = s[i] - s[k + 1 :]
+                spill += float(np.sum(np.log(gap[gap > 0.0])))
+        pairs[k] = inside + across - spill + total + clamped * log_eps
+    pa = pairs + m * log_n
+    ll[1 : top + 1] = pu + pl + pv + pp - pa / 2.0 - r * log_n / 2.0
+    return ll
 
 
 def _infer_dimension(spectrum: np.ndarray, n_samples: int) -> int:
     """Infer intrinsic dimension from a spectrum via Minka's MLE."""
-    ll = np.empty(spectrum.shape[0], dtype=np.float64)
-    ll[0] = -np.inf
-    for rank in range(1, spectrum.shape[0]):
-        ll[rank] = _assess_dimension(spectrum, rank, n_samples)
-    return int(ll.argmax())
+    # Singular values that were refined one by one can be out of order by their rounding.
+    likelihoods = _rank_log_likelihoods(np.sort(spectrum)[::-1], n_samples)
+    return int(np.argmax(np.where(np.isnan(likelihoods), -np.inf, likelihoods)))
 
 
 def choose_svd_solver(
@@ -237,6 +282,12 @@ def _complete_orthonormal_rows(Vt_valid: np.ndarray, target_rows: int, n_feature
     return out
 
 
+def whitening_scale(explained_variance: np.ndarray, dtype: np.dtype | None = None) -> np.ndarray:
+    """Standard deviations of the components, at least ``eps`` as in scikit-learn."""
+    scale = np.sqrt(explained_variance)
+    return np.maximum(scale, np.finfo(dtype or scale.dtype).eps)
+
+
 def _transform_from_centered(
     X_c_np: np.ndarray | None,
     X_c_mx: mx.array | None,
@@ -255,9 +306,7 @@ def _transform_from_centered(
     if prefer_gpu and X_c_mx is not None and X_c_mx.size >= 16_384:
         V_T = Vt.T.astype(np.float32, copy=True)
         if whiten:
-            scale = np.sqrt(explained_variance.astype(np.float64, copy=False))
-            min_scale = float(np.finfo(out_dtype).eps)
-            scale = np.where(scale < min_scale, min_scale, scale)
+            scale = whitening_scale(explained_variance.astype(np.float64, copy=False), out_dtype)
             V_T = (V_T / scale.astype(np.float32)).astype(np.float32, copy=False)
         V_mx = to_mlx_f32(V_T)
         Z_mx = matmul(X_c_mx, V_mx)
@@ -268,10 +317,7 @@ def _transform_from_centered(
         X_c_np = to_numpy(X_c_mx).astype(out_dtype, copy=False)  # type: ignore[arg-type]
     Z = (X_c_np @ Vt.T).astype(out_dtype, copy=False)
     if whiten:
-        scale = np.sqrt(explained_variance)
-        min_scale = np.finfo(scale.dtype).eps
-        scale = np.where(scale < min_scale, min_scale, scale)
-        Z = Z / scale
+        Z = Z / whitening_scale(explained_variance)
     return Z.astype(out_dtype, copy=False)
 
 
@@ -311,6 +357,13 @@ def _host_sum_of_squares(A: np.ndarray) -> float:
     return total
 
 
+def _host_gram(X: np.ndarray) -> np.ndarray:
+    """``X.T @ X``. Accelerate multiplies less than 32 columns quickly only in row order."""
+    if (8 if X.dtype == np.float64 else 16) <= X.shape[1] < 32:
+        X = row_major(X)
+    return X.T @ X
+
+
 def _host_mean_and_gram(X: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     """Column mean (float64) and centered Gram matrix of ``X`` on the host.
 
@@ -348,7 +401,7 @@ def _host_mean_and_gram(X: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
         sample = X[::step].astype(np.float64) - mean
         spread_guess = np.einsum("ij,ij->j", sample, sample) * (n_samples / sample.shape[0])
         if bool(np.all(mean_ss <= limit * spread_guess)):
-            gram = X.T @ X
+            gram = _host_gram(X)
             column_ss = np.diagonal(gram).astype(np.float64, copy=False)
             if not bool(np.isfinite(column_ss).all()):
                 return None
@@ -359,12 +412,50 @@ def _host_mean_and_gram(X: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
         shift = mean.astype(X.dtype, copy=False)
         centered = X - shift
         residual = _host_column_sum(centered) / n_samples
-        gram = centered.T @ centered
+        gram = _host_gram(centered)
         if not math.isfinite(float(np.sum(np.diagonal(gram), dtype=np.float64))):
             return None
         gram -= (n_samples * np.outer(residual, residual)).astype(gram.dtype, copy=False)
         mean = shift.astype(np.float64) + residual
     return mean, gram
+
+
+#: ``covariance_eigh`` computes only the leading eigenpairs for up to one component
+#: in this many features.
+_LEADING_EIGH_MIN_FEATURES = 16
+
+
+def _few_components(n_components: int | float | Literal["mle"] | None, n_features: int) -> bool:
+    return (
+        isinstance(n_components, (int, np.integer))
+        and 1 <= n_components <= n_features // _LEADING_EIGH_MIN_FEATURES
+    )
+
+
+def _leading_eigh(gram: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Leading ``k`` eigenpairs of a covariance-type matrix, descending, and the sum of the others.
+
+    A tridiagonal reduction yields all eigenvalues, and inverse iteration only the
+    wanted eigenvectors, which costs about two thirds of a full decomposition.
+    ``eigh(..., subset_by_index=...)`` cannot do this: when the last wanted
+    eigenvalue is a repeated one, as for whitened or balanced one-hot columns,
+    LAPACK's index selection (``stebz``) returns too few pairs and can write in
+    front of its workspace.
+    """
+    n, scale = gram.shape[0], float(np.max(np.diagonal(gram)))
+    if 0.0 < scale < np.inf:
+        sytrd, stein, ormqr = scipy.linalg.get_lapack_funcs(("sytrd", "stein", "ormqr"), (gram,))
+        A, d, e, tau, _ = sytrd((gram / scale).T, lower=1, lwork=64 * n, overwrite_a=1)
+        w, failed = scipy.linalg.lapack.dsterf(d, e)  # in double precision, as its rounding grows with n
+        if not failed:
+            V, failed = stein(d, e, w[-k:], np.ones(n, dtype=np.int32), np.full(n, n, dtype=np.int32))
+        if not failed and np.isfinite(V).all():
+            V[1:] = ormqr("L", "N", A[1:, :-1], tau, V[1:], 64 * (k + 65))[0]
+            w = np.maximum(w[::-1].astype(np.float64), 0.0) * scale
+            return w[:k], V[:, ::-1], float(w[k:].sum())
+    w, V = scipy.linalg.eigh(gram, driver="evd")
+    w = np.maximum(w[::-1].astype(np.float64), 0.0)
+    return w[:k], V[:, ::-1][:, :k], float(w[k:].sum())
 
 
 def _solve_cpu_full_or_eigh(
@@ -381,6 +472,7 @@ def _solve_cpu_full_or_eigh(
     """
     n_samples, n_features = X.shape
     X_c: np.ndarray | None = None
+    rest: float | None = None  # variance outside a truncated decomposition
     gram = _host_mean_and_gram(X) if fit_svd_solver == "covariance_eigh" else None
     if gram is None:
         if not bool(np.isfinite(X).all()):
@@ -396,14 +488,22 @@ def _solve_cpu_full_or_eigh(
         explained_variance = ((S**2) / (n_samples - 1)).astype(out_dtype, copy=False)
     else:
         cov = gram[1] if gram is not None else X_c.T @ X_c  # type: ignore[union-attr]
-        w, V = scipy.linalg.eigh(cov, driver="evd")
-        w = np.maximum(w, 0.0)
-        S = np.sqrt(w)[::-1].astype(out_dtype, copy=False)
-        Vt = V[:, ::-1].T.astype(out_dtype, copy=False)
+        if _few_components(config.n_components, n_features):
+            w, V, rest = _leading_eigh(cov, int(config.n_components))
+        else:
+            w, V = scipy.linalg.eigh(cov, driver="evd")
+            w, V = np.maximum(w[::-1], 0.0), V[:, ::-1]
+        S = np.sqrt(w).astype(out_dtype, copy=False)
+        Vt = V.T.astype(out_dtype, copy=False)
         _, Vt = _svd_flip(None, Vt, u_based_decision=False)
-        explained_variance = (w[::-1] / (n_samples - 1)).astype(out_dtype, copy=False)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            explained_variance = (w / np.float64(n_samples - 1)).astype(out_dtype, copy=False)
+            if rest is not None:
+                rest /= np.float64(n_samples - 1)
 
     total_var = explained_variance.sum()
+    if rest is not None:
+        total_var = out_dtype.type(total_var + rest)
     explained_variance_ratio = (explained_variance / total_var).astype(out_dtype, copy=False)
     singular_values = S.astype(out_dtype, copy=False)
 
@@ -415,7 +515,9 @@ def _solve_cpu_full_or_eigh(
         n_features,
     )
     if k < min(n_features, n_samples):
-        noise_variance: float | np.floating = explained_variance[k:].mean()
+        noise_variance: float | np.floating = (
+            explained_variance[k:].mean() if rest is None else out_dtype.type(rest / (n_features - k))
+        )
     else:
         noise_variance = 0.0
 
@@ -440,9 +542,7 @@ def _solve_cpu_full_or_eigh(
         mean=mean,
         n_components=k,
         n_samples=n_samples,
-        n_features=n_features,
         noise_variance=noise_variance,
-        fit_svd_solver=fit_svd_solver,
         used_gpu=False,
         transformed=transformed,
     )
@@ -507,26 +607,23 @@ def _solve_gpu_full_or_eigh(
     # directly without allocating or writing an n x d centered copy X_c.
     if fit_svd_solver == "covariance_eigh" and bool(np.all(mean_ss <= 10.0 * col_ss)):
         X_c_mx: mx.array | None = None
-        G_mx = addmm(
-            matmul(mean_mx[:, None], mean_mx[None, :]),
-            X_mx,
-            X_mx,
-            alpha=1.0,
-            beta=-float(n_samples),
-            transpose_a=True,
-        )
+        G_mx = symmetric_gram(X_mx) - float(n_samples) * (mean_mx[:, None] * mean_mx[None, :])
     else:
-        X_c_mx = prepare_pca_centered(X_mx, mean_mx)
+        X_c_mx = X_mx - mean_mx
 
     if fit_svd_solver == "covariance_eigh" or n_samples >= n_features:
         # Primal Gram matrix G = X_c.T @ X_c of shape (n_features, n_features) on GPU.
         if X_c_mx is not None:
-            G_mx = matmul(X_c_mx, X_c_mx, transpose_a=True)
-        w_mx, V_mx = mx.linalg.eigh(G_mx, stream=mx.cpu)
-        mx.eval(w_mx, V_mx)
-
-        w_desc = np.maximum(to_numpy(w_mx)[::-1].astype(np.float64), 0.0)
-        V_desc = to_numpy(V_mx)[:, ::-1]
+            G_mx = symmetric_gram(X_c_mx)
+        if fit_svd_solver == "covariance_eigh" and _few_components(config.n_components, n_features):
+            mx.eval(G_mx)
+            w_desc, V_desc, rest = _leading_eigh(to_numpy(G_mx), int(config.n_components))
+        else:
+            w_mx, V_mx = mx.linalg.eigh(G_mx, stream=mx.cpu)
+            mx.eval(w_mx, V_mx)
+            w_desc = np.maximum(to_numpy(w_mx)[::-1].astype(np.float64), 0.0)
+            V_desc = to_numpy(V_mx)[:, ::-1]
+            rest = None
         S = np.sqrt(w_desc)
         Vt = V_desc.T.copy()
 
@@ -535,7 +632,7 @@ def _solve_gpu_full_or_eigh(
         Vt = Vt[:max_rank]
 
         explained_variance = w_desc[:max_rank] / (n_samples - 1)
-        total_var = float(explained_variance.sum())
+        total_var = float(explained_variance.sum()) + (0.0 if rest is None else rest / (n_samples - 1))
         explained_variance_ratio = explained_variance / total_var
 
         k = _resolve_full_n_components(
@@ -588,9 +685,10 @@ def _solve_gpu_full_or_eigh(
 
         _, Vt = _svd_flip(None, Vt, u_based_decision=False)
     else:
+        rest = None
         # Wide matrix (n_samples < n_features) with fit_svd_solver == "full":
         # Dual Gram matrix G_dual = X_c @ X_c.T of shape (n_samples, n_samples) on GPU.
-        G_dual_mx = matmul(X_c_mx, X_c_mx, transpose_b=True)
+        G_dual_mx = symmetric_gram(X_c_mx, dual=True)
         w_mx, U_mx = mx.linalg.eigh(G_dual_mx, stream=mx.cpu)
         mx.eval(w_mx, U_mx)
 
@@ -683,7 +781,10 @@ def _solve_gpu_full_or_eigh(
         Vt[:k] = Vt_k_flipped
 
     if k < min(n_features, n_samples):
-        noise_variance: float | np.floating = out_dtype.type(explained_variance[k:].mean())
+        if rest is None:
+            noise_variance: float | np.floating = out_dtype.type(explained_variance[k:].mean())
+        else:
+            noise_variance = out_dtype.type(rest / (n_samples - 1) / (n_features - k))
     else:
         noise_variance = 0.0
 
@@ -692,7 +793,6 @@ def _solve_gpu_full_or_eigh(
     evr_k = explained_variance_ratio[:k].astype(out_dtype, copy=False)
     sv_k = S[:k].astype(out_dtype, copy=False)
 
-    dev_components = to_mlx_f32(Vt_k) if k > 0 else None
     transformed = None
     if return_transformed:
         if X_c_mx is not None:
@@ -707,8 +807,6 @@ def _solve_gpu_full_or_eigh(
                 ev_k,
                 whiten=config.whiten,
                 prefer_gpu=True,
-                device_mean=mean_mx,
-                device_components=dev_components,
                 X_mx=X_mx,
             )
     return PCASolution(
@@ -719,13 +817,9 @@ def _solve_gpu_full_or_eigh(
         mean=mean,
         n_components=k,
         n_samples=n_samples,
-        n_features=n_features,
         noise_variance=noise_variance,
-        fit_svd_solver=fit_svd_solver,
         used_gpu=True,
         transformed=transformed,
-        device_mean=mean_mx,
-        device_components=dev_components,
     )
 
 
@@ -746,6 +840,7 @@ def _unit_scale(A_mx: mx.array) -> mx.array:
     return A_mx / mx.maximum(mx.max(mx.abs(A_mx)), 1e-30)
 
 
+_GRAM_ROUTE_FACTOR = 2
 #: Cholesky QR rounds allowed before the block is handed to a host factorization.
 _CHOLESKY_QR_MAX_ROUNDS = 8
 
@@ -821,7 +916,7 @@ def _orthonormalize(
     if normalizer == "LU":
         Q_np, _ = scipy.linalg.lu(Y_np, permute_l=True)
     else:
-        Q_np, _ = scipy.linalg.qr(Y_np, mode="economic")
+        Q_np = _orthonormal_basis(Y_np)
     return to_mlx_f32(Q_np)
 
 
@@ -843,7 +938,7 @@ def _host_normalize(Z: np.ndarray, normalizer: Literal["QR", "LU"]) -> np.ndarra
         R = scipy.linalg.cholesky(0.5 * (ZtZ + ZtZ.T), lower=False)
         return scipy.linalg.solve_triangular(R.T, Z.T, lower=True, check_finite=False).T
     except scipy.linalg.LinAlgError:
-        return scipy.linalg.qr(Z, mode="economic", **lapack)[0]
+        return _orthonormal_basis(Z)
 
 
 def _randomized_noise_variance(
@@ -931,9 +1026,7 @@ def _solve_wide_randomized_on_host(
         mean=mean,
         n_components=k,
         n_samples=n_samples,
-        n_features=n_features,
         noise_variance=noise_variance,
-        fit_svd_solver="randomized",
         used_gpu=False,
         transformed=transformed,
     )
@@ -969,9 +1062,10 @@ def _solve_randomized(
     rng = np.random.RandomState(config.seed)
 
     if on_host:
+        X_np = row_major(X_np)
         mean = np.mean(X_np, axis=0, dtype=np.float64).astype(out_dtype, copy=False)
-        X_c = np.ascontiguousarray((X_np - mean).astype(out_dtype, copy=False))
-        total_var = _host_sum_of_squares(X_c) / (n_samples - 1)
+        X_c = (X_np - mean).astype(out_dtype, copy=False)
+        total_var = _host_sum_of_squares(X_c) / (n_samples - 1) if n_samples > 1 else math.nan
 
         # X was validated finite before this point, and every factorization below
         # owns its freshly computed argument.
@@ -996,9 +1090,9 @@ def _solve_randomized(
                 Q, _ = scipy.linalg.lu(M @ Q, permute_l=True, **lapack)
                 Q, _ = scipy.linalg.lu(M.T @ Q, permute_l=True, **lapack)
             else:
-                Q, _ = scipy.linalg.qr(M @ Q, mode="economic", **lapack)
-                Q, _ = scipy.linalg.qr(M.T @ Q, mode="economic", **lapack)
-        Q, _ = scipy.linalg.qr(power_matrix @ Q, mode="economic", **lapack)
+                Q = _orthonormal_basis(M @ Q)
+                Q = _orthonormal_basis(M.T @ Q)
+        Q = _orthonormal_basis(power_matrix @ Q)
         B = Q.T @ M
         Uhat, S, Vt = scipy.linalg.svd(B, full_matrices=False, check_finite=False)
         U = Q @ Uhat
@@ -1029,9 +1123,7 @@ def _solve_randomized(
             mean=mean,
             n_components=k,
             n_samples=n_samples,
-            n_features=n_features,
             noise_variance=noise_variance,
-            fit_svd_solver="randomized",
             used_gpu=False,
             transformed=transformed,
         )
@@ -1039,7 +1131,7 @@ def _solve_randomized(
     # Metal GPU path for randomized SVD
     mean = to_numpy(mean_mx).astype(out_dtype, copy=False)
     total_var = float(np.sum(to_numpy(col_ss_mx), dtype=np.float64)) / (n_samples - 1)
-    X_c_mx = prepare_pca_centered(X_mx, mean_mx)
+    X_c_mx = X_mx - mean_mx
 
     transpose = n_samples < n_features
     M_mx = X_c_mx.T if transpose else X_c_mx
@@ -1074,11 +1166,11 @@ def _solve_randomized(
         and gram_safe
         and m_cols <= 2048
         and m_rows >= 2 * m_cols
-        and m_cols <= 2 * (n_iter + 1) * size
+        and m_cols <= max(1200, _GRAM_ROUTE_FACTOR * (n_iter + 1) * size)
     )
 
     if use_gram_subspace:
-        G_mx = matmul(X_c_mx, X_c_mx, transpose_a=not transpose, transpose_b=transpose)
+        G_mx = symmetric_gram(X_c_mx, dual=transpose)
         mx.eval(G_mx)
         G_np = to_numpy(G_mx)
         Q_np = Q_init
@@ -1185,14 +1277,22 @@ def _solve_randomized(
         mean=mean,
         n_components=k,
         n_samples=n_samples,
-        n_features=n_features,
         noise_variance=noise_variance,
-        fit_svd_solver="randomized",
         used_gpu=True,
         transformed=transformed,
-        device_mean=mean_mx,
-        device_components=to_mlx_f32(Vt_k) if k > 0 else None,
     )
+
+
+def _truncated_svd(X: np.ndarray, k: int, tol: float, v0: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``scipy.sparse.linalg.svds``, which for many vectors calls the QR routine that ``_orthonormal_basis`` avoids."""
+    if k <= 128:  # LAPACK's block size does not matter up to here
+        return scipy.sparse.linalg.svds(X, k=k, tol=tol, v0=v0)
+    tall = X if X.shape[0] > X.shape[1] else X.T
+    gram = scipy.sparse.linalg.LinearOperator((tall.shape[1],) * 2, matvec=lambda v: tall.T @ (tall @ v), dtype=X.dtype)
+    basis = _orthonormal_basis(scipy.sparse.linalg.eigsh(gram, k=k, tol=tol**2, v0=v0)[1])
+    U, S, Vt = scipy.linalg.svd(tall @ basis, full_matrices=False)
+    U, S, Vt = U[:, ::-1], S[::-1], (Vt @ basis.T)[::-1]
+    return (U, S, Vt) if tall is X else (Vt.T, S, U.T)
 
 
 def _solve_arpack(
@@ -1214,7 +1314,7 @@ def _solve_arpack(
     if use_gpu and X_mx is not None and mean_mx is not None and col_ss_mx is not None:
         mean = to_numpy(mean_mx).astype(out_dtype, copy=False)
         total_var = float(np.sum(to_numpy(col_ss_mx), dtype=np.float64)) / (n_samples - 1)
-        X_c_mx = prepare_pca_centered(X_mx, mean_mx)
+        X_c_mx = X_mx - mean_mx
         mx.eval(X_c_mx)
         X_c = (X_np - mean).astype(out_dtype, copy=False)
     else:
@@ -1223,7 +1323,7 @@ def _solve_arpack(
         total_var = float(np.sum(X_c.astype(np.float64) ** 2)) / (n_samples - 1)
         X_c_mx = None
 
-    U, S, Vt = scipy.sparse.linalg.svds(X_c, k=k, tol=config.tol, v0=v0)
+    U, S, Vt = _truncated_svd(X_c, k, config.tol, v0)
     S = S[::-1]
     U, Vt = _svd_flip(U[:, ::-1], Vt[::-1], u_based_decision=False)
 
@@ -1256,13 +1356,9 @@ def _solve_arpack(
         mean=mean,
         n_components=k,
         n_samples=n_samples,
-        n_features=n_features,
         noise_variance=noise_variance,
-        fit_svd_solver="arpack",
         used_gpu=X_c_mx is not None,
         transformed=transformed,
-        device_mean=mean_mx if X_c_mx is not None else None,
-        device_components=to_mlx_f32(Vt_k) if (X_c_mx is not None and k > 0) else None,
     )
 
 
@@ -1310,7 +1406,7 @@ def solve_pca(
     borrowed: np.ndarray | None = None
     try:
         if use_gpu:
-            borrowed = ensure_f32_2d(X) if X_f32 is None else X_f32
+            borrowed = cast_float32(X) if X_f32 is None else X_f32
             X_mx = borrow_mlx_f32(borrowed)
             mean_mx, col_ss_mx, finite_mx = pca_stats(X_mx)
             mx.eval(mean_mx, col_ss_mx, finite_mx)
@@ -1389,9 +1485,38 @@ def _projection_needs_centering(
     return bool(roundoff > tolerance * score_scale)
 
 
-# Float64 batches below the parallel-cast crossover pay a serial conversion.
-_PCA_GPU_TRANSFORM_MIN_WORK = 65_536
-_PCA_FLOAT64_GPU_TRANSFORM_MIN_WORK = 4 << 20
+# A GPU round trip takes a fixed 0.3 to 0.5 ms and pays off once the CPU needs longer. The
+# CPU's time grows with the rows, with the values of X (of the result for inverse_transform)
+# and with the product: the GPU serves rows * (per_row + columns * (per_value + components))
+# >= limit. Measured on an M4 Max.
+_GPU_LIMITS = {
+    ("transform", "float32"): (8000, 40, 3.6e8),
+    ("transform", "float64"): (4000, 40, 1.9e8),
+    ("inverse_transform", "float32"): (0, 300, 4e8),
+    ("inverse_transform", "float64"): (0, 200, 1.5e8),
+    ("score_samples", "float32"): (0, 300, 1e8),
+    ("score_samples", "float64"): (0, 300, 1.6e8),
+}
+# Smaller float64 input keeps float64 scores.
+_FLOAT64_GPU_TRANSFORM_MIN_SIZE = 4 << 20
+# Two components are projected in two passes on the CPU, which keeps up with the GPU for longer.
+_TWO_PASS_MAX_SIZE = 40_000_000
+
+
+def _gpu_pays(operation: str, dtype: np.dtype, rows: int, columns: int, components: int) -> bool:
+    per_row, per_value, limit = _GPU_LIMITS[operation, dtype.name]
+    return rows * (per_row + columns * (per_value + components)) >= limit
+
+
+def pca_inverse_transform_uses_gpu(X: np.ndarray, components: np.ndarray) -> bool:
+    """Whether a reconstruction is large enough for the GPU."""
+    k, columns = components.shape
+    return _gpu_pays("inverse_transform", np.result_type(X.dtype, components.dtype), len(X), columns, k)
+
+
+def pca_score_uses_gpu(X: np.ndarray, components: np.ndarray) -> bool:
+    """Whether a batch is large enough to be scored on the GPU."""
+    return _gpu_pays("score_samples", np.result_type(X.dtype, components.dtype), *X.shape, len(components))
 
 
 def pca_transform_uses_gpu(
@@ -1402,13 +1527,28 @@ def pca_transform_uses_gpu(
     on_device: bool = False,
 ) -> bool:
     """Choose the projection backend before preparing the input buffer."""
-    if not explained_variance.size or (not on_device and X.size < _PCA_GPU_TRANSFORM_MIN_WORK):
+    dtype, k = np.result_type(X.dtype, mean.dtype), explained_variance.size
+    if not k or not (on_device or _gpu_pays("transform", dtype, *X.shape, k)):
         return False
-    if np.result_type(X.dtype, mean.dtype) == np.float32:
-        return True
-    if not on_device and X.size < _PCA_FLOAT64_GPU_TRANSFORM_MIN_WORK:
+    if dtype == np.float32:
+        return on_device or X.size > _TWO_PASS_MAX_SIZE or not _in_two_passes(X, k)
+    if not on_device and X.size < _FLOAT64_GPU_TRANSFORM_MIN_SIZE:
         return False
     return not _projection_needs_centering(mean, explained_variance, np.dtype(np.float32))
+
+
+def _in_two_passes(X: np.ndarray, components: int) -> bool:
+    """Whether two matrix-vector products beat one matrix product, which first rearranges ``X`` in memory."""
+    return components == 2 and X.shape[1] >= 100 and X.size >= 100_000
+
+
+def _project(X: np.ndarray, components: np.ndarray, shift: np.ndarray | None = None) -> np.ndarray:
+    """``X @ components.T - shift`` on the CPU."""
+    if _in_two_passes(X, len(components)):
+        first, second = (0.0, 0.0) if shift is None else shift
+        return np.stack([X @ components[0] - first, X @ components[1] - second], axis=1)
+    scores = row_products(X, components)
+    return scores if shift is None else apply_row(np.subtract, scores, shift)
 
 
 def pca_transform(
@@ -1419,8 +1559,6 @@ def pca_transform(
     *,
     whiten: bool = False,
     prefer_gpu: bool = True,
-    device_mean: mx.array | None = None,
-    device_components: mx.array | None = None,
     X_mx: mx.array | None = None,
     X_f32: np.ndarray | None = None,
 ) -> np.ndarray:
@@ -1443,48 +1581,36 @@ def pca_transform(
         borrowed: np.ndarray | None = None
         try:
             if X_mx is None:
-                borrowed = ensure_f32_2d(X) if X_f32 is None else X_f32
+                borrowed = cast_float32(X) if X_f32 is None else X_f32
                 X_mx = borrow_mlx_f32(borrowed)
             if center_first:
-                mean_mx = device_mean if device_mean is not None else to_mlx_f32(mean)
-                X_c_mx = prepare_pca_centered(X_mx, mean_mx)
+                X_c_mx = X_mx - to_mlx_f32(mean)
                 return _transform_from_centered(
                     None, X_c_mx, components, explained_variance, whiten, out_dtype, prefer_gpu=True
                 )
-            if not whiten and device_components is not None and device_mean is not None:
-                V_mx = device_components.T
-                bias_mx = -(device_mean @ V_mx)
-                Z_mx = addmm(bias_mx, X_mx, device_components, transpose_b=True)
-                mx.eval(Z_mx)
-                return to_numpy(Z_mx).astype(out_dtype, copy=False)
-            V_T = components.T.astype(np.float64, copy=True)
             if whiten:
-                scale = np.sqrt(explained_variance.astype(np.float64, copy=False))
-                min_scale = float(np.finfo(out_dtype).eps)
-                scale = np.where(scale < min_scale, min_scale, scale)
-                V_T = V_T / scale
-            bias = -(mean.astype(np.float64, copy=False) @ V_T)
-            V_mx = to_mlx_f32(V_T.astype(np.float32))
-            bias_mx = to_mlx_f32(bias.astype(np.float32))
-            Z_mx = addmm(bias_mx, X_mx, V_mx)
+                scale = whitening_scale(explained_variance.astype(np.float64, copy=False), out_dtype)
+                components = components / scale[:, None]
+            host_components = np.asarray(components, dtype=np.float32, order="C")
+            components_mx = borrow_mlx_f32(host_components)
+            bias_mx = -(to_mlx_f32(mean) @ components_mx.T)
+            Z_mx = addmm(bias_mx, X_mx, components_mx, transpose_b=True)
             mx.eval(Z_mx)
             return to_numpy(Z_mx).astype(out_dtype, copy=False)
         finally:
             if borrowed is not None:
                 mx.synchronize()
 
+    X, components = X.astype(out_dtype, copy=False), components.astype(out_dtype, copy=False)
+    mean = mean.astype(out_dtype, copy=False)
     if center_first:
-        X_transformed = np.asarray((X - mean) @ components.T, dtype=out_dtype)
+        scores = _project(X - mean, components)
     else:
         # Project first and shift the k-wide result to avoid an input-sized copy.
-        X_transformed = np.asarray(X @ components.T, dtype=out_dtype)
-        X_transformed -= mean.astype(out_dtype, copy=False) @ components.T
+        scores = _project(X, components, mean @ components.T)
     if whiten:
-        scale = np.sqrt(explained_variance)
-        min_scale = np.finfo(scale.dtype).eps
-        scale = np.where(scale < min_scale, min_scale, scale)
-        X_transformed /= scale.astype(out_dtype, copy=False)
-    return X_transformed
+        scores = apply_row(np.divide, scores, whitening_scale(explained_variance).astype(out_dtype, copy=False))
+    return scores
 
 
 def pca_inverse_transform(
@@ -1495,8 +1621,6 @@ def pca_inverse_transform(
     *,
     whiten: bool = False,
     prefer_gpu: bool = True,
-    device_mean: mx.array | None = None,
-    device_components: mx.array | None = None,
     X_f32: np.ndarray | None = None,
 ) -> np.ndarray:
     """Transform data from the latent space back to the original feature space."""
@@ -1510,29 +1634,22 @@ def pca_inverse_transform(
     if k == 0:
         return np.broadcast_to(mean.astype(out_dtype, copy=False), (n_samples, n_features)).copy()
 
-    if prefer_gpu and n_samples * n_features >= 65_536:
-        X_f32 = ensure_f32_2d(X) if X_f32 is None else X_f32
+    if prefer_gpu and pca_inverse_transform_uses_gpu(X, components):
+        X_f32 = cast_float32(X) if X_f32 is None else X_f32
         try:
             X_mx = borrow_mlx_f32(X_f32)
-            if not whiten and device_components is not None and device_mean is not None:
-                out_mx = addmm(device_mean, X_mx, device_components)
-                mx.eval(out_mx)
-                return to_numpy(out_mx).astype(out_dtype, copy=False)
-            comp = components.astype(np.float64, copy=True)
             if whiten:
-                comp = np.sqrt(explained_variance.astype(np.float64)[:, np.newaxis]) * comp
-            comp_mx = to_mlx_f32(comp.astype(np.float32))
-            mean_mx = device_mean if device_mean is not None else to_mlx_f32(mean.astype(np.float32))
-            out_mx = addmm(mean_mx, X_mx, comp_mx)
+                components = np.sqrt(explained_variance.astype(np.float64)[:, np.newaxis]) * components
+            host_components = np.asarray(components, dtype=np.float32, order="C")
+            out_mx = addmm(to_mlx_f32(mean), X_mx, borrow_mlx_f32(host_components))
             mx.eval(out_mx)
             return to_numpy(out_mx).astype(out_dtype, copy=False)
         finally:
             mx.synchronize()
 
     if whiten:
-        scaled_components = np.sqrt(explained_variance[:, np.newaxis]) * components
-        return (X @ scaled_components + mean).astype(out_dtype, copy=False)
-    return (X @ components + mean).astype(out_dtype, copy=False)
+        components = np.sqrt(explained_variance[:, np.newaxis]) * components
+    return apply_row(np.add, X @ components, mean).astype(out_dtype, copy=False)
 
 
 def pca_score_samples(
@@ -1573,8 +1690,8 @@ def pca_score_samples(
         Z = X_c @ basis
         X_c -= Z @ basis.T
         quad = np.einsum("ij,ij->i", X_c, X_c) / nv + (Z * Z) @ (1.0 / variances)
-    elif prefer_gpu and n_samples * n_features >= 65_536:
-        X_f32 = ensure_f32_2d(X) if X_f32 is None else X_f32
+    elif prefer_gpu and pca_score_uses_gpu(X, components):
+        X_f32 = cast_float32(X) if X_f32 is None else X_f32
         try:
             X_mx = borrow_mlx_f32(X_f32)
             mean_mx = to_mlx_f32(mean.astype(np.float32, copy=False))

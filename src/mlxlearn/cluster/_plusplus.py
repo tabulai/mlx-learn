@@ -7,8 +7,9 @@ their current center: about half of them for the second center and one in
 thousands later on.
 
 Here a Metal kernel compares every (candidate, row) pair in float32 and proves
-most pairs unchanged with a rigorous error bound. The host evaluates the rest
-in float64. Sampling, candidate potentials and the random stream then use the
+most pairs unchanged with a rigorous error bound. It evaluates the others with
+twice the precision, and the host evaluates in float64 what that leaves open.
+Sampling, candidate potentials and the random stream then use the
 reference's NumPy expressions, so a ``random_state`` selects the centers
 ``sklearn.cluster.kmeans_plusplus`` selects on the same machine.
 
@@ -34,7 +35,8 @@ initial random state.
 
 The same brackets save work. The kernel returns a float32 bracket for every
 pair it cannot prove, so the potentials of all candidates are bracketed before
-any float64 arithmetic, and only candidates that can still win are evaluated.
+any float64 arithmetic, and open pairs are evaluated only for candidates that
+can still win.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ import numpy as np
 import sklearn
 from sklearn.cluster import kmeans_plusplus as _reference_plusplus
 
+from .._common.base import quiet_products
 from .._kernels.kmeans_plusplus import (
     candidate_ids,
     candidate_screen,
@@ -78,6 +81,7 @@ _PROJECT_SHARE = 0.5
 # With more rows than this to evaluate, two extra potential sums that rule
 # out losing candidates cost less than evaluating those candidates' rows.
 _CONTEST_ROWS = 384
+_CONTEST_CHUNKS = 3  # blocks of the reference to compute again
 
 _STAGES = ("prepare", "project", "draw", "screen", "collect", "evaluate", "select")
 
@@ -236,13 +240,14 @@ def plusplus_indices(data, host, n_clusters, random_state, *, profile=None):
     """
     n, d = host.shape
     trials = 2 + int(np.log(n_clusters))
-    if n_clusters >= 2 and _screened(n, d, trials):
-        state = random_state.get_state()
-        indices = _certified(data, host, n_clusters, trials, random_state, profile)
-        if indices is not None:
-            return indices
-        random_state.set_state(state)
-    return _reference_plusplus(host, n_clusters=n_clusters, random_state=random_state)[1]
+    with quiet_products():
+        if n_clusters >= 2 and _screened(n, d, trials):
+            state = random_state.get_state()
+            indices = _certified(data, host, n_clusters, trials, random_state, profile)
+            if indices is not None:
+                return indices
+            random_state.set_state(state)
+        return _reference_plusplus(host, n_clusters=n_clusters, random_state=random_state)[1]
 
 
 def _host_prefix(values):
@@ -250,13 +255,10 @@ def _host_prefix(values):
 
 
 def _scan_prefix(values):
-    with mx.stream(mx.cpu):
-        scanned = mx.array(values)
-        if _FLOAT64_PREFIX:
-            scanned = scanned.astype(mx.float64)
-        scanned = mx.cumsum(scanned)
-        mx.eval(scanned)
-    return np.asarray(scanned)
+    scanned = mx.array(values)
+    if _FLOAT64_PREFIX:
+        scanned = scanned.astype(mx.float64, stream=mx.cpu)
+    return np.asarray(mx.cumsum(scanned, stream=mx.cpu))
 
 
 @lru_cache(maxsize=1)
@@ -382,20 +384,30 @@ def _certified(data, host, n_clusters, trials, random_state, profile):
             position, which = np.nonzero((opened[:, None] >> shifts) & 1)
             columns = rows[position]
             least, most = reference.bounds(candidates, rows, which, position)
+            where = which * n + columns
+            below.reshape(-1)[where] = np.minimum(low[columns], least)
+            above.reshape(-1)[where] = np.minimum(high[columns], most)
             unsettled = least != most
             ambiguous = unsettled & (least > 0)
             if ambiguous.any():
-                # The float32 result depends on the reference's last bits.
-                for index in np.unique(columns[ambiguous] // length):
+                # These float32 results depend on the reference's last bits.
+                # They matter only for candidates that can still win.
+                chunks = np.unique(columns[ambiguous] // length)
+                if len(chunks) > _CONTEST_CHUNKS:
+                    close = (below @ column)[:, 0] <= (above @ column).min()
+                    contenders = close if contenders is None else contenders & close
+                    ambiguous &= contenders[which]
+                    chunks = np.unique(columns[ambiguous] // length)
+                    counts["contests"] += 1
+                for index in chunks:
                     exact = reference.chunk(candidates, index, length)
                     inside = columns // length == index
                     least[inside] = exact[which[inside], columns[inside] - index * length]
                     most[inside] = least[inside]
                     counts["reference_chunks"] += 1
+                below.reshape(-1)[where] = np.minimum(low[columns], least)
+                above.reshape(-1)[where] = np.minimum(high[columns], most)
                 unsettled = least != most
-            where = which * n + columns
-            below.reshape(-1)[where] = np.minimum(low[columns], least)
-            above.reshape(-1)[where] = np.minimum(high[columns], most)
             counts["pairs"] += len(where)
             counts["rows"] += len(rows)
         after = clock()

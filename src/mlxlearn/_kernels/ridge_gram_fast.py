@@ -4,12 +4,14 @@ from functools import cache
 
 import numpy as np
 
+from .._common.device import use_device
+
 
 @cache
 def _shifted_step():
-    import mlx.core as mx
+    from mlxlearn_device._mlx_release import metal_kernel
 
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_ridge_shifted_gram_step",
         input_names=["x", "r", "p", "gp", "invdiag", "shifts", "rr", "stop", "size"],
         output_names=["x_next", "r_next", "p_next", "rr_next"],
@@ -82,7 +84,7 @@ def shifted_gram_solver(gram, alpha, iterations):
     size = mx.array([side], dtype=mx.uint32)
 
     def solve(rhs, *, steps=iterations):
-        with mx.stream(mx.gpu), np.errstate(under="ignore", over="ignore", invalid="ignore"):
+        with use_device("gpu"), np.errstate(under="ignore", over="ignore", invalid="ignore"):
             if isinstance(rhs, mx.array):
                 # Keep the initial cross moment in the same command stream as
                 # the iterations. A nonfinite scale propagates to the returned

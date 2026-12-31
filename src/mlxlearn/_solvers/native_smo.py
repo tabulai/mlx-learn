@@ -8,18 +8,12 @@ allocation; the optimizer has no NumPy C API dependency.
 
 from __future__ import annotations
 
-import importlib
-
 import numpy as np
 
-from .smo import SMOConfig, SMOState
+from .._common.native import load_extension
+from .smo import SMOConfig, SMOState, contiguous
 
-try:
-    _smo_native = importlib.import_module(f"{__package__}._smo_native")
-except ModuleNotFoundError as exc:
-    if exc.name != f"{__package__}._smo_native":
-        raise
-    _smo_native = None
+_smo_native = load_extension(f"{__package__}._smo_native", 2)
 
 
 def available() -> bool:
@@ -27,7 +21,7 @@ def available() -> bool:
     return _smo_native is not None
 
 
-def solve_c_svc(y, C, k_diag, fetch_row, config: SMOConfig, *, gram=None) -> SMOState | None:
+def solve_c_svc(y, C, k_diag, fetch_row, config: SMOConfig, *, gram=None, max_iter=None) -> SMOState | None:
     """Solve one binary C-SVC problem, or return ``None`` without the extension.
 
     ``gram`` optionally supplies the already budgeted dense float32 kernel
@@ -38,19 +32,21 @@ def solve_c_svc(y, C, k_diag, fetch_row, config: SMOConfig, *, gram=None) -> SMO
     it is true only when an iteration's stopping test ran before budget expiry.
     With ``config.shrinking``, bound coordinates are provisionally screened;
     all gradients are reconstructed before convergence or a budgeted return.
+    A violation within the rounding of that reconstruction then counts as
+    converged after repeated attempts, as no iterate can do better.
+    ``max_iter`` replaces the configured budget.
     """
     if _smo_native is None:
         return None
-    labels = np.require(y, dtype=np.float64, requirements=["C", "A"])
-    bounds = np.require(C, dtype=np.float64, requirements=["C", "A"])
-    diagonal = np.require(k_diag, dtype=np.float64, requirements=["C", "A"])
+    labels, bounds, diagonal = (contiguous(x, np.float64) for x in (y, C, k_diag))
     alpha = np.empty(labels.shape, dtype=np.float64)
     if gram is not None:
-        gram = np.require(gram, dtype=np.float32, requirements=["C", "A"])
+        gram = contiguous(gram, np.float32)
     rho, n_iter, converged, violation = _smo_native.solve(
         labels, bounds, diagonal, alpha, gram, fetch_row,
-        float(config.tol), int(config.max_iter), int(config.cache_rows), float(config.tau),
-        bool(getattr(config, "shrinking", False)),
+        float(config.tol), int(config.max_iter if max_iter is None else max_iter), int(config.cache_rows),
+        float(config.tau),
+        bool(getattr(config, "shrinking", False)), getattr(config, "stop", None),
     )
     return SMOState(
         alpha=alpha, rho=rho, n_iter=n_iter, converged=converged,

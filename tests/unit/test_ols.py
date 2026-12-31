@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from scipy import linalg
 
+from mlxlearn._common.threads import host_threads, performance_cores
 from mlxlearn._solvers import ols
 from mlxlearn._solvers.ols import OLSConfig, reference_objective, solve_ols
 
@@ -300,12 +301,12 @@ def test_spawned_child_fits_and_predicts():
 
 def test_omp_num_threads_caps_the_thread_budget(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
-    assert ols._thread_budget() == min(2, ols._HOST_THREADS)
+    assert host_threads() == min(2, performance_cores())
     assert ols._thread_count(1 << 26, 0) <= 2
     monkeypatch.setenv("OMP_NUM_THREADS", "not-a-number")
-    assert ols._thread_budget() == ols._HOST_THREADS
+    assert host_threads() == performance_cores()
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert ols._thread_budget() == ols._HOST_THREADS
+    assert host_threads() == performance_cores()
 
 
 def _check_stock_bits(X, y, w):
@@ -733,27 +734,6 @@ def test_offset_near_duplicates_keep_stock_bits(monkeypatch):
         sol = solve_ols(X, y, config=OLSConfig(rcond=rcond))
         gelss += sol.method == "gelss"
     assert gelss == 0
-
-
-def test_map_runs_each_item_once_when_submission_fails_midway(monkeypatch):
-    """At interpreter shutdown the pool refuses new futures; submitted units
-    must not run again serially (a chunk scaled twice would corrupt A)."""
-    calls = []
-
-    class Refusing:
-        def __init__(self):
-            self.n = 0
-
-        def submit(self, fn, *args):
-            self.n += 1
-            if self.n > 2:
-                raise RuntimeError("cannot schedule new futures after shutdown")
-            return ols._Ready(fn(*args))
-
-    monkeypatch.setattr(ols, "_pool", lambda: Refusing())
-    out = ols._map(lambda i: calls.append(i) or i * i, list(range(10)), 4)
-    assert out == [i * i for i in range(10)]
-    assert sorted(calls) == list(range(10))
 
 
 def test_garbage_coefficients_with_a_sane_spectrum_are_caught_on_larger_fits(monkeypatch):

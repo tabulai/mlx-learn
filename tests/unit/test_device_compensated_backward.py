@@ -56,22 +56,22 @@ def test_coalesced_backward_matches_float64_and_old_kernel_on_tails(n, d, shift)
         denominator = mx.array(core._split(total), dtype=mx.float32)
         penalty = mx.array(core._split(l2), dtype=mx.float32)
         hi, lo, _, _ = core._forward(
-            inputs=[Xm, cm, tm, ym, swm, denominator],
-            template=[("N", n), ("D", d)],
+            inputs=[Xm, cm, tm, ym, swm, denominator, mx.array(n, mx.uint32)],
+            template=[("D", d)],
             grid=(((n + 3) // 4) * 128, 1, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(n,)] * 4,
             output_dtypes=[mx.float32] * 4,
         )
         old_hi, old_lo = core._backward(
-            inputs=[Xm, tm, hi, lo, denominator, penalty],
-            template=[("N", n), ("D", d)],
+            inputs=[Xm, tm, hi, lo, denominator, penalty, mx.array(n, mx.uint32)],
+            template=[("D", d)],
             grid=((d + 1) * 32, 1, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(d + 1,)] * 2,
             output_dtypes=[mx.float32] * 2,
         )
-        new_hi, new_lo = core._coalesced_backward(Xm, tm, hi, lo, denominator, penalty)
+        new_hi, new_lo = core._coalesced_backward(Xm, tm, hi, lo, penalty)
         objective, norm, actual_hi, actual_lo, tail = core.score_original(
             Xm, cm, tm, ym, swm, total, l2
         )

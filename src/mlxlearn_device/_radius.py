@@ -27,6 +27,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
+
 __all__ = ["compact_gram", "fused_mask_gram", "mask_gram"]
 
 #: Threads per threadgroup, columns per thread and rows per thread.
@@ -57,7 +59,7 @@ def _compact_kernel():
     # apart, so every product load of a SIMD group reads 32 consecutive floats,
     # and reuses them for ROWS consecutive rows. A SIMD group that found any
     # candidate in a row reserves slots with one atomic add on that row's count.
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_radius_gram_compact",
         input_names=["products", "query_norms", "train_norms", "shape", "settings"],
         output_names=["counts", "packed"],
@@ -187,7 +189,7 @@ def compact_gram(products, query_norms, train_norms, *, capacity, cut, factor, f
 
 @cache
 def _mask_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_radius_gram_mask",
         input_names=["products", "query_norms", "train_norms", "shape", "settings"],
         output_names=["masks"],
@@ -284,7 +286,7 @@ for (int i = 0; i < 4; ++i) {
 def _fused_mask_kernel():
     from ._binary32 import GEMM_TILE_HEADER, GEMM_TILE_SOURCE
 
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_radius_fused_gram_mask",
         input_names=["a", "b", "shape", "query_norms", "train_norms", "settings"],
         output_names=["masks"],

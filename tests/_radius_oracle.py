@@ -1,6 +1,6 @@
 """Exact radius-neighbor oracle and adversarial data for the radius test suites.
 
-The library contract (docs/radius-certificate.md, clause M) fixes membership
+The library contract (``_kernels/radius_contract.py``) fixes membership
 exactly:
 
 * ``X^`` and ``Q^`` are the float32 images of the inputs;

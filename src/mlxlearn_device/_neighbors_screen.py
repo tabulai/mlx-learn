@@ -14,6 +14,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
 from ._neighbors_fused import _HEADER, _MERGE, _SCAN
 from ._neighbors_precision import PRECISION_HEADER
 from ._neighbors_registers import paired_scan_source
@@ -43,9 +44,9 @@ def _scan_source():
 
 @lru_cache(maxsize=5)
 def _scan_kernel(paired, registers, packed):
-    source = paired_scan_source(registers=registers, packed=packed, screen=True) if paired else _scan_source()
+    source = paired_scan_source(registers=registers, packed=packed) if paired else _scan_source()
     assert "precise_" not in source
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name=f"mlxlearn_screen_scan_{int(paired)}_{int(registers)}_{int(packed)}",
         input_names=["train", "queries", "shape"],
         output_names=["out_distances", "out_indices", "out_barriers"],
@@ -63,7 +64,7 @@ def _merge_kernel():
     const float next = metal::simd_min(metal::min(head, omitted));
     if (lane == 0) out_barriers[query] = next;
 """
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_screen_merge",
         input_names=["partial_distances", "partial_indices", "partial_barriers", "shape"],
         output_names=["out_distances", "out_indices", "out_barriers"], source=source,
@@ -119,7 +120,7 @@ def _finish_kernel():
     source = _SCAN.replace(
         "const int part = int(task % uint(parts));",
         _CERTIFY.replace("{certify}", "") + "    const int part = int(task % uint(parts));", 1)
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_screen_finish",
         input_names=["train", "queries", "fast_distances", "fast_indices", "barriers", "shape"],
         output_names=["out_distances", "out_indices"], source=source,
@@ -164,7 +165,7 @@ def _certify_kernel():
     const int n_train = shape[0];
     if (query >= shape[1]) return; // uniform across this entire SIMDgroup
 """ + _CERTIFY.replace("{certify}", "\n        if (lane == 0) certified[query] = true;") + _UNCERTAIN
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_screen_certify",
         input_names=["train", "queries", "fast_distances", "fast_indices", "barriers", "shape"],
         output_names=["out_distances", "out_indices", "certified"], source=source,

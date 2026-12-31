@@ -19,7 +19,9 @@ import operator
 
 import mlx.core as mx
 
-__all__ = ["transform", "row", "rows"]
+from mlxlearn_device._mlx_release import metal_kernel
+
+__all__ = ["transform", "row"]
 
 _KINDS = {"linear": 0, "rbf": 1, "poly": 2, "sigmoid": 3}
 
@@ -40,6 +42,19 @@ inline float svc_power(float base, ulong degree) {
     }
     return result;
 }
+inline float svc_tanh(float z) {
+    // fast::tanh is (exp(2z) - 1) / (exp(2z) + 1): it loses all digits of a small
+    // argument and returns NaN for a large one. precise::tanh takes longer than the
+    // rest of the kernel together.
+    float size = metal::abs(z), s = z * z;
+    if (size > 20.0f) return metal::sign(z);
+    if (!(size < 0.625f)) return metal::fast::tanh(z);
+    float series = metal::fma(-5.70498872745e-3f, s, 2.06390887954e-2f);
+    series = metal::fma(series, s, -5.37397155531e-2f);
+    series = metal::fma(series, s, 1.33314422036e-1f);
+    series = metal::fma(series, s, -3.33332819422e-1f);
+    return metal::fma(series, s * z, z);
+}
 inline float svc_transform(float value, float gamma, float coef0, uint kind,
                            ulong degree) {
     #pragma clang fp contract(off)
@@ -47,12 +62,12 @@ inline float svc_transform(float value, float gamma, float coef0, uint kind,
     if (kind == 0) return value;
     if (kind == 1) return metal::exp(-gamma * metal::max(value, 0.0f));
     float z = gamma * value + coef0;
-    if (kind == 3) return metal::tanh(z);
+    if (kind == 3) return svc_tanh(z);
     return svc_power(z, degree);
 }
 """
 
-_transform = mx.fast.metal_kernel(
+_transform = metal_kernel(
     name="mlxlearn_svc_transform",
     input_names=["dot", "a_sq", "b_sq", "params", "degree"],
     output_names=["out"],
@@ -71,7 +86,7 @@ _transform = mx.fast.metal_kernel(
 """,
 )
 
-_row = mx.fast.metal_kernel(
+_row = metal_kernel(
     name="mlxlearn_svc_row",
     input_names=["data", "index", "params", "degree"],
     output_names=["out"],
@@ -81,12 +96,11 @@ _row = mx.fast.metal_kernel(
     #pragma clang fp reassociate(off)
     uint tid = thread_position_in_grid.x;
     uint target = tid / WIDTH;
-    uint query = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup % WIDTH;
     // WIDTH divides 32, so each row owns an independent SIMD subgroup.
     if (target >= data_shape[0]) return;
     ulong target_offset = ulong(target) * D;
-    ulong query_offset = ulong(index[query]) * D;
+    ulong query_offset = ulong(index[0]) * D;
     float sum = 0.0f, correction = 0.0f;
     for (uint feature = lane; feature < D; feature += WIDTH) {
         float a = data[target_offset + feature];
@@ -107,8 +121,7 @@ _row = mx.fast.metal_kernel(
     for (uint shift = WIDTH / 2; shift > 0; shift /= 2) {
         sum += metal::simd_shuffle_down(sum, shift);
     }
-    if (lane == 0) out[ulong(query) * data_shape[0] + target] =
-        svc_transform(sum, params[0], params[1], KIND, degree[0]);
+    if (lane == 0) out[target] = svc_transform(sum, params[0], params[1], KIND, degree[0]);
 """,
 )
 
@@ -178,33 +191,6 @@ def row(spec, data, index):
         grid=(data.shape[0] * width, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(data.shape[0],)],
-        output_dtypes=[mx.float32],
-        stream=mx.gpu,
-    )[0]
-
-
-def rows(spec, data, indices):
-    """Evaluate a requested working set in one GPU launch, without a full Gram.
-
-    The integer row IDs are a small host sequence. Arithmetic and reductions
-    use exactly the same kernel as single-row queries, including direct RBF
-    distances. Reordering or repeating IDs preserves the corresponding rows.
-    """
-    if data.ndim != 2 or data.dtype != mx.float32 or data.shape[1] == 0:
-        raise ValueError("data must be a float32 matrix with at least one feature")
-    ids = [operator.index(index) for index in indices]
-    if any(index < 0 or index >= data.shape[0] for index in ids):
-        raise IndexError("kernel row index out of bounds")
-    if not ids:
-        return mx.zeros((0, data.shape[0]), dtype=mx.float32)
-    params, degree = _parameters(spec)
-    width = 8 if data.shape[1] <= 32 else 32
-    return _row(
-        inputs=[data, mx.array(ids, dtype=mx.uint32), params, degree],
-        template=[("KIND", _KINDS[spec.kernel]), ("D", data.shape[1]), ("WIDTH", width)],
-        grid=(data.shape[0] * width, len(ids), 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(len(ids), data.shape[0])],
         output_dtypes=[mx.float32],
         stream=mx.gpu,
     )[0]

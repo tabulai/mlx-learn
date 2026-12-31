@@ -367,13 +367,16 @@ static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
 }
 
 static PyObject* run(PyObject* module, PyObject* args) {
-    const char* source; PyObject* capsules; PyObject* owner_bundle;
-    const char* center_data; Py_ssize_t center_bytes;
+    const char* source; PyObject* capsules; PyObject* owner_bundle; PyObject* center_object;
+    char* center_data; Py_ssize_t center_bytes;
     PyObject* seed_capsules=Py_None; PyObject* device_buffers=Py_None;
     int seed_count=0, weighted=0;
     int n,d,p,m,blocks,groups,max_iter;
     double denom_d,tol_d,c1_d,mincurv_d;
-    if (!PyArg_ParseTuple(args,"sOiiiiiiiddddOy#|OiOi",&source,&capsules,&n,&d,&p,&m,&blocks,&groups,&max_iter,&denom_d,&tol_d,&c1_d,&mincurv_d,&owner_bundle,&center_data,&center_bytes,&seed_capsules,&seed_count,&device_buffers,&weighted)) return nullptr;
+    if (!PyArg_ParseTuple(args,"sOiiiiiiiddddOO|OiOi",&source,&capsules,&n,&d,&p,&m,&blocks,&groups,&max_iter,&denom_d,&tol_d,&c1_d,&mincurv_d,&owner_bundle,&center_object,&seed_capsules,&seed_count,&device_buffers,&weighted)) return nullptr;
+    // "y#" would tie this abi3 module to the headers of the Python that built it:
+    // releases before 3.13 look for a differently named PyArg_ParseTuple.
+    if (PyBytes_AsStringAndSize(center_object,&center_data,&center_bytes)<0) return nullptr;
     // The generated kernel and host-side final check must apply the same
     // progress condition. Source comes only from our private generator.
     const bool source_weighted=std::strstr(source,"#define WEIGHTED 1\n")!=nullptr;
@@ -515,6 +518,8 @@ static PyObject* run(PyObject* module, PyObject* args) {
             first_submission=false;
             id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
             if (!e) { failure="Metal compute encoder creation failed"; break; }
+            const uint32_t sizes[2]={uint32_t(n),uint32_t(blocks)};
+            [e setBytes:sizes length:sizeof(sizes) atIndex:30];
             // Keep short-fit checks after eight and nine accepted steps, then
             // use four-step batches until a fit is demonstrably long-running.
             // Longer fits amortize synchronization in bounded 16-step chunks;
@@ -654,6 +659,9 @@ static int exec_module(PyObject* instance) {
         if (!state) throw std::runtime_error("cannot initialize Metal retention registry");
         if (!state->registry)
             state->registry = new std::shared_ptr<RetentionRegistry>(std::make_shared<RetentionRegistry>());
+        // LOOP_INTERFACE in native_geometry.py: change both with the buffers of
+        // the generated kernels or the arguments of run and run_cg.
+        if (PyModule_AddIntConstant(instance,"INTERFACE",2)) return -1;
     } catch (const std::exception& e) {
         PyErr_SetString(PyExc_RuntimeError,e.what());
         return -1;

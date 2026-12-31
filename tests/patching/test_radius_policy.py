@@ -121,7 +121,7 @@ def test_stock_delegation_mirrors_the_users_algorithm(rng):
     with tuning_context(radius_route="stock"):
         model = NearestNeighbors(radius=0.5, leaf_size=7).fit(X)
         model.radius_neighbors(Q)
-    stock = model._knn_query_state_["stock_radius"]
+    stock = model._knn_query_state_["stock"]
     assert stock.algorithm == "auto" and stock.leaf_size == 7
     assert stock._fit_method == "kd_tree"
 

@@ -10,6 +10,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
 from ._neighbors_fused import _CACHED_PRECISION
 from ._neighbors_precision import PRECISION_HEADER
 
@@ -125,7 +126,7 @@ if (tid == 0) {
 
 @lru_cache(maxsize=1)
 def _shortlist_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_refine_certified_shortlist",
         input_names=[
             "train", "queries", "indices", "barriers", "certificate", "shape", "distance_floor",

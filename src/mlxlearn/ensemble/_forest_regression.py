@@ -11,8 +11,6 @@ classifiers, and the trees match scikit-learn's statistically.
 
 from __future__ import annotations
 
-from warnings import warn
-
 import numpy as np
 from sklearn.base import clone
 from sklearn.ensemble import ExtraTreesRegressor as SklearnExtraTreesRegressor
@@ -25,11 +23,16 @@ from sklearn.utils.validation import check_is_fitted
 
 from .._common.base import BackendMixin
 from .._common.diagnostics import record_event
-from .._common.validation import check_sample_weight, is_sparse
 from ..exceptions import UnsupportedInputError, UnsupportedParameterError
-from ..tree._structure import native_predict
+from ..tree._structure import native_floats, native_predict, native_prepare_regression_query
 from . import _forest
-from ._forest import _LEAVES, _BaseForest, _canonical_sparse, _member_leaves, _QueryPlanCache
+from ._forest import (
+    _LEAVES,
+    _BaseForest,
+    _ForestMember,
+    _member_leaves,
+    _row_weights,
+)
 
 # Keep in sync with the criterion ids in _forest_general.h.
 _CRITERION_MSE = 2
@@ -95,43 +98,23 @@ def _sums_are_exact(targets, weights, bootstrap):
         and largest_square_sum < 2.0**1000
         and linear < _EXACT_UNITS
         and squares < _EXACT_UNITS
+        # From four outputs on, scikit-learn's compiled proxy rounds each squared sum
+        # and the order-free kernels fuse them: the same only while the squares are exact.
+        and (targets.shape[1] < 4 or linear * linear * targets.shape[1] < _EXACT_UNITS)
         and weight_units < _EXACT_UNITS
     )
 
 
-class _ForestRegressionTree(BackendMixin, SklearnDecisionTreeRegressor):
+class _ForestRegressionTree(_ForestMember, BackendMixin, SklearnDecisionTreeRegressor):
     """Lightweight DecisionTreeRegressor member that shares the forest's packed storage."""
 
-    _mlxlearn_supports_multi_output = True
-
-    def __sklearn_tags__(self):
-        tags = super().__sklearn_tags__()
-        tags.input_tags.sparse = tags.input_tags.allow_nan = True
-        return tags
+    _stale_attributes = ("feature_names_in_",)
 
     def __sklearn_is_fitted__(self):
         return hasattr(self, "tree_")
 
-    def fit(self, X, y, sample_weight=None, check_input=True):
-        """Refit a detached member, including clones used to compute pruning paths."""
-        self._validate_params()
-        params = self.get_params(deep=False)
-        forest_cls = (
-            ExtraTreesRegressor if params.pop("splitter") == "random" else RandomForestRegressor
-        )
-        forest = forest_cls(n_estimators=1, bootstrap=False, **params)
-        forest.estimators_ = []
-        # A standalone tree draws its splitter seed directly from random_state.
-        # A forest draws tree seeds first, then each tree draws its splitter seed.
-        forest._fit(X, y, sample_weight, previous=None, single_tree=True)
-        member = forest.estimators_[0]
-        member.random_state = self.random_state
-        # Keep attributes other code attached to this estimator before the fit.
-        self.__dict__.pop("feature_names_in_", None)
-        self.__dict__.update(member.__dict__)
-        if hasattr(forest, "feature_names_in_"):
-            self.feature_names_in_ = forest.feature_names_in_
-        return self
+    def _forest_classes(self):
+        return RandomForestRegressor, ExtraTreesRegressor
 
     def _query(self, X, operation):
         if not hasattr(self, "tree_"):
@@ -145,16 +128,17 @@ class _ForestRegressionTree(BackendMixin, SklearnDecisionTreeRegressor):
             and X.ndim == 2
             and X.shape[0] > 0
             and X.shape[1] == self.n_features_in_
-            and X.dtype in (np.float32, np.float64)
-            and X.flags.c_contiguous
-            and X.flags.aligned
+            and native_floats(X)
             and not hasattr(self, "feature_names_in_")
         ):
-            # Walk the packed tree directly. A nonfinite coordinate returns
-            # None so the forest path can validate and use learned NaN routes.
+            # Walk this tree alone. A nonfinite coordinate returns None so the
+            # forest path can validate and use learned NaN routes.
             if predict and getattr(tree, "_has_sep_weight", False):
                 payload = tree._raw_counts
-            raw = native_predict(X, tree._packed, payload, True, X.dtype == np.float64)
+            plan = tree._plan
+            if plan is None and native_prepare_regression_query is not None:
+                plan = tree._plan = native_prepare_regression_query(tree._packed, self.n_features_in_)
+            raw = native_predict(X, tree._packed, payload, True, X.dtype == np.float64, plan)
         if raw is not None and payload is not None:
             # The last column is the leaf weight. Normalize just the queried
             # rows, leaving the full tree's values lazy.
@@ -196,7 +180,7 @@ class _ForestRegressionTree(BackendMixin, SklearnDecisionTreeRegressor):
     def cost_complexity_pruning_path(self, X, y, sample_weight=None):
         """Return effective alphas and total leaf impurities along the pruning path."""
         model = clone(self).set_params(ccp_alpha=0.0).fit(X, y, sample_weight=sample_weight)
-        alphas, impurities = model.tree_.prune(None)
+        alphas, impurities = model.tree_.pruning_path()
         return Bunch(ccp_alphas=alphas, impurities=impurities)
 
 
@@ -230,16 +214,7 @@ class _ForestRegressor(_BaseForest):
         """Convert targets to float64 rows and resolve the per-row weights."""
         n = X.shape[0]
         self.n_outputs_ = y.shape[1] if y.ndim == 2 else 1
-        # An explicit 1.0 selects weighted sampling in sklearn 1.9, unlike None.
-        # Preserve float32 until the draw count and probabilities are computed.
-        if sample_weight is not None:
-            sample_weight = np.asarray(sample_weight)
-        weight_dtype = (
-            np.float32
-            if sample_weight is not None and sample_weight.dtype == np.float32
-            else np.float64
-        )
-        weights = check_sample_weight(sample_weight, X, dtype=weight_dtype)
+        weights = _row_weights(X, sample_weight)
         targets = np.ascontiguousarray(y, dtype=np.float64).reshape(n, self.n_outputs_)
         return targets, self._resolve_weights(n, weights, False)
 
@@ -279,16 +254,12 @@ class _ForestRegressor(_BaseForest):
     def _new_member(self):
         return _ForestExtraRegressionTree() if self._random_splitter else _ForestRegressionTree()
 
-    def _member_classes(self):
-        return None
+    def _member_targets(self):
+        return {}
 
     def _tree_n_classes(self):
         # One value per output, laid out as scikit-learn's regression ``Tree.value``.
         return [1] * self.n_outputs_
-
-    def _set_member_targets(self, est, classes):
-        # Each member compiles its own query plans on first use.
-        est._plans = _QueryPlanCache()
 
     def _fused_dense_queries(self):
         return True
@@ -298,70 +269,16 @@ class _ForestRegressor(_BaseForest):
 
     def _decode(self, raw, n, mode, native_mode, payload):
         if native_mode == _LEAVES:
-            return np.frombuffer(raw, dtype=np.intp).reshape(n, len(self.estimators_))
+            return np.frombuffer(raw, dtype=np.intp).reshape(n, -1)
         values = np.frombuffer(raw, dtype=np.float64)
         return values if self.n_outputs_ == 1 else values.reshape(n, self.n_outputs_)
 
-    def _predict_portable(self, X, mode):
-        """NumPy traversal for installations without the native extension."""
-        n = X.shape[0]
-        if mode == _LEAVES:
-            leaves = np.empty((n, len(self.estimators_)), dtype=np.intp)
-            for t, est in enumerate(self.estimators_):
-                leaves[:, t] = est.tree_.apply(X)
-            return leaves
-        total = np.zeros((n, self.n_outputs_), dtype=np.float64)
-        for est in self.estimators_:
-            total += est.tree_.value[est.tree_.apply(X)][:, :, 0]
-        total /= len(self.estimators_)
-        return total[:, 0] if self.n_outputs_ == 1 else total
+    def _decode_mean(self, mean, mode):
+        return mean[:, 0, 0] if self.n_outputs_ == 1 else mean[:, :, 0]
 
     def _compute_oob(self, X, targets, n_threads):
-        """Average each row's predictions over the trees that did not draw it."""
-        n = X.shape[0]
-        n_outputs = self.n_outputs_
-        native = _forest._cpu_native
-        if not is_sparse(X) and native is not None:
-            plan = self._ensure_cpu_plan()
-            tree_seeds = np.ascontiguousarray(
-                [int(e.random_state) for e in self.estimators_], dtype=np.int32
-            )
-            raw_pred, raw_cnt = native.oob_predict(
-                plan,
-                X,
-                tree_seeds,
-                int(self._n_samples_bootstrap),
-                self._draw_weight(),
-                n_threads,
-                bool(np.isnan(X).any()),
-            )
-            oob_pred = np.frombuffer(raw_pred, dtype=np.float64).reshape(n, n_outputs).copy()
-            n_oob = np.frombuffer(raw_cnt, dtype=np.int64).copy()
-        else:
-            if is_sparse(X):
-                X = _canonical_sparse(X.tocsr())
-            leaves = self._predict_validated(X, _LEAVES) if native is not None else None
-            oob_pred = np.zeros((n, n_outputs), dtype=np.float64)
-            n_oob = np.zeros(n, dtype=np.int64)
-            for t, est in enumerate(self.estimators_):
-                drawn = self._bootstrap_indices(est)
-                unsampled = np.flatnonzero(np.bincount(drawn, minlength=n) == 0)
-                if len(unsampled):
-                    leaf = est.tree_.apply(X[unsampled]) if leaves is None else leaves[unsampled, t]
-                    oob_pred[unsampled] += est.tree_.value[leaf][:, :, 0]
-                    n_oob[unsampled] += 1
-
-        if (n_oob == 0).any():
-            warn(
-                "Some inputs do not have OOB scores. This probably means too few trees "
-                "were used to compute any reliable OOB estimates.",
-                UserWarning,
-                stacklevel=2,
-            )
-            n_oob[n_oob == 0] = 1
-        oob_pred /= n_oob[:, None]
-        self.oob_prediction_ = oob_pred[:, 0] if n_outputs == 1 else oob_pred
-
+        oob = self._oob_averages(X, 1, n_threads)
+        self.oob_prediction_ = oob[:, 0, 0] if self.n_outputs_ == 1 else oob[:, :, 0]
         scoring_fn = self.oob_score if callable(self.oob_score) else r2_score
         self.oob_score_ = scoring_fn(targets, self.oob_prediction_)
 
@@ -388,8 +305,7 @@ class RandomForestRegressor(_ForestRegressor, SklearnRandomForestRegressor):
     Fitting inside ``mlxlearn.config_context(exact_parity=False)`` trades the
     bit-identical trees for speed on float targets: the builder sums in any
     order, so a split can differ where candidates tie within rounding, and the
-    forest matches scikit-learn's statistically. Integer targets with integer
-    weights, and sparse input, still give scikit-learn's trees.
+    forest matches scikit-learn's statistically.
 
     Import directly from ``mlxlearn.ensemble`` to use this estimator.
     """

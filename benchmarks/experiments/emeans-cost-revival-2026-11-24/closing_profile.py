@@ -40,7 +40,7 @@ def following(labels, since, splits, k):
     return int((np.array(since) < last[np.array(labels)]).sum())
 
 
-def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
+def timed_reroute(self, data, order, log, centers, scale, *, keep_labels=False):
     mx.eval(centers, log.moved_at, log.moves)
     mx.synchronize()
     clock = [time.perf_counter()]
@@ -65,14 +65,12 @@ def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
                     splits=int(np.array(splits.offsets)[k]), calls=0)
     clock[-1] = time.perf_counter()
     if positions.size:
-        found, start = [], 0
-        chunks = module._search_chunks(positions.size, batch_size)
-        measured["calls"] = len(chunks)
-        for taken, size in chunks:
-            padded = np.resize(positions[start:start + taken], size).astype(np.int32)
-            found.append(self._assign(gather(order[mx.array(padded)]), readout)[0][:taken])
+        found = []
+        for start in range(0, positions.size, batch_size):
+            stale_rows = order[mx.array(positions[start:start + batch_size].astype(np.int32))]
+            found.append(self._assign(gather(stale_rows), readout)[0])
             mx.eval(found[-1])
-            start += taken
+        measured["calls"] = len(found)
         labels[mx.array(positions.astype(np.int32))] = found[0] if len(found) == 1 else mx.concatenate(found)
         mx.eval(labels)
     lap(PARTS[1])
@@ -81,7 +79,7 @@ def timed_reroute(self, data, order, log, centers, *, keep_labels=False):
         stop = min(start + batch_size, rows)
         batch = gather(order[start:stop])
         final = lineage_route(batch, labels[start:stop], since[start:stop], splits, readout)
-        batch_sums, batch_counts = batch_stats(batch, final, k)
+        batch_sums, batch_counts = batch_stats(batch, final, k, scale=scale)
         sums, counts = sums + batch_sums, counts + batch_counts
         mx.async_eval(sums, counts, final)
     mx.eval(sums, counts)

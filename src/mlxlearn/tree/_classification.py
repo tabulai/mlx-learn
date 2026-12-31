@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from importlib import import_module
 from math import ceil
 from numbers import Integral
 from time import perf_counter_ns
@@ -11,8 +10,6 @@ import numpy as np
 from sklearn.base import clone
 from sklearn.tree import DecisionTreeClassifier as SklearnTree
 from sklearn.utils import Bunch
-from sklearn.utils.class_weight import compute_sample_weight
-from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     assert_all_finite,
     check_is_fitted,
@@ -23,22 +20,36 @@ from sklearn.utils.validation import (
 from .._common.base import BackendMixin
 from .._common.config import get_config
 from .._common.diagnostics import record_event
+from .._common.labels import encode_labels, encoded_class_weight
 from .._common.rng import resolve_seed
 from .._common.validation import check_sample_weight
 from ..exceptions import DeviceError, UnsupportedInputError, UnsupportedParameterError
 from ._fit_policy import intermediate_choice
 from ._structure import (
+    LEGACY_ZERO_TOLERANCE,
     NODE_DTYPE,
     Tree,
+    metal_extension,
     native_encode_labels,
     native_fit,
+    native_floats,
     native_predict,
     native_prepare_query,
+    prune_trees,
 )
+
+# Extra native argument that turns off the 1e-7 split tolerance.
+_GAP_ARGS = (True,) if LEGACY_ZERO_TOLERANCE else ()
 
 
 def _sample_limit(value, n_samples):
     return int(value) if isinstance(value, Integral) else ceil(value * n_samples)
+
+
+def _forest_engine_available():
+    from ..ensemble import _forest
+
+    return _forest._cpu_native is not None
 
 
 def _histogram_bins(X, classes):
@@ -53,15 +64,7 @@ def _histogram_bins(X, classes):
 
 
 def _metal_module(name, required):
-    path = f"mlxlearn._kernels.{name}"
-    try:
-        return import_module(path)
-    except ModuleNotFoundError as exc:
-        if exc.name != path:
-            raise
-        if required:
-            raise DeviceError(f"The Metal tree extension {name} is unavailable. Rebuild mlx-learn.") from exc
-        return None
+    return metal_extension(name, required)
 
 
 def _continuous_fit_work(X, codes, classes, depth, min_split, min_leaf, min_gain):
@@ -105,13 +108,13 @@ def _fit_intermediate(args, work, metal, ready):
         reason = "device-unavailable"
     if gpu:
         start = perf_counter_ns()
-        tree = metal.fit(*args)
+        tree = metal.fit(*args, *_GAP_ARGS)
         if tree is not None:
             history.record(True, perf_counter_ns() - start)
             return tree, "metal-split", "mlx", reason, detail
         reason = "device-unavailable"
     start = perf_counter_ns()
-    tree = native_fit(*args)
+    tree = native_fit(*args, *_GAP_ARGS)
     if ready and reason != "device-unavailable":
         history.record(False, perf_counter_ns() - start)
     return tree, "presorted-native", "cpu", reason, detail
@@ -141,7 +144,7 @@ def _fit_uniform(args, device):
                     reason = "device-unavailable"
                 else:
                     reason = "preparing-metal"
-                return native_fit(*args), "presorted-native", "cpu", reason, {}
+                return native_fit(*args, *_GAP_ARGS), "presorted-native", "cpu", reason, {}
             tree = metal.fit_hist(*args, bins)
             if tree is not None:
                 return tree, "metal-histogram", "mlx", reason, {}
@@ -154,9 +157,9 @@ def _fit_uniform(args, device):
             ready = metal.split_ready()
             if not explicit and work < 2**27:
                 return _fit_intermediate(args, work, metal, ready)
-            tree = metal.fit(*args)
+            tree = metal.fit(*args, *_GAP_ARGS)
             if tree is not None:
-                if classes == 1 or n < max(min_split, 2 * min_leaf):
+                if classes == 1 or n < min_split:
                     return tree, "host-stump", "cpu", reason, {}
                 reason = "selected" if explicit else ("warm-crossover" if ready else "cold-crossover")
                 return tree, "metal-split", "mlx", reason, {}
@@ -167,7 +170,7 @@ def _fit_uniform(args, device):
             reason = "device-unavailable"
     elif device == "auto":
         reason = "below-crossover"
-    return native_fit(*args), "presorted-native", "cpu", reason, {}
+    return native_fit(*args, *_GAP_ARGS), "presorted-native", "cpu", reason, {}
 
 
 class DecisionTreeClassifier(BackendMixin, SklearnTree):
@@ -195,8 +198,6 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
     def fit(self, X, y, sample_weight=None, check_input=True):
         """Build the tree on dense features and a one-dimensional class target."""
         self._clear_backend()
-        self.__dict__.pop("_metal_plan", None)
-        self.__dict__.pop("_cpu_plan", None)
         if hasattr(self, "tree_"):
             del self.tree_
         self._validate_params()
@@ -241,31 +242,7 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
                 ensure_all_finite=not native_checks_X,
             )
             X = np.require(X, requirements=["A", "C"])
-        # Both paths produce a nonempty 1-D target. Integer, boolean and
-        # Unicode vectors are always discrete classification labels.
-        discrete = y.dtype.kind in "biuU"
-        if not discrete:
-            check_classification_targets(y)
-        encoded = None
-        if (
-            native_encode_labels is not None
-            and type(y) is np.ndarray
-            and y.ndim == 1
-            and y.dtype.kind in "biu"
-            and y.dtype.isnative
-            and y.flags.c_contiguous
-            and y.flags.aligned
-        ):
-            encoded = native_encode_labels(y)
-        if encoded is not None:
-            raw_classes, raw_codes, _ = encoded
-            classes = np.frombuffer(raw_classes, dtype=y.dtype).copy()
-            codes = np.frombuffer(raw_codes, dtype=np.int32)
-        else:
-            classes, codes = np.unique(y, return_inverse=True)
-        if discrete and classes.size * 2 > y.size:
-            # Keep the installed sklearn version's high-cardinality warning.
-            check_classification_targets(y)
+        classes, codes = encode_labels(y, dtype=np.int32, native=native_encode_labels)
         n, d = X.shape
         max_features = self.max_features
         if max_features is None:
@@ -286,18 +263,19 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
 
         weights = check_sample_weight(sample_weight, X, dtype=np.float64)
         if self.class_weight is not None:
-            cw = compute_sample_weight(self.class_weight, y)
+            cw = encoded_class_weight(self.class_weight, classes, codes)[codes]
             weights = check_sample_weight(cw if weights is None else weights * cw, X, dtype=np.float64)
         if weights is not None and not (0 < weights.sum() < np.inf):
             raise ValueError("sample_weight must have a finite, nonzero total weight.")
 
-        seed_source = resolve_seed(None) if self.random_state is None else self.random_state
-        seed = int(check_random_state(seed_source).randint(0, 2147483647))
+        uniform = weights is None or (weights[0] > 0 and np.all(weights == weights[0]))
+        forest_engine = not uniform and device != "gpu" and _forest_engine_available()
+        if not forest_engine:  # which draws the seed itself
+            seed_source = resolve_seed(None) if self.random_state is None else self.random_state
+            seed = int(check_random_state(seed_source).randint(0, 2147483647))
         min_leaf = _sample_limit(self.min_samples_leaf, n)
         min_split = max(2, _sample_limit(self.min_samples_split, n), 2 * min_leaf)
         depth = n if self.max_depth is None else min(self.max_depth, n)
-        codes = np.asarray(codes, dtype=np.int32).ravel()
-        uniform = weights is None or (weights[0] > 0 and np.all(weights == weights[0]))
         if device == "gpu":
             if not uniform:
                 raise UnsupportedInputError("Metal tree training requires uniform positive weights.")
@@ -306,10 +284,13 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
         backend = "cpu"
         reason = "selected"
         fit_detail = {}
+        tree = None
         if uniform and (native_fit is not None or device == "gpu"):
             # The C++ interface uses int32 indices. Any limit above n has the
             # same effect as n + 1, including arbitrarily large Python integers.
-            leaf_limit = max(min_leaf, ceil(self.min_weight_fraction_leaf * n))
+            weight_limit = self.min_weight_fraction_leaf * n
+            leaf_limit = max(min_leaf, ceil(weight_limit))
+            min_split = max(min_split, ceil(2 * weight_limit))
             try:
                 result, solver, backend, reason, fit_detail = _fit_uniform(
                     (X, codes, len(classes), depth, min(min_split, n + 1), min(leaf_limit, n + 1),
@@ -324,6 +305,14 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
             counts = np.frombuffer(raw_counts, dtype=np.int32).reshape(-1, len(classes))
             if weights is not None:
                 counts = counts * weights[0]
+        elif forest_engine:
+            from ..ensemble._forest import _fit_single_tree
+
+            # Scikit-learn's splitter visits weighted rows in an order that
+            # affects rounding. The forest builder reproduces it.
+            forest, event = _fit_single_tree(self, X, y, sample_weight)
+            tree = forest.estimators_[0].tree_
+            solver = event["solver"]
         else:
             from .._kernels.tree_reference import fit_reference
 
@@ -331,60 +320,77 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
             nodes, counts, depth = fit_reference(
                 X, codes, len(classes), depth, min_split, min_leaf, seed,
                 self.min_impurity_decrease, weights, weight_limit,
+                legacy_zero_tolerance=LEGACY_ZERO_TOLERANCE,
             )
             packed = np.array(nodes, dtype=NODE_DTYPE).tobytes()
             counts = np.asarray(counts, dtype=np.float64)
             solver = "numpy"
 
-        tree = Tree(packed, counts, depth, d)
-        if self.ccp_alpha > 0:
-            tree.prune(self.ccp_alpha)
+        if tree is None:
+            tree = Tree(packed, counts, depth, d)
+            if self.ccp_alpha > 0:
+                prune_trees([tree], self.ccp_alpha)
         self.tree_ = tree
         self.classes_ = classes
         self.n_classes_ = len(classes)
         self.n_outputs_ = 1
         self.max_features_ = feature_limit
-        node_labels = classes[np.argmax(tree.value[:, 0, :], axis=1)]
-        # Only fixed-width, pointer-free dtypes can be copied directly from a
-        # leaf into the output. Python objects keep their NumPy-managed owners.
-        self._node_labels = node_labels.tobytes() if classes.dtype.kind in "biufSU" else node_labels
         self._tree_device = device
+        _ = self._node_labels  # prepared now, because a query must not change the attributes
         self._set_backend(backend)
         record_event(type(self).__name__, "fit", backend, reason=reason, shape=X.shape, solver=solver, **fit_detail)
         return self
 
-    def __getstate__(self):
-        state = dict(super().__getstate__())
-        state.pop("_metal_plan", None)
-        state.pop("_cpu_plan", None)
-        return state
+    @property
+    def _node_labels(self):
+        """``classes_`` and the label of every node of ``tree_``: as bytes, or as an index into ``classes_``.
 
-    def _traverse_metal(self, X, check_input, operation, labels, payload):
+        Users may replace both attributes, also while another thread is in a
+        query, so that a query must take its labels and their dtype from here.
+        """
+        tree, classes = self.tree_, self.classes_
+        known, seen, values, labels = self.__dict__.get("_tree_labels", (None, None, None, None))
+        if known is tree and seen is classes:
+            return classes, labels
+        # Only fixed-width, pointer-free dtypes can be copied directly from a
+        # leaf into the output. take() serves every other container.
+        plain = type(classes) is np.ndarray and classes.ndim == 1 and classes.dtype.kind in "biufSU"
+        present = (classes.tobytes(), classes.dtype) if plain else None
+        if known is not tree or values != present:  # a classes_ property can return equal, but new arrays
+            labels = np.argmax(tree.value[:, 0, :], axis=1)
+            labels = classes.take(labels).tobytes() if plain else labels
+        self._tree_labels = tree, classes, present, labels
+        return classes, labels
+
+    def _decode_leaves(self, leaves):
+        classes, labels = self._node_labels
+        if isinstance(labels, bytes):
+            return np.frombuffer(labels, dtype=classes.dtype)[leaves]
+        return classes.take(labels[leaves], axis=0)
+
+    def _traverse_metal(self, X, check_input, operation, payload):
         # Preserve the original contiguous doubles for the exact float32
         # rounding performed by the shader. Named/non-numeric inputs use
         # sklearn's checks and conversion before entering Metal.
         if not (
             type(X) is np.ndarray and X.ndim == 2 and X.shape[0] and X.shape[1] == self.n_features_in_
-            and X.dtype in (np.float32, np.float64) and X.flags.aligned and X.flags.c_contiguous
-            and not hasattr(self, "feature_names_in_")
+            and native_floats(X) and not hasattr(self, "feature_names_in_")
         ):
             X = validate_data(self, X, reset=False, dtype=np.float32, order="C", accept_sparse=False,
                               ensure_all_finite=check_input)
             X = np.require(X, dtype=np.float32, requirements=["C", "A"])
         metal = _metal_module("_tree_metal_query", True)
-        if getattr(self, "_metal_plan", None) is None:
-            values = self._node_labels if isinstance(self._node_labels, bytes) else None
-            self._metal_plan = metal.prepare(self.tree_._packed, values, self.n_features_in_)
-        raw = metal.predict(self._metal_plan, X, payload is not None, check_input, X.dtype == np.float64)
+        tree, decoded = self.tree_, payload is not None
+        plan = tree._metal_plan  # with the labels that it holds
+        if plan is None or (decoded and plan[0] != payload):
+            plan = tree._metal_plan = payload, metal.prepare(tree._packed, payload, self.n_features_in_)
+        raw = metal.predict(plan[1], X, decoded, check_input, X.dtype == np.float64)
         if raw is None:
             # Include overflow during conversion to the tree's float32 coordinates.
             X = validate_data(self, X, reset=False, dtype=np.float32, order="C", accept_sparse=False)
-            raw = metal.predict(self._metal_plan, X, payload is not None, False, False)
+            raw = metal.predict(plan[1], X, decoded, False, False)
         record_event(type(self).__name__, operation, "mlx", shape=X.shape, solver="metal-traversal")
-        if payload is not None:
-            return np.frombuffer(raw, dtype=self.classes_.dtype)
-        leaves = np.frombuffer(raw, dtype=np.intp)
-        return self._node_labels[leaves] if labels else leaves
+        return raw
 
     def _note_cpu_query(self, operation, shape):
         reason = "sticky" if self.execution_backend_ == "cpu" else "auto-query"
@@ -393,9 +399,14 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
     def _traverse(self, X, check_input, operation, *, labels=False):
         if not hasattr(self, "tree_"):
             check_is_fitted(self)
-        payload = self._node_labels if labels and isinstance(self._node_labels, bytes) else None
+        classes, payload = self._node_labels if labels else (None, None)
+        payload = payload if isinstance(payload, bytes) else None
         if getattr(self, "_tree_device", "cpu") == "gpu":
-            return self._traverse_metal(X, check_input, operation, labels, payload)
+            raw = self._traverse_metal(X, check_input, operation, payload)
+            if payload is not None:
+                return np.frombuffer(raw, dtype=classes.dtype)
+            leaves = np.frombuffer(raw, dtype=np.intp)
+            return self._decode_leaves(leaves) if labels else leaves
         # Ordinary arrays can go straight to the fused validation/traversal
         # kernel. Other containers still receive sklearn's feature-name checks.
         if (
@@ -403,28 +414,19 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
             and X.shape[1] == self.n_features_in_ and X.dtype.kind in "buif"
             and not hasattr(self, "feature_names_in_")
         ):
-            if X.dtype not in (np.float32, np.float64) or not (X.flags.c_contiguous and X.flags.aligned):
+            if not native_floats(X):
                 X = np.require(X, dtype=np.float32, requirements=["C", "A"])
-            plan = None
-            if native_prepare_query is not None:
-                node_count = self.tree_.node_count
-                if node_count >= 16:
-                    plan = getattr(self, "_cpu_plan", None)
-                    if plan is None and (len(X) >= 64 or node_count <= 2 * len(X)):
-                        values = self._node_labels if isinstance(self._node_labels, bytes) else None
-                        plan = native_prepare_query(self.tree_._packed, values, self.n_features_in_)
-                        if plan is not None:
-                            self._cpu_plan = plan
-            if plan is not None:
-                raw = native_predict(X, self.tree_._packed, payload, check_input, X.dtype == np.float64, plan)
-            else:
-                raw = native_predict(X, self.tree_._packed, payload, check_input, X.dtype == np.float64)
+            tree = self.tree_
+            plan = tree._plan
+            if plan is None and native_prepare_query is not None:
+                plan = tree._plan = native_prepare_query(tree._packed, self.n_features_in_)
+            raw = native_predict(X, tree._packed, payload, check_input, X.dtype == np.float64, plan)
             if raw is not None:
                 self._note_cpu_query(operation, X.shape)
                 if payload is not None:
-                    return np.frombuffer(raw, dtype=self.classes_.dtype)
+                    return np.frombuffer(raw, dtype=classes.dtype)
                 leaves = np.frombuffer(raw, dtype=np.intp)
-                return self._node_labels[leaves] if labels else leaves
+                return self._decode_leaves(leaves) if labels else leaves
             # A nonfinite coordinate takes sklearn's ordinary error path.
         if not check_input and type(X) is np.ndarray and X.ndim == 2:
             X = validate_data(self, X, reset=False, skip_check_array=True)
@@ -433,9 +435,7 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
         X = np.require(X, dtype=np.float32, requirements=["C", "A"])
         self._note_cpu_query(operation, X.shape)
         leaves = self.tree_.apply(X)
-        if payload is not None:
-            return np.frombuffer(payload, dtype=self.classes_.dtype)[leaves]
-        return self._node_labels[leaves] if labels else leaves
+        return self._decode_leaves(leaves) if labels else leaves
 
     def predict(self, X, check_input=True):
         """Return the most frequent class in the leaf reached by each row."""
@@ -458,5 +458,5 @@ class DecisionTreeClassifier(BackendMixin, SklearnTree):
     def cost_complexity_pruning_path(self, X, y, sample_weight=None):
         """Return effective alphas and total leaf impurities along the pruning path."""
         model = clone(self).set_params(ccp_alpha=0.0).fit(X, y, sample_weight=sample_weight)
-        alphas, impurities = model.tree_.prune(None)
+        alphas, impurities = model.tree_.pruning_path()
         return Bunch(ccp_alphas=alphas, impurities=impurities)

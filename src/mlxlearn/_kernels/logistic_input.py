@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from mlxlearn_device._mlx_release import compiled, metal_kernel
+
 __all__ = ["prepare_centered"]
 
-_center_stats = mx.fast.metal_kernel(
+_center_stats = metal_kernel(
     name="mlxlearn_logistic_center_stats",
-    input_names=["X"],
+    input_names=["X", "N", "INVN", "D"],
     output_names=["parts"],
     source=r"""
 uint t=thread_position_in_threadgroup.x,lane=t%32,sg=t/32;
@@ -24,7 +26,7 @@ uint j=threadgroup_position_in_grid.x*32+lane;
 uint b=threadgroup_position_in_grid.y;
 float anchor=j<D?X[j]*.25f:0.0f,acc=0.0f;
 if(j<D){for(ulong row=ulong(b)*256+sg;row<min(ulong(N),(ulong(b)+1)*256);row+=4){
- acc+=(X[row*D+j]*.25f-anchor)*(1.0f/N);
+ acc+=(X[row*D+j]*.25f-anchor)*INVN;
 }}
 threadgroup float sums[128];
 sums[t]=acc;
@@ -33,9 +35,9 @@ if(sg==0 && j<D)parts[ulong(b)*D+j]=(sums[lane]+sums[lane+32])+(sums[lane+64]+su
 """,
 )
 
-_center_copy = mx.fast.metal_kernel(
+_center_copy = metal_kernel(
     name="mlxlearn_logistic_center_copy",
-    input_names=["X", "center"],
+    input_names=["X", "center", "N", "BLOCKS", "BLOCK_COLUMNS", "D"],
     output_names=["owned", "flags"],
     source=r"""
 uint t=thread_position_in_threadgroup.x;
@@ -45,7 +47,7 @@ ulong size=ulong(N)*D;
 bool finite=true;
 for(uint k=0;k<4;++k){
  ulong i=block*1024+t+k*256;
- if(i<size){float value=X[i];finite=finite && isfinite(value);owned[i]=CENTER?value-center[i%D]:value;}
+ if(i<size){float value=X[i];finite=finite && isfinite(value);owned[i]=CENTER?value-center[SMALL?uint(i)%D:uint(i%D)]:value;}
 }
 threadgroup uint valid[8];
 bool good=simd_all(finite);
@@ -55,9 +57,9 @@ if(t==0 && block<BLOCKS){uint result=1;for(uint s=0;s<8;++s)result&=valid[s];fla
 """,
 )
 
-_center_initial = mx.fast.metal_kernel(
+_center_initial = metal_kernel(
     name="mlxlearn_logistic_center_initial",
-    input_names=["X", "center", "y", "sw"],
+    input_names=["X", "center", "y", "sw", "N", "B", "D", "P", "COL_BLOCKS"],
     output_names=["owned", "parts", "flags"],
     source=r"""
 // The row partition and accumulation order define the native solver's
@@ -89,13 +91,15 @@ if(tid==0)flags[ulong(block)*COL_BLOCKS+cb]=valid[0]&valid[1]&valid[2]&valid[3];
 )
 
 
-@mx.compile
+@compiled
 def _column_center(X):
     n, d = X.shape
     nb, cols = (n + 255) // 256, (d + 31) // 32
+    # Correctly rounded float32 1/n: a double quotient of two float32 values
+    # rounds to the same float32 as the direct quotient.
+    inverse = 1.0 / mx.array(n, dtype=mx.float32).item()
     parts = _center_stats(
-        inputs=[X],
-        template=[("N", n), ("D", d)],
+        inputs=[X, mx.array(n, dtype=mx.uint32), mx.array(inverse, dtype=mx.float32), mx.array(d, dtype=mx.uint32)],
         grid=(cols * 128, nb, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(nb, d)],
@@ -133,9 +137,9 @@ def prepare_centered(X, y=None, sw=None, *, center=True, intercept=None):
         blocks = (X.size + 1023) // 1024
         columns = min(blocks, 65535)
         owned, flags = _center_copy(
-            inputs=[X, shift],
-            template=[("N", n), ("D", d), ("CENTER", int(center)),
-                      ("BLOCKS", blocks), ("BLOCK_COLUMNS", columns)],
+            inputs=[X, shift, *(mx.array(v, dtype=mx.uint32) for v in (n, blocks, columns, d))],
+            # 32-bit indices keep the column remainder cheap whenever they suffice.
+            template=[("CENTER", int(center)), ("SMALL", int(X.size < 2**32))],
             grid=(columns * 256, (blocks + columns - 1) // columns, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[X.shape, (blocks,)],
@@ -149,9 +153,8 @@ def prepare_centered(X, y=None, sw=None, *, center=True, intercept=None):
     p, nb = d + int(intercept), (n + 255) // 256
     cols = (p + 31) // 32
     owned, parts, flags = _center_initial(
-        inputs=[X, shift, y, sw],
-        template=[("N", n), ("D", d), ("P", p), ("B", nb), ("CENTER", int(center)),
-                  ("COL_BLOCKS", cols)],
+        inputs=[X, shift, y, sw, *(mx.array(v, dtype=mx.uint32) for v in (n, nb, d, p, cols))],
+        template=[("CENTER", int(center))],
         grid=(cols * 128, nb, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[X.shape, (2, nb, p), (nb, cols)],

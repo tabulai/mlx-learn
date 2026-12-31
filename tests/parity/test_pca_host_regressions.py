@@ -44,6 +44,7 @@ def test_host_whitened_projection_centers_large_offsets(solver, dtype, offset):
     np.testing.assert_allclose(scores.std(axis=0, ddof=1), np.ones(8), rtol=2e-3)
 
 
+@pytest.mark.usefixtures("pca_gpu_inference")
 def test_gpu_whitened_projection_centers_large_float32_offset():
     residual = np.random.default_rng(1).standard_normal((1024, 64), dtype=np.float32)
     X = np.concatenate([1e7 + residual, 1e7 - residual])
@@ -90,7 +91,8 @@ def test_gpu_fitted_float64_transform_keeps_precision_without_cast(
     X = queries[::2] if strided else queries[:1024]
     if fit_dtype == np.float64:
         # Exercise the precision guard independently of the small-batch cutoff.
-        monkeypatch.setattr(pca_solver, "_PCA_FLOAT64_GPU_TRANSFORM_MIN_WORK", X.size)
+        monkeypatch.setitem(pca_solver._GPU_LIMITS, ("transform", "float64"), (0, 1, 9 * X.size))
+        monkeypatch.setattr(pca_solver, "_FLOAT64_GPU_TRANSFORM_MIN_SIZE", X.size)
     original = X.copy()
     expected = (original - model.mean_) @ model.components_.T
     if whiten:
@@ -103,6 +105,7 @@ def test_gpu_fitted_float64_transform_keeps_precision_without_cast(
     np.testing.assert_array_equal(X, original)
 
 
+@pytest.mark.usefixtures("pca_gpu_inference")
 def test_gpu_float64_projection_checks_original_range_when_centering():
     X_train = np.random.default_rng(9).standard_normal((2048, 64))
     X_train[:, 0] = 2e38

@@ -37,7 +37,7 @@ struct View {
         if (PyObject_GetBuffer(o, &b, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) throw Unsupported{};
         if (!b.shape || !b.buf || !b.format || b.len <= 0 || !PyBuffer_IsContiguous(&b,'C') ||
             !((b.itemsize == 4 && std::strcmp(b.format,"f")==0) ||
-              (b.itemsize == 8 && std::strcmp(b.format,"d")==0)) ||
+              (b.itemsize == 8 && (std::strcmp(b.format,"d")==0 || std::strcmp(b.format,"g")==0))) ||
             reinterpret_cast<uintptr_t>(b.buf)%b.itemsize) throw Unsupported{};
     }
     void vector(PyObject *o, size_t size, bool require_double=false) {
@@ -112,12 +112,23 @@ std::shared_ptr<Library> create_library(const char *path) {
     NSString *name=[NSString stringWithUTF8String:path];
     if (!name) throw Unavailable{};
     NSURL *url=[NSURL fileURLWithPath:name];
-    result->lib=[result->dev newLibraryWithURL:url error:nil];
-    result->queue=[result->dev newCommandQueue];
+    // On the first fit, queue creation and the two read-only loads are
+    // independent. Join all three before publishing this library. Keep any
+    // driver exceptions local to their worker until the caller can handle them.
+    NSException *__strong errors[3]={};
+    auto *failures=errors;
+    dispatch_apply(3, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        @autoreleasepool {
+            @try {
+                if (i==0) result->archive=ridgeArchive(result->dev,url);
+                else if (i==1) result->queue=[result->dev newCommandQueue];
+                else result->lib=[result->dev newLibraryWithURL:url error:nil];
+            }
+            @catch(NSException *error) { failures[i]=error; }
+        }
+    });
+    for (NSException *error : errors) if (error) @throw error;
     if (!result->lib || !result->queue) throw Unavailable{};
-    // A wheel may contain machine code for this GPU family and OS target.
-    // Other driver versions can still create the pipelines from portable AIR.
-    result->archive=ridgeArchive(result->dev,url);
     result->pipelines=[[NSMutableDictionary alloc] init];
     return result;
 }

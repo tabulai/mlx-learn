@@ -142,8 +142,9 @@ must strictly precede the omitted bound after their own rounding allowance.
 Uncertified rows execute a complete scan on-device; there is no host decision or
 unconditional query transfer. Self identities are masked before selection.
 
-CPU search instead evaluates bounded tiles of direct float64 differences before
-selection, using MLX CPU operations and stable distance/index ordering. This
+The CPU path of the `mlxlearn_device` API instead evaluates bounded tiles of
+direct float64 differences before selection, using MLX CPU operations and stable
+distance/index ordering. This
 removes float32 Gram candidate loss and ranks at float64 precision; it is not an
 arbitrary-precision CPU implementation. CPU results retain the native float32
 distance dtype after selection. Native fit uses a bitwise owned copy, preserving

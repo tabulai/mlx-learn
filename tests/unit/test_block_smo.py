@@ -33,9 +33,11 @@ def problem(kernel="rbf", n=71, seed=102):
 
 def diagnostics(state, y, bounds, gram):
     alpha = state.alpha
+    # Rounding of a gradient grows with the terms summed into it.
+    rounding = max(2e-11, 1e-15 * np.max(np.abs(gram).astype(np.float64) @ alpha))
     assert np.min(alpha) >= -1e-13
     assert np.max(alpha - bounds) <= 1e-13
-    assert abs(alpha @ y) < 3e-11
+    assert abs(alpha @ y) < max(3e-11, 1e-14 * alpha.sum())
     movable = bounds > 0
     upper = alpha >= bounds
     lower = ~upper & (alpha <= 0)
@@ -44,10 +46,10 @@ def diagnostics(state, y, bounds, gram):
     product = gram.astype(np.float64) @ (alpha * y)
     yg = product - y
     gap = float(np.max(-yg[up]) + np.max(yg[low])) if up.any() and low.any() else 0.0
-    assert state.max_kkt_violation == pytest.approx(gap, abs=2e-11)
+    assert state.max_kkt_violation == pytest.approx(gap, abs=rounding)
     free = (alpha > 0) & (alpha < bounds)
     if free.any():
-        assert state.rho == pytest.approx(np.mean(yg[free]), abs=2e-11)
+        assert state.rho == pytest.approx(np.mean(yg[free]), abs=rounding)
     return 0.5 * (alpha * y) @ product - alpha.sum(), gap
 
 
@@ -166,7 +168,7 @@ def test_tiny_positive_curvature_is_preserved():
 
 def raw_args():
     y, bounds, diagonal, gram = problem(n=11)
-    return [y, bounds, diagonal, np.empty_like(y), gram, None, 1e-3, 100, 4, 1e-12]
+    return [y, bounds, diagonal, np.zeros_like(y), gram, None, 1e-3, 100, 4, 1e-12]
 
 
 @pytest.mark.parametrize("argument,value", [(6, 0), (6, np.inf), (6, np.nan), (7, -1), (8, 1), (9, 0), (9, np.inf)])
@@ -186,7 +188,7 @@ def test_invalid_explicit_cache_capacity(capacity):
         native.solve(*args, capacity)
 
 
-@pytest.mark.parametrize("argument,value", [(0, 0), (0, np.nan), (1, -1), (1, np.inf), (2, np.nan), (4, np.inf)])
+@pytest.mark.parametrize("argument,value", [(0, 0), (0, np.nan), (1, -1), (1, np.nan), (2, np.nan), (4, np.inf)])
 def test_invalid_data_before_output_write(argument, value):
     args = raw_args()
     args[3].fill(123)
@@ -244,25 +246,61 @@ def test_bad_callback(mode):
         native.solve(*args)
 
 
+def test_a_start_may_leave_its_bounds_by_rounding():
+    y, bounds, diagonal, gram = problem()
+    config = SMOConfig(tol=1e-5, max_iter=100000)
+    first = block_smo.solve_c_svc(y, bounds, diagonal, None, config, gram=gram)
+    start = np.where(first.alpha >= bounds, np.nextafter(bounds, 9), first.alpha)
+    start[first.alpha == 0] = -1e-17
+    state = block_smo.solve_c_svc(y, bounds, diagonal, None, config, gram=gram, start=start)
+    assert state.converged and state.n_iter < first.n_iter / 4
+    diagnostics(state, y, bounds, gram)
+    start[0] = np.nan
+    with pytest.raises(ValueError, match="start must lie within the bounds"):
+        block_smo.solve_c_svc(y, bounds, diagonal, None, config, gram=gram, start=start)
+
+
+def test_infinite_bounds_are_a_hard_margin():
+    rng = np.random.default_rng(5)
+    y = np.repeat([1.0, -1.0], 20)
+    X = rng.normal(size=(40, 3)) + 4 * y[:, None]
+    gram = (X @ X.T).astype(np.float32)
+    state = block_smo.solve_c_svc(
+        y, np.full(40, np.inf), np.diag(gram).astype(np.float64), None, SMOConfig(tol=1e-6), gram=gram)
+    assert state.converged
+    margins = y * (gram.astype(np.float64) @ (state.alpha * y) - state.rho)
+    assert margins.min() > 1 - 1e-5
+
+
+def test_span_solves_one_pair_inside_a_larger_gram():
+    y, bounds, diagonal, gram = problem(n=71)
+    first, count, second = 9, 35, 60
+    index = np.r_[first:first + count, second:second + len(y) - count]
+    larger = np.random.default_rng(1).normal(size=(100, 100)).astype(np.float32)
+    larger[np.ix_(index, index)] = gram
+    config = SMOConfig(tol=1e-6)
+    alone = block_smo.solve_c_svc(y, bounds, diagonal, None, config, gram=gram, working_set_size=8)
+    inside = block_smo.solve_c_svc(y, bounds, diagonal, None, config, gram=larger, working_set_size=8,
+                                   span=(first, count, second))
+    np.testing.assert_array_equal(inside.alpha, alone.alpha)
+    assert (inside.rho, inside.n_iter) == (alone.rho, alone.n_iter)
+    assert block_smo.all_finite(larger)
+    larger[99, 98] = np.nan
+    assert not block_smo.all_finite(larger)
+
+
+@pytest.mark.parametrize("span", [(-1, 35, 60), (0, 35, 65), (66, 35, 0), (0, 72, 72), (0, 35), 3])
+def test_invalid_span(span):
+    y, bounds, diagonal, _ = problem(n=71)
+    with pytest.raises((ValueError, TypeError)):
+        native.solve(y, bounds, diagonal, np.zeros_like(y), np.eye(100, dtype=np.float32), None,
+                     1e-3, 100, 8, 1e-12, 8, 0, span)
+
+
 def test_optional_extension(monkeypatch):
     monkeypatch.setattr(block_smo, "_smo_block_native", None)
     assert not block_smo.available()
     assert block_smo.solve_c_svc(None, None, None, None, SMOConfig()) is None
-
-
-def test_wrapper_can_use_an_older_working_set_extension(monkeypatch):
-    class PreviousExtension:
-        @staticmethod
-        def solve(y, bounds, diag, alpha, gram, fetch, tol, budget, width, tau):
-            return native.solve(y, bounds, diag, alpha, gram, fetch, tol, budget, width, tau)
-
-    y, bounds, diagonal, gram = problem()
-    config = SMOConfig(tol=1e-6, cache_rows=60)
-    monkeypatch.setattr(block_smo, "_smo_block_native", PreviousExtension)
-    result = block_smo.solve_c_svc(y, bounds, diagonal, gram.__getitem__, config, working_set_size=8)
-    assert result.converged
-    _, gap = diagnostics(result, y, bounds, gram)
-    assert gap < config.tol
 
 
 def test_callback_type_error_propagates_without_retry():
@@ -277,3 +315,82 @@ def test_callback_type_error_propagates_without_retry():
     with pytest.raises(TypeError, match="kernel callback failed"):
         block_smo.solve_c_svc(y, bounds, diagonal, fetch, SMOConfig(), working_set_size=8)
     assert calls == 1
+
+
+def ill_conditioned(n, d, seed=0):
+    """A centred linear problem whose columns differ in scale by 10^3."""
+    rng = np.random.default_rng(seed)
+    Z = rng.normal(size=(n, d))
+    y = np.where(Z @ rng.normal(size=d) + 0.7 * np.sqrt(d) * rng.normal(size=n) > 0, 1.0, -1.0)
+    X = Z * np.geomspace(0.1, 100, d)
+    X -= X.mean(axis=0)
+    return y, (X @ X.T).astype(np.float32)
+
+
+@pytest.mark.parametrize("n,d", [(60, 4), (400, 8), (900, 24)])
+@pytest.mark.parametrize("bound", [1.0, 1000.0])
+def test_joint_updates_solve_ill_conditioned_problems(n, d, bound):
+    # Pair updates alone need between 10^5 and more than 10^7 iterations here.
+    y, gram = ill_conditioned(n, d)
+    bounds = np.full(n, bound)
+    state = block_smo.solve_c_svc(
+        y, bounds, np.diag(gram).astype(np.float64), None, SMOConfig(tol=1e-3, max_iter=100_000), gram=gram,
+        working_set_size=64, rank=d)
+    assert state.converged
+    diagnostics(state, y, bounds, gram)
+    # At an optimum of a problem of rank d at most d + 1 coefficients are free.
+    assert np.count_nonzero((state.alpha > 0) & (state.alpha < bounds)) <= d + 3
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_known_rank_widens_the_working_set_of_a_slow_problem(cached):
+    n, d = 500, 90
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(n, d))
+    y = np.where(X @ rng.normal(size=d) + 5 * rng.normal(size=n) > 0, 1.0, -1.0)
+    gram = (X @ X.T).astype(np.float32)
+    bounds = np.full(n, 100.0)
+    config = SMOConfig(tol=1e-3, max_iter=400_000, cache_rows=n)
+    solve = lambda rank: block_smo.solve_c_svc(  # noqa: E731
+        y, bounds, np.diag(gram).astype(np.float64), lambda rows: gram[rows], config,
+        gram=None if cached else gram, working_set_size=64, rank=rank)
+    narrow, wide = solve(None), solve(d)
+    assert wide.converged
+    assert not narrow.converged or wide.n_iter < narrow.n_iter
+    diagnostics(wide, y, bounds, gram)
+
+
+def test_joint_updates_respect_the_budget():
+    y, gram = ill_conditioned(300, 6)
+    diagonal, bounds = np.diag(gram).astype(np.float64), np.full(300, 100.0)
+    for budget in (255, 256, 257, 270, 300, 1000):
+        state = block_smo.solve_c_svc(
+            y, bounds, diagonal, None, SMOConfig(tol=1e-9, max_iter=budget), gram=gram, working_set_size=64)
+        assert state.n_iter == budget and not state.converged
+        diagnostics(state, y, bounds, gram)
+
+
+def test_steady_progress_keeps_the_rounded_entries():
+    """Working sets made from the float64 samples cost several times as much. Only a fit without progress needs them."""
+    rng = np.random.default_rng((21, 1))
+    X = rng.normal(size=(600, 50)) @ rng.normal(size=(50, 100)) / 50**0.5 + 0.3 * rng.normal(size=(600, 100))
+    y = np.where(X @ rng.normal(size=100) / 10 + 1.5 * rng.normal(size=600) > 0, 1.0, -1.0)
+    order = np.argsort(-y, kind="stable")
+    X, y, positive = X[order], y[order], np.count_nonzero(y > 0)
+    gram, calls = X.astype(np.float32) @ X.T.astype(np.float32), []
+
+    def fetch(rows):
+        calls.append(len(rows))
+        return np.ascontiguousarray(gram[rows])
+
+    def solve(budget):
+        calls.clear()
+        state = block_smo.solve_c_svc(
+            y, np.full(600, 100.0), np.sum(X * X, axis=1), fetch, SMOConfig(max_iter=budget, cache_rows=160),
+            working_set_size=64, rank=100, samples=(X[:positive], X[positive:]))
+        return state, len(calls)
+
+    (early, before), (state, after) = solve(1 << 18), solve(1_000_000)
+    assert early.n_iter == 1 << 18 and not early.converged
+    assert state.converged and state.n_iter > 1.2 * early.n_iter
+    assert after > before

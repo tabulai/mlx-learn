@@ -9,14 +9,16 @@ small scalar status values. No CPU array or NumPy conversion is used.
 from __future__ import annotations
 
 import math
-import re
 import struct
 import warnings
 from dataclasses import dataclass
 
 import mlx.core as mx
 
+from mlxlearn_common._mlx import default_device
+
 from ._compensated import logits_parts, score_original
+from ._mlx_release import supports_metal_dlpack
 from ._native import metal_loop, prepare_centered, source_for, speculative_geometry
 from .hessian_sketch import build_sketch_history, initial_metric_from_parts
 
@@ -74,7 +76,7 @@ class DeviceLogisticModel:
             raise ValueError("X must be an MLX matrix with the fitted feature count")
         if X.dtype != mx.float32:
             raise TypeError("X must have float32 dtype")
-        with mx.stream(mx.gpu):
+        with default_device("gpu"):
             if X.shape[0] == 0:
                 return mx.zeros((0,), mx.float32), mx.zeros((0,), mx.float32)
             theta = mx.concatenate([self.coef_[0], self.centered_intercept_.reshape(1)])
@@ -83,13 +85,13 @@ class DeviceLogisticModel:
     def decision_function(self, X: mx.array) -> mx.array:
         """Return compensated binary logits as a float32 MLX array on the GPU."""
         hi, lo = self._decision_parts(X)
-        with mx.stream(mx.gpu):
+        with default_device("gpu"):
             return hi + lo
 
     def predict(self, X: mx.array) -> mx.array:
         """Return device labels using both components near a decision boundary."""
         hi, lo = self._decision_parts(X)
-        with mx.stream(mx.gpu):
+        with default_device("gpu"):
             return ((hi > 0) | ((hi == 0) & (lo >= 0))).astype(mx.int32)
 
 
@@ -121,7 +123,6 @@ def _weight_sum(sw: mx.array, n: int) -> float:
     partial = mx.sum(values.reshape((-1, 256)), axis=1)
     mx.eval(partial)
     return math.fsum(partial.tolist())
-
 
 
 def _polish_intercept(X, centered, center, output, y, sw, sw_sum, l2,
@@ -244,15 +245,14 @@ def fit_logistic(
         raise ValueError("max_iter must be a positive integer")
     if not isinstance(sketch_size, int) or isinstance(sketch_size, bool) or not 0 <= sketch_size <= 10:
         raise ValueError("sketch_size must be an integer between 0 and 10")
-    version = getattr(mx, "__version__", "")
-    if not isinstance(version, str) or re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is None:
+    if not supports_metal_dlpack():
         raise RuntimeError("The native device bridge currently supports MLX 0.32.x and 0.33.x only")
     if metal_loop is None:
         raise RuntimeError("The native Apple Metal extension is unavailable")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
         raise ValueError("seed must be an integer in [0, 2**32)")
 
-    with mx.stream(mx.gpu):
+    with default_device("gpu"):
         X = mx.contiguous(X)
         valid_labels = mx.all((y == 0) | (y == 1)) & mx.any(y == 0) & mx.any(y == 1)
         y = mx.contiguous(y.astype(mx.float32))
@@ -298,8 +298,8 @@ def fit_logistic(
         if seed_arrays is not None:
             mx.eval(*seed_arrays)
         groups, feature_groups, rows, blocks = speculative_geometry(n, d)
-        direction_threads = 256 if d >= 2048 and hasattr(metal_loop, "run_cg") else 32
-        source = source_for(n, d, d + 1, 10, 8, blocks, groups, rows, feature_groups,
+        direction_threads = 256 if d >= 2048 else 32
+        source = source_for(d, d + 1, 10, 8, groups, rows, feature_groups,
                             weighted, direction_threads)
         # Asking the optimizer for a tighter gradient reduces observed objective
         # discrepancies from componentwise stopping, without changing tol's

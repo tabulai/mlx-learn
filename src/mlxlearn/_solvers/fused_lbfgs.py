@@ -20,12 +20,14 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlxlearn_device._mlx_release import compiled
+
 from .lbfgs import LBFGSConfig, LBFGSState, ObjectiveGradient, _LineSearch, curvature_pair_accepted
 
 __all__ = ["minimize"]
 
 
-@mx.compile
+@compiled
 def _direction(grad, s_history, y_history, ys_history, yy_history):
     q = grad
     alphas = []
@@ -48,7 +50,7 @@ def _direction(grad, s_history, y_history, ys_history, yy_history):
     )
 
 
-@mx.compile
+@compiled
 def _trial(x, direction, step):
     return x + step * direction
 
@@ -67,7 +69,7 @@ def _convergence_gradient_max(grad, center):
     return mx.maximum(mx.max(mx.abs(feature_gradient)), mx.max(mx.abs(grad[..., -1:])))
 
 
-@mx.compile
+@compiled
 def _curvature(x_new, x, g_new, grad, convergence_center=None):
     s, y = x_new - x, g_new - grad
     return s, y, mx.stack([
@@ -75,7 +77,7 @@ def _curvature(x_new, x, g_new, grad, convergence_center=None):
     ])
 
 
-@mx.compile
+@compiled
 def _slope(grad, direction):
     return mx.sum(grad * direction)
 

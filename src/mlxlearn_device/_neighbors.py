@@ -16,7 +16,10 @@ from operator import itemgetter
 
 import mlx.core as mx
 
+from mlxlearn_common._mlx import default_device
 from mlxlearn_common._neighbors_plan import resolve_blocks
+
+from ._mlx_release import compiled
 
 __all__ = ["DeviceNeighborIndex", "fit_neighbors"]
 
@@ -200,43 +203,27 @@ def _matrix(X, *, n_features=None, allow_empty=False):
         raise ValueError("X must have the fitted feature count")
 
 
-def _order_keys(values, indices, excluded=None):
-    keys = (values.view(mx.uint32).astype(mx.uint64) << 32) | indices.astype(mx.uint64)
-    if excluded is not None:
-        # A masked identity must sort after *all* real candidates, including
-        # distances that overflow to infinity. Infinity alone is not a mask.
-        keys = mx.where(excluded, ~mx.array(0, mx.uint64), keys)
-    return keys
-
-
-@mx.compile
-def _ordered_take(values, indices, k, excluded=None):
-    """Select using exact float32 distance bits followed by the global index.
-
-    Distances are nonnegative, so their IEEE bit pattern has numeric order.
-    A uint64 key avoids adding an epsilon that can change genuinely unequal
-    distances. MLX supports this sort on both CPU and Metal.
-    """
-    keys = _order_keys(values, indices, excluded)
-    order = mx.argpartition(keys, kth=k - 1, axis=1)[:, :k]
-    return mx.take_along_axis(values, order, axis=1), mx.take_along_axis(indices, order, axis=1)
-
-
-@mx.compile
-def _ordered_sort(values, indices, k, excluded=None):
-    keys = _order_keys(values, indices, excluded)
-    order = mx.argsort(keys, axis=1)[:, :k]
-    return mx.take_along_axis(values, order, axis=1), mx.take_along_axis(indices, order, axis=1)
-
-
-@mx.compile
-def _prepare_gram_arrays(train):
+@compiled
+def _compiled_gram_arrays(train, inverse_count):
     # Anchoring and quarter scaling avoid overflow in the mean and preserve
     # constant columns. These arrays depend only on the owned training data.
     anchor = train[0] * 0.25
-    center = (anchor + mx.mean(train * 0.25 - anchor, axis=0)) * 4.0
+    center = (anchor + mx.sum(train * 0.25 - anchor, axis=0) * inverse_count) * 4.0
     centered = train - center
     return center, centered, mx.sum(centered * centered, axis=1)
+
+
+def _prepare_gram_arrays(train):
+    # mx.mean would write 1/n into the generated Metal source, so every new
+    # training size would compile another pipeline. An input is not inlined.
+    return _compiled_gram_arrays(train, mx.array(1.0 / train.shape[0], mx.float32))
+
+
+@compiled
+def _any_small(train):
+    """Nonzero magnitudes below 2**-39, by their bits: Metal flushes subnormals."""
+    magnitude = train.view(mx.uint32) & 0x7FFFFFFF
+    return mx.any((magnitude - 1) < (((127 - 39) << 23) - 1))  # zero wraps around
 
 
 @dataclass(slots=True)
@@ -260,25 +247,59 @@ class DeviceNeighborIndex:
     _integer_preferred: bool | None = field(default=None, init=False, repr=False)
     _geometry: str | None = field(default=None, init=False, repr=False)
     _integer_center: object = field(default=None, init=False, repr=False)
+    _small: object = field(default=None, init=False, repr=False)
+
+    def has_small_values(self):
+        """Whether separations of rows of X can have subnormal squares.
+
+        Without nonzero magnitudes below 2**-39, close values differ by zero or
+        by at least 2**-63, whose square is still a normal float32 number.
+        """
+        if self._small is None:
+            with default_device(self.device):
+                self._small = bool(_any_small(self.X).item())
+        return self._small
+
+    def _gram(self, fresh):
+        """Center, centered rows and their norms; ``fresh`` records lazy ones."""
+        if self._train is not None:
+            return self._center, self._train, self._train_sq
+        center, train, train_sq = _prepare_gram_arrays(self.X)
+        fresh.append((("_center", "_train_sq", "_train"), (center, train_sq, train)))
+        return center, train, train_sq
+
+    def publish(self, fresh, *results):
+        """Evaluate ``results`` with the preparation they used, then share it.
+
+        Two threads must never evaluate the same MLX array: a reader could use
+        a buffer that the GPU has not filled yet. Concurrent first queries each
+        build their own lazy preparation, evaluate it in the graph of their own
+        final results, and make it visible to other threads only afterwards.
+        """
+        mx.eval(results, [values for _, values in fresh])
+        for names, values in fresh:
+            mx.eval(values)  # no work left; settles their events on this thread
+            for name, value in zip(names, values, strict=True):
+                setattr(self, name, value)  # the last name marks the others ready
 
     def _prepare_gram(self):
-        if self._train is None:
-            # The first query evaluates preparation in the same graph as its
-            # search. A separate eval here needlessly submits and synchronizes
-            # GPU work on every fresh fit. Later queries reuse the owned arrays.
-            self._center, self._train, self._train_sq = _prepare_gram_arrays(self.X)
+        fresh = []
+        self._gram(fresh)
+        self.publish(fresh)
 
     def query(
         self, Q, k, *, return_distance=True, exclude_self=False,
         query_block_size=None, train_block_size=None, _validated=False, _squared=False,
-        _auto_train_tiling=False, _gram_tile=None,
+        _auto_train_tiling=False, _gram_tile=None, _fresh=None,
     ):
         """Find neighbors, ordered by distance then training index.
 
         ``exclude_self`` treats Q as the training rows in their original order.
         It masks each global identity before selection, including duplicate
         rows whose identity would otherwise lie outside the selected prefix.
-        Results are evaluated by the caller, or by conversion to a host array.
+        Results are evaluated by the caller, or by conversion to a host array;
+        a query that also prepares the training data evaluates them itself,
+        unless ``_fresh`` collects that preparation for :meth:`publish`.
         General search uses the host interface's memory-aware tile policy, with
         standalone defaults and ``MLXLEARN_*`` environment overrides. Host
         wrappers supply their own scoped tuning through explicit planned sizes.
@@ -296,7 +317,7 @@ class DeviceNeighborIndex:
         for value in (query_block_size, train_block_size):
             if value is not None and (not isinstance(value, Integral) or value < 1):
                 raise ValueError("block sizes must be positive integers")
-        with mx.stream(mx.gpu if self.device == "gpu" else mx.cpu):
+        with default_device(self.device):
             if not _validated and not bool(mx.all(mx.isfinite(Q))):
                 raise ValueError("X must contain only finite values")
             if n_query == 0:
@@ -366,32 +387,33 @@ class DeviceNeighborIndex:
                     integer = self._integer_preferred
                 if geometry == "clustered" or (geometry == "offset" and not integer):
                     compact = False
-                if geometry == "offset" and integer and self._integer_center is None:
-                    self._integer_center = mx.mean(self.X, axis=0)
+                fresh = [] if _fresh is None else _fresh
+                integer_state, compact_state = self._integer, self._compact
+                center = self._integer_center
                 out_dist, out_idx = [], []
                 for start in range(0, n_query, rows):
                     block = Q[start:start + rows]
                     if integer and block.shape[0] >= 64:
                         from ._neighbors_integer import integer_neighbors, prepare_integer
 
-                        centered = ({"center": self._integer_center}
-                                    if self._integer_center is not None else {})
-                        if self._integer is None:
-                            self._integer = prepare_integer(self.X, **centered)
+                        if integer_state is None:
+                            center = mx.mean(self.X, axis=0) if geometry == "offset" else None
+                            integer_state = prepare_integer(self.X, center=center)
+                            fresh.append((("_integer_center", "_integer"), (center, integer_state)))
                         sq, indices = integer_neighbors(
-                            self.X, block, k, self._integer,
-                            exclude_self=exclude_self, query_offset=start,
-                            **centered,
+                            self.X, block, k, integer_state,
+                            exclude_self=exclude_self, query_offset=start, center=center,
                         )
                     elif compact and block.shape[0] >= 64:
                         from ._neighbors_compact import compact_neighbors, prepare_compact
 
-                        if self._compact is None:
+                        if compact_state is None:
                             # These arrays are lazy, owned preparation of X.
                             # Their first evaluation shares the query's graph.
-                            self._compact = prepare_compact(self.X)
+                            compact_state = prepare_compact(self.X)
+                            fresh.append((("_compact",), (compact_state,)))
                         sq, indices = compact_neighbors(
-                            self.X, block, k, self._compact,
+                            self.X, block, k, compact_state,
                             exclude_self=exclude_self, query_offset=start,
                         )
                     else:
@@ -404,8 +426,11 @@ class DeviceNeighborIndex:
                         out_dist.append(sq if _squared else mx.sqrt(sq))
                     if start + rows < n_query:
                         mx.eval(indices, *([] if not return_distance else [out_dist[-1]]))
-                return (mx.concatenate(out_dist) if return_distance else None,
-                        mx.concatenate(out_idx))
+                distances = mx.concatenate(out_dist) if return_distance else None
+                indices = mx.concatenate(out_idx)
+                if _fresh is None and fresh:
+                    self.publish(fresh, distances, indices)
+                return distances, indices
 
             from ._neighbors_general import can_retile_gram, cpu_neighbors, gpu_neighbors
 
@@ -436,12 +461,14 @@ class DeviceNeighborIndex:
                 )
                 if bounded:
                     rows, cols = _gram_tile
+                fresh = [] if _fresh is None else _fresh
                 squared, indices = gpu_neighbors(
                     self, Q, k, rows=rows, cols=cols, exclude_self=exclude_self,
-                    bounded_workspace=bounded,
+                    bounded_workspace=bounded, fresh=fresh,
                 )
+                if _fresh is None and fresh:
+                    self.publish(fresh, squared, indices)
             return (squared if _squared else mx.sqrt(squared)) if return_distance else None, indices
-
 
 
 def fit_neighbors(X, *, device="gpu", _validated=False):
@@ -455,7 +482,7 @@ def fit_neighbors(X, *, device="gpu", _validated=False):
     _matrix(X)
     if X.shape[0] >= 2**31:
         raise ValueError("training row count must fit int32 indices")
-    with mx.stream(mx.gpu if device == "gpu" else mx.cpu):
+    with default_device(device):
         # A bitwise copy owns storage without flushing subnormal coordinates.
         # Evaluate before the caller may reuse a borrowed input buffer.
         owned = (X.view(mx.uint32) | mx.zeros((), mx.uint32)).view(mx.float32)
@@ -464,30 +491,3 @@ def fit_neighbors(X, *, device="gpu", _validated=False):
         if finite is not None and not bool(finite):
             raise ValueError("X must contain only finite values")
         return DeviceNeighborIndex(owned, device=device)
-
-
-def _weights(distances):
-    zero = distances == 0
-    has_zero = mx.any(zero, axis=1, keepdims=True)
-    # Scaling reciprocal weights by the minimum positive distance preserves
-    # their normalized result without overflowing for subnormal distances.
-    minimum = mx.min(mx.where(zero, float("inf"), distances), axis=1, keepdims=True)
-    relative = minimum / mx.where(zero, 1.0, distances)
-    return mx.where(has_zero, zero.astype(mx.float32), relative)
-
-
-def class_probabilities(indices, targets, n_classes, distances=None, *, squared_distances=False):
-    """Device class votes; targets are integer codes, already resident."""
-    from ._neighbors_votes import class_probabilities as probabilities
-
-    return probabilities(indices, targets, n_classes, distances,
-                         squared_distances=squared_distances)
-
-
-def regression_predictions(indices, targets, distances=None):
-    """Resident float32 regression; sklearn's float64 target path is separate."""
-    values = targets[indices]
-    if distances is None:
-        return mx.mean(values, axis=1)
-    weights = _weights(distances)
-    return mx.sum(values * weights, axis=1) / mx.sum(weights, axis=1)
