@@ -68,17 +68,39 @@ def test_large_regression_plan_preserves_leaf_ids_and_missing_value_routing():
     y = rng.normal(size=(len(X), 2))
     X[::19, 0] = np.nan
     model = DecisionTreeRegressor(random_state=0).fit(X, y)
-    reference = SklearnDecisionTreeRegressor(random_state=0).fit(X, y)
-    assert model.tree_.node_count >= 8_192
+    tree = model.tree_
+    assert tree.node_count >= 8_192
+
+    def walk(queries):
+        # Check traversal on the fitted tree. Older scikit-learn versions
+        # can learn different splits from the same multi-output NaN data.
+        rows = np.arange(len(queries))
+        leaves = np.zeros(len(queries), dtype=np.intp)
+        left, right = tree.children_left, tree.children_right
+        feature, threshold = tree.feature, tree.threshold
+        missing_left = tree.missing_go_to_left
+        queries = queries.astype(np.float32)
+        while len(rows):
+            rows = rows[left[leaves[rows]] != -1]
+            current = leaves[rows]
+            values = queries[rows, feature[current]]
+            go_left = np.where(np.isnan(values), missing_left[current], values <= threshold[current])
+            leaves[rows] = np.where(go_left, left[current], right[current])
+        return leaves
+
     query = rng.normal(size=(3_000, X.shape[1]))
-    for _ in range(3):
-        np.testing.assert_array_equal(model.predict(query), reference.predict(query))
-    np.testing.assert_array_equal(model.apply(query), reference.apply(query))
-    assert (model.decision_path(query) != reference.decision_path(query)).nnz == 0
+    leaves = walk(query)
+    predictions = [model.predict(query) for _ in range(3)]
+    np.testing.assert_array_equal(model.apply(query), leaves)
+    expected_path = tree.decision_path_from_leaves(leaves)
+    assert (model.decision_path(query) != expected_path).nnz == 0
+    for prediction in predictions:
+        np.testing.assert_array_equal(prediction, tree.value[leaves, :, 0])
 
     query[0, 0] = query[-1, 0] = np.nan
-    np.testing.assert_array_equal(model.predict(query), reference.predict(query))
-    np.testing.assert_array_equal(model.apply(query), reference.apply(query))
+    leaves = walk(query)
+    np.testing.assert_array_equal(model.predict(query), tree.value[leaves, :, 0])
+    np.testing.assert_array_equal(model.apply(query), leaves)
     with np.errstate(over="ignore"), pytest.raises(ValueError, match="infinity|too large"):
         query[-1, -1] = 1e100
         model.predict(query)

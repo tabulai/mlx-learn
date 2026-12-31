@@ -297,9 +297,24 @@ def test_a_small_budget_is_not_spent_on_steps_that_are_dropped(rows):
 
 
 @pytest.mark.skipif(not block_smo.available(), reason="optional native block solver is not built")
-@pytest.mark.parametrize("C", [1e10, np.inf])
-def test_a_large_c_separates_columns_in_different_units(C):
+@pytest.mark.parametrize("C, changed_rounding", [(1e10, False), (np.inf, False), (np.inf, True)])
+def test_a_large_c_separates_columns_in_different_units(C, changed_rounding, monkeypatch):
     """In float32 this kernel matrix has negative eigenvalues, with which the dual problem has no bound."""
+    if changed_rounding:
+        # Changes of one ULP in the rounded Gram can select a different
+        # working set on another BLAS implementation. The public margins
+        # must still agree with the solver's reconstructed weights.
+        original = _classes.kernel_matrix
+
+        def rounded_gram(spec, X, **kwargs):
+            gram = original(spec, X, **kwargs)
+            signs = np.random.default_rng(3).choice([-1, 1], size=gram.shape)
+            upper = np.triu(signs)
+            direction = np.where(upper + upper.T > 0, np.float32(np.inf), np.float32(-np.inf))
+            return np.nextafter(gram, direction)
+
+        monkeypatch.setattr(_classes, "kernel_matrix", rounded_gram)
+
     X, y = load_breast_cancer(return_X_y=True)
     model = SVC(kernel="linear", C=C).fit(X, y)
     assert model.fit_status_ == 0 and model.n_iter_[0] < 100_000

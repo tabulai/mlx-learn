@@ -151,6 +151,16 @@ def _hard_margin(solved):
         ) from error
 
 
+def _ordered_linear_weights(support, pair_weights):
+    # Match the float64 reconstruction used to certify the native linear
+    # solver. BLAS may sum in another order or fuse multiply-adds, enough
+    # to move the margin when the dual coefficients nearly cancel.
+    weights = np.zeros((support.shape[1], pair_weights.shape[1]))
+    for row, coefficient in zip(support, pair_weights, strict=True):
+        weights += row[:, None] * coefficient
+    return weights
+
+
 def _solve_pair(spec, y, C, k_diag, config, *, rank=None, gram=None, rows=None, span=None, samples=None):
     """Solve one one-vs-one subproblem; return its state and the solver's name.
 
@@ -640,12 +650,17 @@ class MLXSVCMixin(BackendMixin):
             pair_weights[parts[j], k] = dual_coef[i, parts[j]] = second[kept[j]]
 
         if shift is not None:
-            rho += pair_weights.T @ ((X64[support] - shift) @ shift)
             # Predictions may use any origin too, as the weights of a pair sum to zero. Far
             # from the data, the rounding error of that sum would decide them.
             with np.errstate(over="ignore"):
                 amplified = np.finfo(np.float64).eps * np.abs(pair_weights).sum(axis=0).max() * (shift @ shift)
             center = shift if amplified > 1e-6 else None
+            shifted_support = X64[support] - shift
+            with np.errstate(all="ignore"):
+                if center is None:
+                    rho += pair_weights.T @ (shifted_support @ shift)
+                else:
+                    rho += shift @ _ordered_linear_weights(shifted_support, pair_weights)
 
         self.support_ = support
         self.support_vectors_ = X64[support] if n_sv else np.empty((0, n_features))
@@ -730,7 +745,9 @@ class MLXSVCMixin(BackendMixin):
                 return prepared.combine(Xv, self._pair_weights_, self._pair_rho_)
             support = self.support_vectors_
             if self._kernel_spec_.kernel == "linear" and self._kernel_center_ is not None:
-                support = support - self._kernel_center_
+                with np.errstate(all="ignore"):
+                    weights = _ordered_linear_weights(support - self._kernel_center_, self._pair_weights_)
+                    return Xv @ weights - self._pair_rho_
             return svc_cpu.decision(
                 Xv, support, self._pair_weights_, self._pair_rho_, self._kernel_spec_
             )

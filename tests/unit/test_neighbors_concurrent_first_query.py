@@ -22,6 +22,11 @@ ROUTES = {"_train": (3000, 100, 64), "_compact": (20000, 20, 300), "_integer": (
 
 @pytest.mark.parametrize("name", ROUTES)
 def test_preparation_is_published_only_after_its_evaluation(name, monkeypatch):
+    if name == "_integer":
+        from mlxlearn_device._neighbors_integer import is_supported
+
+        if not is_supported():
+            pytest.skip("integer tensor preparation requires Metal 4")
     n, features, n_query = ROUTES[name]
     rng = np.random.default_rng(3)
     index = fit_neighbors(mx.array(rng.normal(size=(n, features)).astype(np.float32)))

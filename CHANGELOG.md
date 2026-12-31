@@ -178,6 +178,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- For ill-conditioned linear `SVC` with large cancelling coefficients, bias
+  adjustment and prediction now use the same float64 accumulation order
+  as the solver's margin check.
+
 - Wide binary logistic fits use the native Metal command loop and its Newton
   refinement on MLX 0.33.x again, and `mlxlearn_device.fit_logistic` works
   there. These paths admitted MLX 0.32.x only, so since MLX 0.33.0 came out on
