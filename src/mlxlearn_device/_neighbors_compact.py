@@ -14,6 +14,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
 from ._neighbors_fused import _HEADER
 from ._neighbors_precision import PRECISION_HEADER
 
@@ -281,7 +282,7 @@ for (int slot = 0; slot < K; ++slot) {
 
 @lru_cache(maxsize=1)
 def _prepare_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_compact_neighbors_prepare",
         input_names=["train", "shape"],
         output_names=["packed_train", "errors"],
@@ -291,7 +292,7 @@ def _prepare_kernel():
 
 @lru_cache(maxsize=1)
 def _scan_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_compact_neighbors_scan",
         input_names=["packed_train", "queries", "errors", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -302,7 +303,7 @@ def _scan_kernel():
 
 @lru_cache(maxsize=1)
 def _finish_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_compact_neighbors_finish",
         input_names=["partial_distances", "partial_indices", "train", "queries", "shape"],
         output_names=["out_distances", "out_indices", "certified"],
@@ -314,7 +315,7 @@ def _finish_kernel():
 @lru_cache(maxsize=1)
 def _certify_kernel():
     """Finish certified rows and flag the rest for the partitioned search."""
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_compact_neighbors_certify",
         input_names=["partial_distances", "partial_indices", "train", "queries", "shape"],
         output_names=["out_distances", "out_indices", "certified"],

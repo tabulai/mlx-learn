@@ -67,17 +67,18 @@ def test_weighted_unbalanced_objective_matches_tight_reference(unbalanced_weight
     if not gpu_available() or native_command._metal_loop is None:
         pytest.skip("requires the native Metal extension and an MLX GPU")
     X, y, weights, reference = unbalanced_weighted
-    with threadpool_limits(limits=1), warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        if route in ("host", "sketch"):
-            with tuning_context(force_backend="mlx", lbfgs_sketch_size=4 if route == "sketch" else 0):
-                model = LogisticRegression(C=1, tol=1e-4, max_iter=200).fit(X, y, sample_weight=weights)
-        else:
-            from mlxlearn_device import fit_logistic
+    with threadpool_limits(limits=1):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if route in ("host", "sketch"):
+                with tuning_context(force_backend="mlx", lbfgs_sketch_size=4 if route == "sketch" else 0):
+                    model = LogisticRegression(C=1, tol=1e-4, max_iter=200).fit(X, y, sample_weight=weights)
+            else:
+                from mlxlearn_device import fit_logistic
 
-            model = fit_logistic(mx.array(X), mx.array(y), sample_weight=mx.array(weights, dtype=mx.float32),
-                                 C=1, tol=1e-4, max_iter=200, sketch_size=4 if route == "device" else 0)
-            assert model.converged
+                model = fit_logistic(mx.array(X), mx.array(y), sample_weight=mx.array(weights, dtype=mx.float32),
+                                     C=1, tol=1e-4, max_iter=200, sketch_size=4 if route == "device" else 0)
+                assert model.converged
         objective, gradient = _score(model, X, y, weights)
     assert not caught
     assert gradient <= 1e-4

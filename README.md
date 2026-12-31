@@ -348,7 +348,8 @@ together, and writes fixed-width labels directly to the output.
 
 The fit benchmark covers dense, finite, unweighted, single-output data and
 the best Gini split over all features. Nonuniform sample or class weights
-use the NumPy splitter and can use fused prediction.
+train on the native forest splitter, which follows scikit-learn's rounding,
+and can use fused prediction.
 [Supported options](docs/support_matrix.md#decision-trees)
 
 ## Random forest classification
@@ -549,13 +550,14 @@ statistically rather than bit for bit: where two candidate splits score the
 same to within rounding, either may win, and the random draws in the rest of
 the tree follow from that choice. Every split is still the best of its
 candidates up to rounding, and held-out R² stays within scikit-learn's own
-seed-to-seed spread.
-Integer targets with integer weights still give scikit-learn's trees, because
-their sums never round, and so does sparse input, which keeps the ordered
-search in both modes. The setting is read when a fit starts and, like every
-mlx-learn setting, belongs to the current thread: fits that joblib runs in
-other threads or processes use the default. `patch_sklearn()` does not replace
-scikit-learn's forests, so the setting applies to the classes imported from
+seed-to-seed spread. No input is guaranteed to give scikit-learn's trees in
+this mode, integer targets and sparse input included; keep the default for
+that. A fit of a single tree also depends on the number of threads (`n_jobs`,
+or the core count), because each thread's subtrees get their own random draws.
+The setting is read when a fit starts and, like every mlx-learn setting,
+belongs to the current thread: fits that joblib runs in other threads or
+processes use the default. `patch_sklearn()` does not replace scikit-learn's
+forests, so the setting applies to the classes imported from
 `mlxlearn.ensemble`.
 
 **100 trees on the same M4 Max, both modes.** Each case ran in its own process
@@ -858,6 +860,10 @@ the public API.
 
 ## Performance
 
+The [December 31 library review benchmark](docs/library-review-benchmarks-2026-12-31.md)
+replays 321 workloads against stock scikit-learn and mlx-learn 0.1.12. It also reports
+the targeted ElasticNet, DecisionTreeRegressor, and sparse forest prediction follow-ups.
+
 The latest [rerun of the original three tall datasets](docs/fused-narrow-kernel-2026-10-27.md)
 measures complete float32 GPU fits at 6.30 ms (500,000 × 32), 13.20 ms
 (500,000 × 128), and 13.01 ms (60,000 × 1,024): 11.8×, 5.8× and 2.7×
@@ -938,12 +944,15 @@ accuracy fixes. General rank-deficiency checks pass; the report records cases
 without a speed win, reference limitations and full-suite validation status.
 
 SVC uses native C++ hierarchical working sets and pairwise SMO with active-set
-shrinking, preserving float64 optimizer state and float32 kernel rows. GPU kernel
-transforms and requested row batches use fused Metal kernels. Prepared support
-vectors and norms are reused for prediction with exact mutation checks. Native
-CPU routines handle statistics, decision reductions and multiclass voting;
-NumPy remains at the validation and public-array boundary, with portable
-fallbacks if the optional extensions are unavailable. Automatic backend
+shrinking, preserving float64 optimizer state and float32 kernel rows. Exact
+steps over the free coefficients of a working set settle ill-conditioned
+problems, such as linear kernels on unscaled data, that pair updates alone solve
+slowly or not at all. The CPU evaluates kernels in float64, on several cores.
+GPU kernel transforms and requested row batches use fused Metal kernels, and a
+fit that float32 cannot resolve moves to the CPU. Support vectors prepared on
+the GPU are reused for prediction with exact mutation checks. Native CPU
+routines handle statistics, decision reductions and multiclass voting, with
+portable fallbacks if the optional extensions are unavailable. Automatic backend
 thresholds remain conservative. See the
 [working-set implementation](docs/svc-working-set-2026-10-31.md),
 [kernel-row cache benchmarks](docs/svc-row-cache-2026-11-17.md), and
@@ -1087,7 +1096,7 @@ What that means for the measured development build on an M4 Max:
 |---|---|
 | **Neighbor queries/inference** | Wins **625/648**, **648/648** and **648/648** medians against default brute, single-thread brute and auto sklearn on the [full panel](docs/knn-digits-benchmarks-2026-10-30.md). The ≥2× counts are **587**, **300** and **592**, respectively. |
 | Neighbor `fit` and startup | Owns training data and defers search preparation where appropriate. Fit-only, first fit-plus-query and total process startup are reported separately; query gains do not guarantee faster fit or startup. |
-| `SVC` | Native working sets improve measured linear and RBF fits; tiny-cache RBF still trails sklearn and prediction gains vary. See the [working-set results and limitations](docs/svc-working-set-2026-10-31.md) and the [0.1.4 cache benchmark](docs/svc-row-cache-2026-11-17.md). Patched routing remains conservative, and linear is excluded from automatic GPU selection. |
+| `SVC` | Native working sets and multicore kernels speed up most fits with more than a few hundred rows. Very easy problems with few support vectors, and small fits with many classes, can still be slower than sklearn. See the [working-set results and limitations](docs/svc-working-set-2026-10-31.md) and the [0.1.4 cache benchmark](docs/svc-row-cache-2026-11-17.md). Patched routing remains conservative, and linear is excluded from automatic GPU selection. |
 | `LogisticRegression` | Faster than scikit-learn on large problems: **11.8×, 5.8× and 2.7×** for binary fits at 500,000 × 32, 500,000 × 128 and 60,000 × 1,024 ([fused-kernel rerun](docs/fused-narrow-kernel-2026-10-27.md)), and **6.4–12.8×** for converged 10-class fits at 60,000 × 784 ([MNIST family](#mnist-fashion-mnist-and-kannada-mnist)). Patched dispatch still hands small problems to scikit-learn, which was faster there when last measured. It uses MLX only from 20,000 samples and 2×10⁷ elements, or from 250,000 samples and 8×10⁶ elements. The [historical small-problem measurements](docs/benchmarks.md) explain the per-iteration overhead behind that threshold. |
 | `PCA` | At 1,000,000 × 256 and 1,000,000 × 1,024 with float64 input and 32 components, fits measured **5.24×** and **12.36×** faster than scikit-learn. Full-training transforms measured **2.42×** and **1.62×** faster. Short-query timings varied with memory pressure; the [PCA benchmark details](docs/benchmarks.md#pca-million-row-and-image-rerun) include the slower cases and raw samples. |
 

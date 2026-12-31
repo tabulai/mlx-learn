@@ -76,31 +76,25 @@ def _candidate_guard(q):
     """
 
 
-def _register_insert(q, screen=False):
-    lines = [f"if (precise_neighbor_precedes<D>(sum{q}, reference, d{q}_4, i{q}_4, train, queries, query_base + {q}, n_train)) {{",
+def _register_insert(q):
+    lines = [f"if (neighbor_precedes(sum{q}, reference, d{q}_4, i{q}_4)) {{",
              f"d{q}_4 = sum{q}; i{q}_4 = reference;"]
     # Nested scalar insertion is the sorted-array insertion algorithm with its
     # four possible shifts expanded. No dynamic private-array index remains.
     for j in range(3, -1, -1):
-        lines += [f"if (precise_neighbor_precedes<D>(sum{q}, reference, d{q}_{j}, i{q}_{j}, train, queries, query_base + {q}, n_train)) {{",
+        lines += [f"if (neighbor_precedes(sum{q}, reference, d{q}_{j}, i{q}_{j})) {{",
                   f"d{q}_{j+1} = d{q}_{j}; i{q}_{j+1} = i{q}_{j};",
                   f"d{q}_{j} = sum{q}; i{q}_{j} = reference;"]
     lines += ["}" for _ in range(5)]
-    source = "\n".join(lines)
-    if screen:
-        source = source.replace("precise_neighbor_precedes<D>", "neighbor_precedes")
-        source = source.replace(f", train, queries, query_base + {q}, n_train", "")
-    return source
+    return "\n".join(lines)
 
 
-def _array_insert(q, screen=False):
-    source = f"""
-    if (precise_neighbor_precedes<D>(sum{q}, reference, distances[{q}][K-1], indices[{q}][K-1],
-                                       train, queries, query_base + {q}, n_train)) {{
+def _array_insert(q):
+    return f"""
+    if (neighbor_precedes(sum{q}, reference, distances[{q}][K-1], indices[{q}][K-1])) {{
         int slot = K - 1;
-        while (slot > 0 && precise_neighbor_precedes<D>(sum{q}, reference,
-                                            distances[{q}][slot-1], indices[{q}][slot-1],
-                                            train, queries, query_base + {q}, n_train)) {{
+        while (slot > 0 && neighbor_precedes(sum{q}, reference,
+                                            distances[{q}][slot-1], indices[{q}][slot-1])) {{
             distances[{q}][slot] = distances[{q}][slot-1];
             indices[{q}][slot] = indices[{q}][slot-1];
             --slot;
@@ -110,14 +104,8 @@ def _array_insert(q, screen=False):
     }}
     """
 
-    if screen:
-        source = source.replace("precise_neighbor_precedes<D>", "neighbor_precedes")
-        source = source.replace(f",\n                                       train, queries, query_base + {q}, n_train", "")
-        source = source.replace(f",\n                                            train, queries, query_base + {q}, n_train", "")
-    return source
 
-
-def _merge_source(q, registers, screen=False):
+def _merge_source(q, registers):
     lines = [f"if (!TAIL || query_base + {q} < n_query) {{",
              f"const size_t target = size_t(query_base + {q}) * parts + part;"]
     if not registers:
@@ -128,9 +116,8 @@ def _merge_source(q, registers, screen=False):
     else:
         lines += [f"const float head = cursor < K ? distances[{q}][cursor] : INFINITY;",
                   f"const int index = cursor < K ? indices[{q}][cursor] : sentinel;"]
-    lines += [f"const auto winner = precise_simd_min<D>(head, index, train, queries, query_base + {q}, n_train);",
-              "const int winner_index = winner.index;",
-              "const float winner_distance = winner.distance;",
+    lines += ["const float winner_distance = metal::simd_min(head);",
+              "const int winner_index = metal::simd_min(head == winner_distance ? index : sentinel);",
               "if (lane == uint(slot) % 32) {",
               "    out_distances[target * K + slot] = winner_distance;",
               "    out_indices[target * K + slot] = winner_index;", "}"]
@@ -142,27 +129,15 @@ def _merge_source(q, registers, screen=False):
     else:
         lines.append("if (index == winner_index && cursor < K) ++cursor;")
     lines.append("}")
-    if screen:
-        head = f"d{q}_0" if registers else f"(cursor < K ? distances[{q}][cursor] : INFINITY)"
-        lines += [f"const float next = metal::simd_min(metal::min({head}, omitted{q}));",
-                  "if (lane == 0) out_barriers[target] = next;"]
-    lines.append("}")
-    source = "\n".join(lines)
-    if screen:
-        source = source.replace(
-            f"const auto winner = precise_simd_min<D>(head, index, train, queries, query_base + {q}, n_train);\n"
-            "const int winner_index = winner.index;\nconst float winner_distance = winner.distance;",
-            "const float winner_distance = metal::simd_min(head);\n"
-            "const int winner_index = metal::simd_min(head == winner_distance ? index : sentinel);",
-        )
-    return source
+    head = f"d{q}_0" if registers else f"(cursor < K ? distances[{q}][cursor] : INFINITY)"
+    lines += [f"const float next = metal::simd_min(metal::min({head}, omitted{q}));",
+              "if (lane == 0) out_barriers[target] = next;", "}"]
+    return "\n".join(lines)
 
 
-def paired_scan_source(*, registers, packed, screen=False):
+def paired_scan_source(*, registers, packed):
     """Build one of four bounded source variants; registers requires k=5."""
-    lines = [_PREFIX]
-    if screen:
-        lines.append("float omitted0 = INFINITY, omitted1 = INFINITY;")
+    lines = [_PREFIX, "float omitted0 = INFINITY, omitted1 = INFINITY;"]
     if registers:
         for q in range(2):
             for j in range(5):
@@ -175,12 +150,11 @@ def paired_scan_source(*, registers, packed, screen=False):
     lines += ["for (int reference = begin + int(lane); reference < end; reference += 32) {",
               _distance_source(packed)]
     for q in range(2):
-        lines.append(_candidate_guard(q))
-        if screen:
-            worst = f"d{q}_4" if registers else f"distances[{q}][K-1]"
-            lines.append(f"omitted{q} = metal::min(omitted{q}, metal::max(sum{q}, {worst}));")
-        lines += [_register_insert(q, screen) if registers else _array_insert(q, screen), "}"]
+        worst = f"d{q}_4" if registers else f"distances[{q}][K-1]"
+        lines += [_candidate_guard(q),
+                  f"omitted{q} = metal::min(omitted{q}, metal::max(sum{q}, {worst}));",
+                  _register_insert(q) if registers else _array_insert(q), "}"]
     lines.append("}")
     for q in range(2):
-        lines.append(_merge_source(q, registers, screen))
+        lines.append(_merge_source(q, registers))
     return "\n".join(lines)

@@ -13,7 +13,6 @@ from mlxlearn._kernels.radius_result import (
     concatenate,
     csr_to_objects,
     from_grouped,
-    pairs_to_csr,
     sort_rows,
     to_ragged,
 )
@@ -81,20 +80,6 @@ def test_sort_rows_handles_float32_key_collisions():
     result = from_grouped(np.array([3]), np.array([0, 1, 2]), np.array([close, base, close]))
     ordered = sort_rows(result)
     np.testing.assert_array_equal(ordered.indices, [1, 0, 2])
-
-
-def test_pairs_to_csr_groups_and_orders(rng):
-    rows = rng.integers(0, 10, 200)
-    cols = rng.permutation(200) % 37
-    keep = np.unique(rows * 1000 + cols, return_index=True)[1]
-    rows, cols = rows[keep], cols[keep]
-    values = rng.random(len(rows))
-    shuffle = rng.permutation(len(rows))
-    result = pairs_to_csr(rows[shuffle], cols[shuffle], values[shuffle], 10, 37)
-    order = np.lexsort((cols, rows))
-    np.testing.assert_array_equal(result.indices, cols[order])
-    np.testing.assert_array_equal(result.distances, values[order])
-    np.testing.assert_array_equal(np.diff(result.indptr), np.bincount(rows, minlength=10))
 
 
 def test_concatenate_offsets(rng):

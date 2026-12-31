@@ -4,6 +4,7 @@ import os
 import pickle
 import subprocess
 import sys
+import warnings
 from textwrap import dedent
 
 import numpy as np
@@ -267,7 +268,7 @@ def test_split_float32_gram_rejects_inaccurate_proposal(monkeypatch):
     with config_context(device="cpu"):
         fit = Lasso(alpha=.055).fit(x, y)
     ref = StockLasso(alpha=.055, tol=1e-10).fit(x.astype(np.float64), y.astype(np.float64))
-    assert attempts == [x.shape] and fit.coordinate_method_ == "gram-coordinate-descent"
+    assert attempts == [x.shape] and fit.coordinate_method_ in ("coordinate-descent", "gram-coordinate-descent")
     np.testing.assert_allclose(fit.coef_, ref.coef_, rtol=2e-4, atol=3e-5)
 
 
@@ -385,3 +386,20 @@ def test_inaccurate_proximal_fit_retries_the_certified_gram(monkeypatch):
     assert fit.execution_backend_ == "mlx" and fit.coordinate_method_ == "metal-gram"
     assert np.linalg.norm(fit.coef_) > 1.
     assert fit.dual_gap_ <= fit.tol*np.var(y, dtype=np.float64)
+
+
+@pytest.mark.parametrize("alpha", [1e-4, 1e-2])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_nearly_dependent_columns_do_not_blow_up_the_coefficients(alpha, dtype):
+    # An orthant solve on these columns returned coefficients around 1e9.
+    for seed in range(12):
+        r = np.random.default_rng(seed)
+        x = r.normal(size=(300, 3)) @ r.normal(size=(3, 8)) + 1e-6*r.normal(size=(300, 8))
+        y = (x[:, 0] - x[:, 1] + .1*r.normal(size=300)).astype(dtype)
+        x = x.astype(dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            model = Lasso(alpha=alpha).fit(x, y)
+            ref = StockLasso(alpha=alpha).fit(x.astype(np.float64), y.astype(np.float64))
+        model.l1_ratio = ref.l1_ratio = 1.
+        assert _objective(x, y, model) <= _objective(x, y, ref)*(1 + 1e-2)

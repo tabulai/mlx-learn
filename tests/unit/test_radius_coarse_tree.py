@@ -35,12 +35,12 @@ def test_coarse_tree_is_exact_and_independent_of_forced_tree():
             fixed="cpu", forced=route, n_jobs=2)
         return parts[0], plan
 
-    # Concurrent first queries can request trees with different leaf sizes.
+    # Concurrent first queries build the tree once.
     with ThreadPoolExecutor(max_workers=2) as pool:
         (coarse, plan), (fine, forced) = pool.map(query, ["auto", "tree"])
     assert plan.route == forced.route == "tree"
-    assert plan.leaf_size == 128 and forced.leaf_size == 0
-    assert search._trees[128].leaf_size == 128 and search._trees[0].leaf_size == 32
+    assert plan.reason == "selective coarse cells"
+    assert search._tree.leaf_size == radius_cpu.default_leaf_size(train.shape[1])
     np.testing.assert_array_equal(coarse.indptr, fine.indptr)
     np.testing.assert_array_equal(coarse.indices, fine.indices)
     np.testing.assert_array_equal(coarse.distances, fine.distances)
@@ -53,7 +53,7 @@ def test_coarse_tree_is_exact_and_independent_of_forced_tree():
     qs = train[17:273]
     (coarse,), plan = search.query_with_plan(qs, 1.0, **kwargs)
     (direct,), _ = search.query_with_plan(qs, 1.0, forced="brute", **kwargs)
-    assert plan.leaf_size == 128
+    assert plan.reason == "selective coarse cells"
     np.testing.assert_array_equal(coarse.indptr, direct.indptr)
     np.testing.assert_array_equal(coarse.indices, direct.indices)
 
@@ -65,7 +65,7 @@ def test_coarse_pilot_rejects_diffuse_data_and_honors_explicit_engines():
     search = build_index(train, backend="cpu", _auto=True)._radius()
     opts = {"algorithm": "auto", "forced": "auto", "exclude_self": False, "n_jobs": 1, "patched": False}
     plan = search.plan(query, 5.0, fixed="cpu", has_gpu=lambda: False, **opts)
-    assert plan.route == "brute" and search._pilot_tree is not None and not search._trees
+    assert plan.route == "brute" and search._pilot_tree is not None and search._tree is None
 
     train, query = _clustered()
     search = build_index(train, backend="cpu", _auto=True)._radius()
@@ -73,4 +73,4 @@ def test_coarse_pilot_rejects_diffuse_data_and_honors_explicit_engines():
                               ({"forced": "brute"}, "brute")]:
         options = {"fixed": "cpu", **opts, **changes}
         assert search.plan(query, 1.0, has_gpu=lambda: True, **options).route == expected
-    assert search._pilot_tree is None and not search._trees
+    assert search._pilot_tree is None and search._tree is None

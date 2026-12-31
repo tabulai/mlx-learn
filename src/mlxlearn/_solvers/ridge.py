@@ -10,200 +10,51 @@ import numpy as np
 from scipy import linalg
 from scipy.linalg import lapack
 
-from .._common.config import get_tuning
+from .._common.threads import check_process
 from .._kernels.ridge_host import (
     adjoint_product,
     block_product,
-    column_mean,
     forward_product,
     primal_moments,
     single_gradient,
 )
-from .ols import _check_process
+from ._centering import _mean, _units_differ, _working
+from .ridge_direct import _factor, format_solution, host_method
 from .ridge_small import RidgeSolution
 
 __all__ = ["RidgeSolution", "solve_ridge"]
 
 
-def _mean(x, weights):
-    """Center before summation if translation obscures the variation in a feature."""
-    if weights is None:
-        rows = np.linspace(0, len(x) - 1, min(8, len(x)), dtype=int)
-    else:
-        active = np.flatnonzero(weights)
-        rows = active[np.linspace(0, len(active) - 1, min(8, len(active)), dtype=int)]
-    probes = x[rows].astype(np.float64)
-    translated = np.abs(probes[0]) > (1 << 16) * np.ptp(probes, axis=0)
-    anchor = None
-    if np.any(translated):
-        anchor = np.where(translated, probes[0], 0.0)
-        x = np.subtract(x, anchor, dtype=np.float64)
-    mean = column_mean(x, weights)
-    if mean is not None:
-        return x, mean, anchor
-    if weights is None:
-        mean = x.mean(axis=0, dtype=np.float64)
-    else:
-        mean = (weights @ x) / weights.sum()
-    return x, mean, anchor
-
-
-def checked_center(x):
-    # Each feature sum visits every row in IEEE float64. A finite sum proves
-    # that this unweighted column contained no NaN or infinity. Overflow on
-    # finite inputs goes back through sklearn's regular validation.
-    with np.errstate(over="ignore", invalid="ignore"):
-        centered = _mean(x, None)
-    return centered if np.isfinite(centered[1]).all() else None
-
-
-def _working(x, offset, root):
-    if offset is None:
-        if root is None:
-            return np.asarray(x, dtype=np.float64)
-        return np.multiply(x, root[:, None], dtype=np.float64)
-    out = np.subtract(x, offset, dtype=np.float64)
-    if root is not None:
-        out *= root[:, None]
-    return out
-
-
 def _svd(a, y, alpha):
+    from .ols import (
+        _LEAF_MAX_COLUMNS,
+        _LEAF_MIN_COLUMNS,
+        _LEAF_MIN_EXTRA_ROWS,
+        _thread_count,
+        _tiled_r,
+    )
+
     # The SVD works on the actual centred design, avoiding loss of small
     # singular directions through a squared condition number.
+    long = max(a.shape)
+    n, d = a.shape
+    columns = d + y.shape[1]
+    if _LEAF_MIN_COLUMNS <= columns <= _LEAF_MAX_COLUMNS and n >= max(4 * columns, columns + _LEAF_MIN_EXTRA_ROWS):
+        # Q cancels from the solution, so a triangular factor of [a | y] stands
+        # in for a tall design at a fraction of the cost.
+        r = _tiled_r(np.column_stack((a, y)), _thread_count(n * columns, 0))
+        a, y = r[:d, :d], r[:d, d:]
     u, s, vt = linalg.svd(a, full_matrices=False, check_finite=False, lapack_driver="gesdd")
     # A positive penalty can regularize a small, genuine direction even when
     # it is below a rank-revealing least-squares cutoff. Apply that cutoff
     # only to the unregularized targets, whose solution is a pseudoinverse.
-    cutoff = np.finfo(np.float64).eps * max(a.shape) * s[0]
+    cutoff = np.finfo(np.float64).eps * long * s[0]
     nz = s > 0
     s = s[nz, None]
     with np.errstate(over="ignore", divide="ignore"):
         gains = 1.0 / (s + alpha[None, :] / s)
     gains[(s <= cutoff) & (alpha == 0)] = 0
     return vt[nz].T @ (gains * (u[:, nz].T @ y))
-
-
-def _shifted_tridiagonal(g, rhs, alpha):
-    """One O(d³) reduction, then an O(d) solve per distinct target penalty.
-
-    The lower SYTRD Householder vectors consist of a fixed first coordinate
-    followed by a QR-style packed reflector matrix. Apply just these vectors
-    to the target block in each direction, without materializing Q.
-    """
-    n = len(g)
-    work, info = lapack.dsytrd_lwork(n, lower=1)
-    if info:
-        raise linalg.LinAlgError("Could not size the tridiagonal reduction")
-    packed, diag, off, tau, info = lapack.dsytrd(g, lower=1, lwork=int(work))
-    if info:
-        raise linalg.LinAlgError("Tridiagonal reduction did not converge")
-    bottom = linalg.eigvalsh_tridiagonal(diag, off, select="i", select_range=(0, 0),
-                                         check_finite=False)[0]
-    scale = np.max(np.abs(diag)) + 2 * np.max(np.abs(off))
-    if bottom + np.min(alpha) <= 1e-8 * scale:
-        raise linalg.LinAlgError("Shifted normal matrix is poorly conditioned")
-    reflectors = np.asfortranarray(packed[1:, :-1])
-
-    def apply_q(c, trans):
-        _, work, info = lapack.dormqr("L", trans, reflectors, tau, c, lwork=-1)
-        if info:
-            raise linalg.LinAlgError("Could not size the orthogonal transform")
-        res, _, info = lapack.dormqr("L", trans, reflectors, tau, c, lwork=int(work[0]))
-        if info:
-            raise linalg.LinAlgError("Could not apply the orthogonal transform")
-        return res
-
-    def solve(c):
-        c = np.array(c, order="F", copy=True)
-        c[1:] = apply_q(c[1:], "T")
-        for shift in np.unique(alpha):
-            mask = alpha == shift
-            _, _, cols, info = lapack.dptsv(diag + shift, off, c[:, mask])
-            if info:
-                raise linalg.LinAlgError("Positive tridiagonal solve failed")
-            c[:, mask] = cols
-        c[1:] = apply_q(c[1:], "N")
-        return c
-
-    return solve(rhs), solve
-
-
-def _common_shift(g, rhs, alpha):
-    """Solve several shifted systems with one Cholesky preconditioner.
-
-    If G+aI = LL.T, the remaining systems in Cholesky coordinates are
-    (I+(alpha_j-a)L^-1 L^-T)u_j = L^-1 c_j. For penalties small against the
-    resolved spectrum, these systems have eigenvalues clustered near one.
-    Each iteration uses block triangular solves across all right-hand sides.
-    Fall through to the direct tridiagonal reduction for a difficult spectrum.
-    """
-    shift = np.min(alpha)
-    matrix = np.array(g, order="F", copy=True)
-    matrix.flat[::len(g) + 1] += shift
-    norm = np.linalg.norm(matrix, 1)
-    factor = linalg.cholesky(matrix, lower=True, check_finite=False, overwrite_a=True)
-    rcond, info = lapack.dpocon(factor, norm, uplo="L")
-    if info or not (rcond > 1e-8):
-        raise linalg.LinAlgError("Shared Cholesky preconditioner is poorly conditioned")
-    delta = alpha - shift
-
-    def triangular(v, trans):
-        return linalg.solve_triangular(factor, v, lower=True, trans=trans, check_finite=False)
-
-    def solve(c):
-        scale = np.max(np.abs(c), axis=0)
-        scale[scale == 0] = 1
-        u = triangular(c / scale, "N")
-        rhs_norm2 = np.sum(u * u, axis=0)
-        r = -delta * triangular(triangular(u, "T"), "N")
-        p = r.copy()
-        norm2 = np.sum(r * r, axis=0)
-        for _ in range(12):
-            if np.all(norm2 <= 1e-26 * rhs_norm2):
-                return triangular(u, "T") * scale
-            hp = p + delta * triangular(triangular(p, "T"), "N")
-            curvature = np.sum(p * hp, axis=0)
-            step = np.divide(norm2, curvature, out=np.zeros_like(norm2), where=curvature > 0)
-            u += step * p
-            r -= step * hp
-            new_norm2 = np.sum(r * r, axis=0)
-            beta = np.divide(new_norm2, norm2, out=np.zeros_like(norm2), where=norm2 > 0)
-            p = r + beta * p
-            norm2 = new_norm2
-        return _shifted_tridiagonal(g, c, alpha)[0]
-
-    return solve(rhs), solve
-
-
-def _factor(g, rhs, alpha, allow_iterative):
-    if not (np.all(np.isfinite(g)) and np.all(np.isfinite(rhs))):
-        raise linalg.LinAlgError("Ridge moments exceed the working precision")
-    shifts = np.unique(alpha)
-    if shifts.size >= 4 and len(g) >= 48:
-        if allow_iterative and len(g) >= 128:
-            return _common_shift(g, rhs, alpha)
-        return _shifted_tridiagonal(g, rhs, alpha)
-    factors = []
-    norm = np.linalg.norm(g, 1)
-    for shift in shifts:
-        work = np.array(g, dtype=np.float64, order="F", copy=True)
-        work.flat[::len(g) + 1] += shift
-        factor = linalg.cholesky(work, lower=True, check_finite=False, overwrite_a=True)
-        rcond, info = lapack.dpocon(factor, norm + shift, uplo="L")
-        if info or not (rcond > 1e-8):
-            raise linalg.LinAlgError("Shifted normal matrix is poorly conditioned")
-        factors.append((alpha == shift, factor))
-
-    def solve(c):
-        if len(factors) == 1:
-            return linalg.cho_solve((factors[0][1], True), c, check_finite=False)
-        result = np.empty_like(c, dtype=np.float64)
-        for mask, factor in factors:
-            result[:, mask] = linalg.cho_solve((factor, True), c[:, mask], check_finite=False)
-        return result
-
-    return solve(rhs), solve
 
 
 def _certified(grad, b, curvature, tolerance):
@@ -341,10 +192,11 @@ def _gram_floor(g, n, d):
     return max(0.0, shift - err) if info == 0 else 0.0
 
 
-def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend="auto", allow_iterative=True,
-                x_center=None, moments=None, deferred_device=False):
+def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend, allow_iterative=True,
+                x_center=None, moments_rejected=False, deferred_device=False, force_gpu=False,
+                gpu_eligible=None):
     """Solve weighted dense Ridge, returning target-major coefficients and intercepts."""
-    _check_process("Ridge")
+    check_process("Ridge")
     X = np.asarray(X)
     dtype = np.float32 if X.dtype == np.float32 else np.float64
     x = np.asarray(X, dtype=dtype)
@@ -357,14 +209,13 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
     weights = None
     if sample_weight is not None:
         weights = np.broadcast_to(np.asarray(sample_weight, dtype=np.float64), (n,))
-        if moments is None:
-            if not (np.all(np.isfinite(weights)) and np.all(weights >= 0)):
-                raise ValueError("Sample weights must be finite and nonnegative with a positive total")
-            if not np.any(weights > 0):
-                if fit_intercept:
-                    raise ValueError("A weighted intercept requires a positive total weight")
-                return RidgeSolution(np.zeros((k, d), dtype=dtype), np.zeros(k, dtype=dtype),
-                                     "cpu", "cholesky")
+        if not (np.all(np.isfinite(weights)) and np.all(weights >= 0)):
+            raise ValueError("Sample weights must be finite and nonnegative with a positive total")
+        if not np.any(weights > 0):
+            if fit_intercept:
+                raise ValueError("A weighted intercept requires a positive total weight")
+            return RidgeSolution(np.zeros((k, d), dtype=dtype), np.zeros(k, dtype=dtype),
+                                 "cpu", "cholesky")
         if fit_intercept and np.count_nonzero(weights) == 1:
             return RidgeSolution(np.zeros((k, d), dtype=dtype), target[np.argmax(weights)].copy(),
                                  "cpu", "cholesky")
@@ -373,40 +224,16 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
     # outside the normal working range so even float64 cross moments/defects
     # cannot underflow just because the target unit is microscopic.
     exponent = None
-    if moments is None:  # The native pack checks each response magnitude in its input pass.
-        magnitude = np.max(np.abs(target), axis=0).astype(np.float64)
-        extreme = (magnitude > 1e70) | ((magnitude != 0) & (magnitude < 1e-70))
-        if np.any(extreme):
-            exponent = np.where(extreme, np.frexp(magnitude)[1], 0)
-            target = np.ldexp(np.asarray(target, dtype=np.float64), -exponent)
+    magnitude = np.max(np.abs(target), axis=0).astype(np.float64)
+    extreme = (magnitude > 1e70) | ((magnitude != 0) & (magnitude < 1e-70))
+    if np.any(extreme):
+        exponent = np.where(extreme, np.frexp(magnitude)[1], 0)
+        target = np.ldexp(np.asarray(target, dtype=np.float64), -exponent)
     xoff = yoff = xanchor = yanchor = None
 
     def result(b, device, method):
-        if fit_intercept:
-            bias = yoff - xoff @ b
-            if yanchor is not None:
-                bias += yanchor
-            if xanchor is not None:
-                bias -= xanchor @ b
-        else:
-            bias = np.zeros(k)
-        if exponent is not None:
-            b = np.ldexp(b, exponent)
-            bias = np.ldexp(bias, exponent)
-        return RidgeSolution(np.ascontiguousarray(b.T, dtype=dtype), bias.astype(dtype), device, method)
+        return format_solution(b, device, method, dtype, fit_intercept, xoff, yoff, xanchor, yanchor, exponent)
 
-    def host_method():
-        if len(np.unique(alpha)) >= 4 and min(n, d) >= 48:
-            return "shared-cholesky" if allow_iterative and min(n, d) >= 128 else "tridiagonal"
-        return "cholesky"
-
-    if moments is not None and np.all(alpha > 0):
-        gram, rhs, xoff, yoff, xanchor, yanchor = moments
-        try:
-            coef, _ = _factor(gram, rhs, alpha, allow_iterative)
-            return result(coef, "cpu", host_method())
-        except linalg.LinAlgError:
-            pass
     if fit_intercept:
         x, xoff, xanchor = x_center if x_center is not None else _mean(x, weights)
         target, yoff, yanchor = _mean(target, weights)
@@ -416,11 +243,11 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
 
     dual = d > n
     side = min(n, d)
-    if backend == "auto":
-        tuning = get_tuning()
-        use_gpu = side >= tuning.ridge_min_dimension and n * d >= tuning.ridge_min_work
-    else:
-        use_gpu = backend in ("mlx", "gpu")
+    # A single-target fit may already have checked both penalty and feature
+    # scales on this exact design before starting native device creation.
+    use_gpu = backend == "mlx" and gpu_eligible is not False
+    if use_gpu and gpu_eligible is None and not dual and not force_gpu and _units_differ(x, xoff, np.min(alpha)):
+        use_gpu = False
     a = None
     yw = _working(target, yoff, root)
 
@@ -512,7 +339,8 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                 if b is not None:
                     return result(b, "cpu", "mixed-cholesky")
 
-    if use_gpu and np.min(alpha) >= np.finfo(np.float32).tiny and np.max(alpha) <= np.finfo(np.float32).max:
+    if use_gpu and (gpu_eligible or (np.min(alpha) >= np.finfo(np.float32).tiny
+                                     and np.max(alpha) <= np.finfo(np.float32).max)):
         from .._kernels.ridge_gram import precompiled_primal_gram, ridge_cg_system, ridge_gram
 
         def runtime_ready():
@@ -609,7 +437,7 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             gram, rhs = ridge_gram(x, None if dual else target, dual=dual, **offsets)
         if gram is not None and np.all(np.isfinite(gram)):
             try:
-                z, solve = _factor(gram, yw if dual else rhs, alpha, allow_iterative)
+                z, solve = _factor(gram, yw if dual else rhs, alpha, allow_iterative, exact=False)
                 normal_weights = root is None or np.all((root == 0) | ((root >= 1e-15) & (root <= 1e15)))
                 curvature = alpha if dual or not normal_weights else alpha + _gram_floor(gram, n, d)
                 b = refine_gram(z, solve, curvature, np.trace(gram), 5)
@@ -617,8 +445,12 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
                     return result(b, "mlx", "metal-gram")
             except linalg.LinAlgError:
                 pass
-    if np.all(alpha > 0):
-        moments = primal_moments(x, target, xoff, yoff, weights) if not dual else None
+    # The estimator's moments, when present, already failed the checks in _factor.
+    if not moments_rejected:
+        # Row panels center the data as they go. One product over all rows needs a
+        # centered copy first, but nothing else if there is no offset or weight.
+        panels = n >= (8 if xoff is not None or weights is not None else 32) * d
+        moments = None if dual else primal_moments(x, target, xoff, yoff, weights, wide=panels)
         if moments is not None:
             gram, rhs = moments
         else:
@@ -628,9 +460,21 @@ def solve_ridge(X, y, *, alpha, fit_intercept=True, sample_weight=None, backend=
             with np.errstate(all="ignore"):
                 gram = a @ a.T if dual else a.T @ a
                 rhs = yw if dual else a.T @ yw
+        centered_dual = dual and fit_intercept
         try:
-            z, _ = _factor(gram, rhs, alpha, allow_iterative)
-            return result(adjoint(z) if dual else z, "cpu", host_method())
+            try:
+                z, _ = _factor(gram, rhs, alpha, allow_iterative, scaled=not centered_dual)
+            except linalg.LinAlgError:
+                if not centered_dual:
+                    raise
+                # Centering leaves one known null direction, orthogonal to the
+                # targets. Raise its eigenvalue from alpha to the mean so that it
+                # does not decide the condition of the system.
+                with np.errstate(all="ignore"):
+                    mean = gram.trace() / n
+                    gram += mean / n if root is None else np.outer(root, root * (mean / (root @ root)))
+                z, _ = _factor(gram, rhs, alpha, allow_iterative, plain=False)
+            return result(adjoint(z) if dual else z, "cpu", host_method(alpha, side, allow_iterative))
         except linalg.LinAlgError:
             pass
     return result(_svd(design(), yw, alpha), "cpu", "svd")

@@ -496,7 +496,7 @@ class HistogramBuilder {
           min_leaf(min_leaf), bins(bins), bc(std::size_t(bins) * classes), joint(bc <= 256u),
           seed(seed), min_gain(min_gain), cells(std::size_t(d) * bc),
           tcfg(choose_tile_config(d, bins, classes)),
-          workers(int(std::max(1u, std::thread::hardware_concurrency()))), y(labels), order(d),
+          workers(mlx_radius::hardware_threads), y(labels), order(d),
           constants(d), dfs_candidates(d), dfs_thresholds(d) {
         const auto entries = std::size_t(n) * d;
         auto dev = gpu.device;
@@ -590,7 +590,7 @@ class HistogramBuilder {
 
   private:
     bool is_terminal_node(int node_depth, int wn, double impurity) const {
-        return node_depth >= depth_limit || wn < min_split || wn / 2 < min_leaf ||
+        return node_depth >= depth_limit || wn < min_split ||
                impurity <= eps;
     }
 

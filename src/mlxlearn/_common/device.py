@@ -13,16 +13,18 @@ The rules this module enforces:
 * Probing happens once per process and is cached, because it costs a small MLX
   allocation and the answer cannot change while the process runs.
 * :func:`use_device` restores the previous MLX default device on the way out,
-  including when the body raises, so mlxlearn never leaves a process-global
-  setting changed behind a user's back.
+  including when the body raises or other threads use the same setting, so
+  mlxlearn never leaves it changed behind a user's back.
+* A process forked from one that had used MLX cannot use it. There, no GPU is
+  available, and :func:`use_device` raises instead of crashing the process.
 """
 
 from __future__ import annotations
 
 import functools
-from contextlib import contextmanager
 from dataclasses import dataclass
 
+from mlxlearn_common._mlx import FORKED, default_device, dispatch_lost
 from mlxlearn_common._neighbors_plan import physical_memory_bytes
 
 from ..exceptions import DeviceError
@@ -56,23 +58,26 @@ class DeviceInfo:
         return f"mlx {self.mlx_version} on {self.kind} ({mem})"
 
 
-@functools.lru_cache(maxsize=1)
 def gpu_available() -> bool:
     """Whether a Metal device is present *and* actually executes work.
 
-    Importing ``mlx`` succeeding is not evidence that the GPU works, so this runs
-    a tiny kernel and forces evaluation. The result is cached for the process.
+    Importing ``mlx`` succeeding is not evidence that the GPU works, so the first
+    call runs a tiny kernel and forces evaluation. The result is cached for the
+    process; a child forked after MLX was used has no working GPU.
     """
+    return not dispatch_lost() and _gpu_works()
+
+
+@functools.lru_cache(maxsize=1)
+def _gpu_works() -> bool:
     try:
         import mlx.core as mx
     except ImportError:
         return False
     try:
-        probe = mx.array([1.0, 2.0], dtype=mx.float32)
-        with mx.stream(mx.gpu):
-            result = mx.sum(probe * probe)
-            mx.eval(result)
-        return float(result) == 5.0
+        with default_device("gpu"):
+            probe = mx.array([1.0, 2.0], dtype=mx.float32)
+            return mx.sum(probe * probe).item() == 5.0
     except Exception:
         # Any failure here means "no usable GPU". Deliberately broad: MLX raises
         # several unrelated exception types when Metal is missing or unusable,
@@ -116,6 +121,7 @@ def resolve_device(device: str | None = None) -> str:
     if requested == "gpu":
         if not gpu_available():
             raise DeviceError(
+                FORKED if dispatch_lost() else
                 "device='gpu' was requested but no usable MLX GPU device is available. "
                 "mlxlearn will not silently compute on the CPU when a device was named "
                 "explicitly; pass device='auto' if a CPU fallback is acceptable."
@@ -134,13 +140,12 @@ def device_info(device: str | None = None) -> DeviceInfo:
     )
 
 
-@contextmanager
-def use_device(device: str | None = None):
-    """Run a block on the resolved MLX device.
+def use_device(device: str | None = None) -> default_device:
+    """Context manager that runs a block on the resolved MLX device.
 
-    Yields the resolved kind (``"gpu"`` or ``"cpu"``). Uses ``mx.stream`` rather
-    than ``mx.set_default_device`` so that concurrent work in other threads is not
-    disturbed by a process-global mutation.
+    Its value is the resolved kind (``"gpu"`` or ``"cpu"``). MLX's default device is
+    one setting for all threads: blocks for the same device can overlap, blocks for
+    different devices take turns.
 
     Examples
     --------
@@ -149,16 +154,7 @@ def use_device(device: str | None = None):
     ...     kind
     'cpu'
     """
-    import mlx.core as mx
-
     kind = resolve_device(device)
-    target = mx.gpu if kind == "gpu" else mx.cpu
-    with mx.stream(target):
-        yield kind
-
-
-def reset_device_cache() -> None:
-    """Forget the cached probe results. Tests only."""
-    gpu_available.cache_clear()
-    physical_memory_bytes.cache_clear()
-    _mlx_version.cache_clear()
+    if dispatch_lost():
+        raise DeviceError(FORKED)
+    return default_device(kind)

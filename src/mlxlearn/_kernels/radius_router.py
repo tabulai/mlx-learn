@@ -20,7 +20,7 @@ ROUTES = ("auto", "tree", "brute", "metal", "stock")
 
 #: Calls at most this large (n * n_query * d) run the host brute engine.
 SMALL_WORK = 1 << 24
-#: Gram screening needs these feature counts and float32-safe rows.
+#: Gram screening needs at most this many features.
 METAL_MAX_FEATURES = 4096
 
 
@@ -63,7 +63,7 @@ class RouteContext:
     n_jobs: int | None
     patched: bool
     gpu: bool
-    metal_ok: bool  # Gram bound valid and every row float32-safe
+    metal_ok: bool  # Gram bound valid; norms and the squared radius stay below float32's limit
     native: bool
     sample: DensitySample | None
     forced: str = "auto"
@@ -74,7 +74,6 @@ class RoutePlan:
     route: str
     reason: str
     cap_hint: float = 0.0
-    leaf_size: int = 0
 
 
 def density_sample(sample: TrainSample, queries: np.ndarray, R2: float, *,
@@ -102,7 +101,8 @@ def density_sample(sample: TrainSample, queries: np.ndarray, R2: float, *,
     q_norms = np.einsum("ij,ij->i", q, q)
     d = q.shape[1]
     # In place, to keep temporaries (and cold page faults) to a minimum.
-    squared = q @ rows.T
+    with np.errstate(all="ignore"):  # NumPy 2.2 on Accelerate sets spurious flags
+        squared = q @ rows.T
     squared *= -2.0
     squared += q_norms[:, None]
     squared += norms[None, :]
@@ -135,8 +135,8 @@ def _forced(ctx: RouteContext) -> RoutePlan | None:
     if route == "metal" and not ctx.gpu:
         raise ValueError("radius_route='metal' requires a GPU")
     if route == "metal" and (not ctx.metal_ok or math.isinf(ctx.R2)):
-        # Rows outside the float32-safe range are never screened on Metal;
-        # the exact host engine serves them instead.
+        # The float32 screen cannot serve these norms or this radius (see
+        # RadiusSearch.plan); the exact host engine does.
         return RoutePlan("brute", "forced metal: data outside the float32 screen")
     if route == "stock" and not ctx.patched:
         raise ValueError("radius_route='stock' is available only under patch_sklearn()")

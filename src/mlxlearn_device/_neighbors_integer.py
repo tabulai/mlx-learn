@@ -15,6 +15,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import metal_kernel
 from ._neighbors_compact import finish_neighbors
 
 _HEADER = r"""
@@ -230,7 +231,7 @@ def is_supported():
     except ValueError:
         return False
     try:
-        probe = mx.fast.metal_kernel(
+        probe = metal_kernel(
             name="mlxlearn_integer_neighbors_support_probe",
             input_names=["values"],
             output_names=["output"],
@@ -253,7 +254,7 @@ def is_supported():
 
 @lru_cache(maxsize=1)
 def _prepare_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_integer_neighbors_prepare",
         input_names=["values", "center", "shape"],
         output_names=["packed", "biases", "scales"],
@@ -264,7 +265,7 @@ def _prepare_kernel():
 
 @lru_cache(maxsize=1)
 def _scan_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_integer_neighbors_scan",
         input_names=["packed_train", "train_biases", "train_scales", "queries", "center", "shape"],
         output_names=["out_distances", "out_indices"],

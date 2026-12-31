@@ -1,30 +1,9 @@
 """Optional precompiled Metal kernels for single-target regression."""
 
-from functools import cache
-from pathlib import Path
-
 import numpy as np
 
-
-@cache
-def _runtime():
-    from .ridge_host import _native
-
-    # Linking the Apple silicon CPU and GPU entry points together avoids a
-    # second native library load on the first GPU fit.
-    exports = getattr(_native, "metal_runtime", None)
-    if exports is not None:
-        library = Path(_native.__file__).with_name("_ridge.metallib")
-        return (exports(), str(library)) if library.is_file() else None
-    try:
-        from . import _ridge_metal_native as native
-    except ImportError:
-        return None
-    # Editable source trees can still contain the previous extension ABI.
-    if not hasattr(native, "prepare_device"):
-        return None
-    library = str(Path(native.__file__).with_name("_ridge.metallib"))
-    return (native, library) if Path(library).is_file() else None
+from .ridge_host import metal_runtime as _runtime
+from .ridge_host import prepare_fit as prepare_fit
 
 
 def installed():
@@ -32,22 +11,12 @@ def installed():
     return _runtime() is not None
 
 
-def prepare_fit():
-    """Begin device creation while this fit validates and centers the inputs."""
-    runtime = _runtime()
-    if runtime is None:
-        return False
-    runtime[0].prepare_device()
-    return True
-
-
 def start_coordinate_fit(x, y):
     """Start CPU Gram panels and prepare Metal validation during the first fit."""
     from .ridge_host import start_coordinate_gram
 
     runtime = _runtime()
-    started = None if runtime is None else getattr(runtime[0], "coordinate_metal_started", None)
-    if started is None or started():
+    if runtime is None or runtime[0].coordinate_metal_started():
         return None
     metal = runtime[0].coordinate_statistics_start(x, y, runtime[1])
     if metal is None:
@@ -90,11 +59,8 @@ def coordinate_gram(x, xoff):
     if runtime is None:
         return None
     native, path = runtime
-    kernel = getattr(native, "coordinate_hybrid_gram", None)
-    if kernel is None:
-        return None
     xoff = None if xoff is None else np.ascontiguousarray(xoff, dtype=np.float64).ravel()
-    raw = kernel(x, xoff, path)
+    raw = native.coordinate_hybrid_gram(x, xoff, path)
     d = x.shape[1]
     return None if raw is None else np.frombuffer(raw, dtype=np.float64).reshape(d, d)
 
@@ -110,9 +76,6 @@ def proximal_solution(x, y, l1, l2, xoff, yoff, tol, max_iter, positive):
     if runtime is None:
         return None
     native, path = runtime
-    fit = getattr(native, "proximal_fit", None)
-    if fit is None:
-        return None
     # Coherence is a work heuristic. The independent dual gap protects the
     # result when these rows miss an ill-conditioned direction.
     sample = x[np.linspace(0, n-1, 40, dtype=np.intp)].astype(np.float64)
@@ -136,8 +99,9 @@ def proximal_solution(x, y, l1, l2, xoff, yoff, tol, max_iter, positive):
     def offset(value):
         return None if value is None else np.ascontiguousarray(value, dtype=np.float64).ravel()
 
-    result = fit(x, np.ascontiguousarray(y).ravel(), offset(xoff), offset(yoff),
-                 l1, l2, step, ratio, steps, positive, path)
+    result = native.proximal_fit(
+        x, np.ascontiguousarray(y).ravel(), offset(xoff), offset(yoff),
+        l1, l2, step, ratio, steps, positive, path)
     if result is None:
         return None
     values = np.frombuffer(result, dtype=np.float32)

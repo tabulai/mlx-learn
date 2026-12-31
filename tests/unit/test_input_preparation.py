@@ -1,41 +1,44 @@
-"""Threaded input conversion retains NumPy rounding, ownership and error policy."""
+"""Input conversion retains NumPy's rounding, ownership and error policy."""
 
 from __future__ import annotations
 
 import gc
-import threading
 import weakref
 
 import numpy as np
 import pytest
 
 from mlxlearn._common import preparation
+from mlxlearn._common.preparation import cast_float32_checked
+from mlxlearn._kernels import ridge_host
+
+LARGE = preparation._NATIVE_MIN_SIZE
+native = pytest.mark.skipif(not ridge_host.native_sweeps, reason="needs the native extension")
 
 
-@pytest.fixture
-def small_parallel_blocks(monkeypatch):
-    # Exercise real workers and partial blocks without allocating benchmark data.
-    monkeypatch.setattr(preparation, "_CAST_BLOCK_SIZE", 257)
-    monkeypatch.setattr(preparation, "_PARALLEL_CAST_MIN_SIZE", 1024)
-    monkeypatch.setattr(preparation.os, "cpu_count", lambda: 8)
+@pytest.fixture(params=["native", "NumPy"], autouse=True)
+def route(request, monkeypatch):
+    if request.param == "NumPy":
+        monkeypatch.setattr(ridge_host, "_native", None)
+    return request.param
 
 
 def _numpy_bits(X):
     with np.errstate(over="ignore", invalid="ignore"):
-        return X.astype(np.float32).view(np.uint32)
+        return X.astype(np.float32, order="C").view(np.uint32)
 
 
-def test_random_float64_bits_match_numpy_exactly(small_parallel_blocks):
+def test_random_float64_bits_match_numpy_exactly():
     rng = np.random.default_rng(723)
     X = rng.integers(0, 2**64 - 1, 131_073, dtype=np.uint64).view(np.float64)
     before = X.view(np.uint64).copy()
-    prepared, finite = preparation.cast_float32_checked(X)
+    prepared, finite = cast_float32_checked(X)
     np.testing.assert_array_equal(prepared.view(np.uint32), _numpy_bits(X))
     np.testing.assert_array_equal(X.view(np.uint64), before)
     assert finite is False
 
 
-def test_rounding_ties_subnormals_signed_zero_and_nan_payloads(small_parallel_blocks):
+def test_rounding_ties_subnormals_signed_zero_and_nan_payloads():
     values = [0.0, -0.0, np.inf, -np.inf, np.nan]
     for exponent in range(-150, 128):
         for significand in (1.0, 1.0 + 2**-23, 2.0 - 2**-23):
@@ -47,29 +50,48 @@ def test_rounding_ties_subnormals_signed_zero_and_nan_payloads(small_parallel_bl
     X = np.array(values, dtype=np.float64)
     # Include signaling NaNs and payloads too small to survive truncation.
     payloads = np.array([0x7FF0000000000001, 0xFFF123456789ABCD], dtype=np.uint64)
-    X = np.concatenate((X, payloads.view(np.float64)))
-    prepared, finite = preparation.cast_float32_checked(X)
+    X = np.resize(np.concatenate((X, payloads.view(np.float64))), LARGE + 5)
+    prepared, finite = cast_float32_checked(X)
     np.testing.assert_array_equal(prepared.view(np.uint32), _numpy_bits(X))
     assert finite is False
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
 @pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf, 1e300, -1e300])
-def test_nonfinite_or_overflow_in_final_partial_block_is_reported(
-    small_parallel_blocks, bad_value
-):
-    X = np.ones(4099, dtype=np.float64)
-    X[-1] = bad_value
-    with np.errstate(over="raise", invalid="raise"):
-        prepared, finite = preparation.cast_float32_checked(X)
-    assert finite is False
-    np.testing.assert_array_equal(prepared.view(np.uint32), _numpy_bits(X))
+def test_one_nonfinite_or_overflowing_value_is_reported(order, bad_value):
+    X = np.ones((7001, 11), order=order)
+    for place in ((0, 0), (3500, 5), (7000, 10)):
+        X[place] = bad_value
+        with np.errstate(over="raise", invalid="raise"):
+            prepared, finite = cast_float32_checked(X)
+        assert finite is False
+        np.testing.assert_array_equal(prepared.view(np.uint32), _numpy_bits(X))
+        X[place] = 1.0
+    assert cast_float32_checked(X)[1] is True
 
 
-def test_parallel_readonly_input_has_disjoint_owned_output(small_parallel_blocks):
-    X = np.linspace(-3, 3, 4099)
+@pytest.mark.parametrize("dtype", ["f8", "f4"])
+@pytest.mark.parametrize("shape", [(20_000, 1), (1, 20_000), (4000, 7), (4097, 8), (3000, 16), (1000, 33),
+                                   (70, 1000), (9, 40_000), (100_003, 19)])
+@pytest.mark.parametrize("serial", [False, True])
+def test_layouts(monkeypatch, dtype, shape, serial):
+    """Column order gives the same matrix, also on the one thread a forked process has."""
+    monkeypatch.setattr(ridge_host, "dispatch_lost", lambda: serial)
+    X = np.random.default_rng(0).normal(size=shape).astype(dtype)
+    for values in (X, np.asfortranarray(X), np.asfortranarray(X)[:, ::-1], X[::-1]):
+        prepared, finite = cast_float32_checked(values)
+        assert finite is True
+        assert prepared.flags.c_contiguous and prepared.dtype == np.float32
+        np.testing.assert_array_equal(prepared, values.astype(np.float32))
+        if not (values.dtype == np.float32 and values.flags.c_contiguous):
+            assert not np.shares_memory(prepared, values)
+
+
+def test_readonly_input_has_owned_output():
+    X = np.linspace(-3, 3, LARGE + 3)
     X.setflags(write=False)
     expected = X.astype(np.float32)
-    prepared, finite = preparation.cast_float32_checked(X)
+    prepared, finite = cast_float32_checked(X)
     assert finite is True
     assert prepared.flags.c_contiguous
     assert prepared.flags.writeable
@@ -77,30 +99,28 @@ def test_parallel_readonly_input_has_disjoint_owned_output(small_parallel_blocks
     assert not np.shares_memory(prepared, X)
     np.testing.assert_array_equal(prepared, expected)
     prepared.fill(0)
-    assert np.count_nonzero(X) == len(X) - 1
+    np.testing.assert_array_equal(X, np.linspace(-3, 3, LARGE + 3))
 
 
-@pytest.mark.parametrize("layout", ["small", "fortran", "strided", "big-endian", "scalar", "empty"])
-def test_ineligible_inputs_keep_serial_conversion(monkeypatch, small_parallel_blocks, layout):
-    X = np.linspace(-2, 2, 4096).reshape(64, 64)
+@pytest.mark.parametrize("layout", ["small", "strided", "big-endian", "scalar", "empty", "unaligned"])
+def test_other_layouts_convert_as_numpy_does(layout):
+    X = np.linspace(-2, 2, 1 << 16).reshape(256, 256)
     if layout == "small":
         X = X[:2].copy()
-    elif layout == "fortran":
-        X = np.asfortranarray(X)
     elif layout == "strided":
         X = X[:, ::2]
     elif layout == "big-endian":
         X = X.astype(">f8")
     elif layout == "scalar":
         X = np.array(0.1, dtype=np.float64)
-    else:
+    elif layout == "empty":
         X = X[:0]
-
-    def unexpected_pool(*args, **kwargs):
-        pytest.fail("this input must retain the serial NumPy conversion")
-
-    monkeypatch.setattr(preparation, "ThreadPoolExecutor", unexpected_pool)
-    prepared, finite = preparation.cast_float32_checked(X)
+    else:
+        storage = np.zeros(X.nbytes + 1, np.uint8)[1:]
+        unaligned = storage.view(np.float64).reshape(X.shape)
+        unaligned[:] = X
+        X = unaligned
+    prepared, finite = cast_float32_checked(X)
     assert prepared.shape == X.shape
     assert prepared.flags.c_contiguous
     assert not np.shares_memory(prepared, X)
@@ -108,42 +128,20 @@ def test_ineligible_inputs_keep_serial_conversion(monkeypatch, small_parallel_bl
     np.testing.assert_array_equal(prepared.view(np.uint32), _numpy_bits(X))
 
 
-@pytest.mark.parametrize("cpu_count", [None, 1, 2, 32])
-def test_worker_count_is_bounded_and_single_core_uses_serial(
-    monkeypatch, small_parallel_blocks, cpu_count
-):
-    original = preparation.ThreadPoolExecutor
-    observed = []
-
-    def record_pool(*args, **kwargs):
-        observed.append(kwargs["max_workers"])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(preparation.os, "cpu_count", lambda: cpu_count)
-    monkeypatch.setattr(preparation, "ThreadPoolExecutor", record_pool)
-    prepared, finite = preparation.cast_float32_checked(np.ones(4099))
-    assert finite is True
-    np.testing.assert_array_equal(prepared, np.ones(4099, dtype=np.float32))
-    assert observed == ([] if cpu_count in (None, 1) else [min(cpu_count, 8)])
-
-
-@pytest.mark.parametrize("parallel", [False, True])
-def test_underflow_raise_policy_is_preserved_and_workers_join(small_parallel_blocks, parallel):
-    X = np.ones(4099 if parallel else 17)
+@pytest.mark.parametrize("size", [17, LARGE + 1])
+def test_underflow_raise_policy_is_preserved(size):
+    X = np.ones(size)
     X[-1] = 1e-320
     with np.errstate(under="raise"):
         before = np.geterr()
         with pytest.raises(FloatingPointError, match="underflow"):
-            preparation.cast_float32_checked(X)
+            cast_float32_checked(X)
         assert np.geterr() == before
-    assert not any(t.name.startswith("mlxlearn-input") for t in threading.enumerate())
 
 
 @pytest.mark.parametrize("policy", ["ignore", "warn", "call", "log", "print"])
-def test_underflow_policies_and_callbacks_are_preserved(
-    monkeypatch, small_parallel_blocks, policy, capfd
-):
-    X = np.ones(4099)
+def test_underflow_policies_and_callbacks_are_preserved(policy, capfd):
+    X = np.ones(LARGE + 1)
     X[-1] = 1e-320
     events = []
 
@@ -152,18 +150,13 @@ def test_underflow_policies_and_callbacks_are_preserved(
             events.append(text)
 
     callback = Log() if policy == "log" else lambda message, flag: events.append((message, flag))
-    if policy != "ignore":
-        def unexpected_pool(*args, **kwargs):
-            pytest.fail("custom underflow handling must retain serial callback semantics")
-
-        monkeypatch.setattr(preparation, "ThreadPoolExecutor", unexpected_pool)
     with np.errstate(under=policy, call=callback):
         before = np.geterr()
         if policy == "warn":
             with pytest.warns(RuntimeWarning, match="underflow"):
-                prepared, finite = preparation.cast_float32_checked(X)
+                prepared, finite = cast_float32_checked(X)
         else:
-            prepared, finite = preparation.cast_float32_checked(X)
+            prepared, finite = cast_float32_checked(X)
         assert np.geterr() == before
         assert np.geterrcall() is callback
     assert finite is True
@@ -174,31 +167,29 @@ def test_underflow_policies_and_callbacks_are_preserved(
         assert "underflow" in capfd.readouterr().err
 
 
-def test_worker_exception_joins_other_workers(monkeypatch, small_parallel_blocks):
-    original_copy = np.copyto
-
-    def fail_first_chunk(destination, source, **kwargs):
-        if source[0] == 0:
-            raise RuntimeError("conversion worker failed")
-        original_copy(destination, source, **kwargs)
-
-    monkeypatch.setattr(np, "copyto", fail_first_chunk)
-    before = np.geterr()
-    with pytest.raises(RuntimeError, match="conversion worker failed"):
-        preparation.cast_float32_checked(np.arange(4099, dtype=np.float64))
-    assert np.geterr() == before
-    assert not any(t.name.startswith("mlxlearn-input") for t in threading.enumerate())
-
-
-def test_multiple_calls_retain_no_sources_or_worker_threads(small_parallel_blocks):
+def test_no_source_is_retained():
     references = []
     for offset in range(4):
-        X = np.arange(4099, dtype=np.float64) + offset
+        X = np.arange(LARGE, dtype=np.float64) + offset
         references.append(weakref.ref(X))
-        prepared, finite = preparation.cast_float32_checked(X)
+        prepared, finite = cast_float32_checked(X)
         assert finite is True
         np.testing.assert_array_equal(prepared, X.astype(np.float32))
         del X, prepared
     gc.collect()
     assert all(reference() is None for reference in references)
-    assert not any(t.name.startswith("mlxlearn-input") for t in threading.enumerate())
+
+
+@native
+def test_the_native_copy_rejects_what_it_cannot_read(route):
+    if route == "NumPy":
+        return
+    copy, x = ridge_host._native.copy_rows, np.ones((4, 3))
+    for source, target in ((x, np.empty((3, 4))), (x, np.empty((4, 3), np.int32)), (x.astype("i8"), np.empty((4, 3))),
+                           (np.ones((4, 3), np.float32), np.empty((4, 3))), (x, np.empty(12)),
+                           (np.ones((2, 3, 4), order="F"), np.empty((2, 3, 4))), (x[:0], np.empty((0, 3)))):
+        with pytest.raises(ValueError, match="row-major copy"):
+            copy(source, target, False)
+    for source, target in ((x[:, ::2], np.empty((4, 2))), (x, np.empty((4, 3), order="F"))):
+        with pytest.raises((ValueError, BufferError)):
+            copy(source, target, False)

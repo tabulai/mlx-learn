@@ -25,6 +25,8 @@ is left alone, because that is what :mod:`pickle` looks up.
 
 from __future__ import annotations
 
+import sys
+
 from sklearn.neighbors import KNeighborsClassifier as _StockKNeighborsClassifier
 from sklearn.neighbors import KNeighborsRegressor as _StockKNeighborsRegressor
 from sklearn.neighbors import NearestNeighbors as _StockNearestNeighbors
@@ -73,9 +75,21 @@ for _name, _original in (
     _register_sklearn_neighbor_class(_name, _original)
 
 
+#: scikit-learn modules that compare the distances of a search, or the data it holds, with
+#: float64 values of their own. A search of float32 coordinates makes their results wrong.
+_NEED_FLOAT64 = frozenset({"sklearn.feature_selection._mutual_info", "sklearn.manifold._locally_linear"})
+
+
 @_patched
 class NearestNeighbors(_NearestNeighbors, _StockNearestNeighbors):
     _mlxlearn_allow_fallback = True
+
+    def fit(self, X, y=None):
+        if sys._getframe(1).f_globals.get("__name__") in _NEED_FLOAT64:
+            self._forget_fit()
+            self._backend_event("fit", "sklearn", reason="float64-caller")
+            return self._fit_sklearn(X, y)
+        return super().fit(X, y)
 
 
 @_patched

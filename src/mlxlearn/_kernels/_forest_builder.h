@@ -28,6 +28,7 @@ using mlx_radius::RawVector;
 using mlx_radius::get_buffer;
 using mlx_radius::parallel_for;
 using mlx_radius::raise_exception;
+using mlx_radius::thread_limit;
 
 using mlx_tree::Entry;
 using mlx_tree::Index;
@@ -35,8 +36,9 @@ using mlx_tree::Node;
 using mlx_tree::bit_width_u32;
 using mlx_tree::eps;
 using mlx_tree::feature_tolerance;
-using mlx_tree::float_radix_key;
 using mlx_tree::gini;
+using mlx_tree::radix_sort;
+using mlx_tree::sort_items;
 
 // Splitter draws use sklearn's xorshift generator. Keep all 32 state bits
 // between draws and mask only the result used for a feature or threshold.
@@ -141,8 +143,7 @@ struct ForestDataset {
     std::vector<int> n_bins;          // [features]
     std::vector<double> bin_thresh;   // [features] exact threshold for FeatKind::Binary
     std::vector<float> bin_min;       // [features * 256] exact value (ExactBinned) or global min
-    std::vector<float> bin_max;       // [features * 256] global max
-    std::vector<std::uint8_t> bin_const;  // [features * 256] 1 iff bin_max - bin_min <= tol
+    std::vector<std::uint8_t> bin_const;  // [features * 256] 1 iff the bin's values span <= tol
     std::vector<std::uint8_t> very_sparse; // [features] 1 iff ExactBinned with bin 0 >= 80% of rows
     std::vector<std::uint8_t> exact_sep;   // [features] 1 iff Binary or ExactBinned with all gaps > tol
     RawVector<std::uint32_t> csc_data;     // [(row << 8) | bin] for sparse ExactBinned columns
@@ -172,7 +173,7 @@ struct ForestDataset {
 
         // Phase 1: Cache-tiled 16x16 parallel transpose + finite check in one pass over X.
         constexpr std::size_t block_rows = 512;
-        parallel_for((n + block_rows - 1) / block_rows, workers, double(total_elems) * 4.,
+        parallel_for((n + block_rows - 1) / block_rows, workers, double(total_elems),
             [&](std::size_t block) {
                 const std::size_t r0 = block * block_rows;
                 const std::size_t r1 = std::min(r0 + block_rows, n);
@@ -231,18 +232,17 @@ struct ForestDataset {
 
         qbin.resize(total_elems);
         bin_min.assign(d * 256u, 0.f);
-        bin_max.assign(d * 256u, 0.f);
         bin_const.assign(d * 256u, 1u);
 
         std::atomic<bool> any_quantile{false};
 
         // Phase 2: Parallel per-feature radix sort + exact/quantile 1-byte binning.
-        parallel_for(d, workers, double(total_elems) * 18., [&](std::size_t f_sz) {
+        parallel_for(d, workers, double(total_elems) * 12., [&](std::size_t f_sz) {
             const int f = int(f_sz);
             const float* __restrict cx = col_x(f);
             std::uint8_t* __restrict cq = qbin.data() + f_sz * n;
             float* bmin = bin_min.data() + f_sz * 256u;
-            float* bmax = bin_max.data() + f_sz * 256u;
+            float bmax[256] = {};
             std::uint8_t* bconst = bin_const.data() + f_sz * 256u;
 
             // Single fused pass over column: min/max + integer [0..255] check + frequency table!
@@ -342,7 +342,8 @@ struct ForestDataset {
                     if (v == 0.f) v = 0.f;
                     sample[i] = v;
                 }
-                std::sort(sample, sample + S);
+                float tmp[S];
+                sort_items(sample, tmp, S);
                 // Extract tolerance-separated unique values from the subsample.
                 int seg_s[S];
                 int n_seg_s = 0;
@@ -427,58 +428,9 @@ struct ForestDataset {
                 }
             }
 
-            // Sort (value, row) once using radix sort (or std::sort for small n_rows).
-            RawVector<Entry> col(n);
-            if (n_rows < 1024) {
-                for (int r = 0; r < n_rows; ++r) {
-                    float v = cx[r];
-                    if (v == 0.f) v = 0.f;
-                    col[std::size_t(r)] = {v, r};
-                }
-                std::sort(col.data(), col.data() + n_rows,
-                          [](Entry a, Entry b) { return a.value < b.value; });
-            } else {
-                RawVector<Entry> scratch(n);
-                constexpr int rbins = 1 << 11;
-                std::array<std::array<int, rbins>, 3> counts{};
-                for (int r = 0; r < n_rows; ++r) {
-                    float v = cx[r];
-                    if (v == 0.f) v = 0.f;
-                    const std::uint32_t k = float_radix_key(v);
-                    ++counts[0][k & (rbins - 1)];
-                    ++counts[1][(k >> 11) & (rbins - 1)];
-                    ++counts[2][k >> 22];
-                    scratch[std::size_t(r)] = {v, r};
-                }
-                const std::uint32_t k0 = float_radix_key(scratch[0].value);
-                unsigned active[3];
-                int n_active = 0;
-                for (unsigned pass = 0; pass < 3; ++pass) {
-                    const std::uint32_t d0 = (k0 >> (pass * 11u)) & std::uint32_t(rbins - 1);
-                    if (counts[pass][d0] != n_rows) active[n_active++] = pass;
-                }
-                Entry* in = scratch.data();
-                Entry* out = col.data();
-                for (int ai = 0; ai < n_active; ++ai) {
-                    const unsigned pass = active[ai];
-                    auto& hist = counts[pass];
-                    const int nb = (pass == 2u) ? (1 << 10) : rbins;
-                    int prefix = 0;
-                    for (int b = 0; b < nb; ++b) {
-                        const int freq = hist[b];
-                        hist[b] = prefix;
-                        prefix += freq;
-                    }
-                    const unsigned sh = pass * 11u;
-                    for (int i = 0; i < n_rows; ++i) {
-                        const Entry e = in[i];
-                        const auto digit = (float_radix_key(e.value) >> sh) & std::uint32_t(rbins - 1);
-                        out[hist[digit]++] = e;
-                    }
-                    std::swap(in, out);
-                }
-                if (in != col.data()) std::memcpy(col.data(), in, n * sizeof(Entry));
-            }
+            RawVector<Entry> col(n), scratch(n);
+            radix_sort(n_rows, col.data(), scratch.data(),
+                       [cx](int r) noexcept { return Entry{cx[r] == 0.f ? 0.f : cx[r], r}; });
 
             // Count exact distinct float32 values (up to 257 to check ExactBinned eligibility).
             int unique_starts[258];
@@ -650,146 +602,12 @@ struct ForestParams {
 };
 
 // ---------------------------------------------------------------------------
-// Fast inline sorting helpers for L1D small nodes & surviving bin refinement
-// ---------------------------------------------------------------------------
-
-template <class Item>
-inline void insertion_sort_items(Item* __restrict data, int n) noexcept {
-    if (n <= 1) return;
-    if (n == 2) {
-        if (data[0].value > data[1].value) std::swap(data[0], data[1]);
-        return;
-    }
-    if (n == 3) {
-        if (data[0].value > data[1].value) std::swap(data[0], data[1]);
-        if (data[1].value > data[2].value) std::swap(data[1], data[2]);
-        if (data[0].value > data[1].value) std::swap(data[0], data[1]);
-        return;
-    }
-    if (n == 4) {
-        if (data[0].value > data[1].value) std::swap(data[0], data[1]);
-        if (data[2].value > data[3].value) std::swap(data[2], data[3]);
-        if (data[0].value > data[2].value) std::swap(data[0], data[2]);
-        if (data[1].value > data[3].value) std::swap(data[1], data[3]);
-        if (data[1].value > data[2].value) std::swap(data[1], data[2]);
-        return;
-    }
-    for (int i = 1; i < n; ++i) {
-        const Item key = data[i];
-        int j = i - 1;
-        while (j >= 0 && data[j].value > key.value) {
-            data[j + 1] = data[j];
-            --j;
-        }
-        data[j + 1] = key;
-    }
-}
-
-template <class Item>
-inline Item* sort_items_range(Item* __restrict in, Item* __restrict tmp, int n,
-                              float lo, float hi) noexcept {
-    if (n <= 20) {
-        insertion_sort_items(in, n);
-        return in;
-    }
-    const double range = double(hi) - double(lo);
-    if (n <= 1024 && range > 0. && std::isfinite(range)) {
-        const int B = (n <= 48) ? 32 : ((n <= 160) ? 64 : 128);
-        std::uint16_t cnt[128];
-        std::memset(cnt, 0, std::size_t(B) * sizeof(std::uint16_t));
-        std::uint8_t bkt[1024];
-        const float rf = hi - lo;
-        if (rf > 1e-30f && std::isfinite(rf)) {
-            const float sf = float(B - 1) / rf;
-            const int bm1 = B - 1;
-            for (int i = 0; i < n; ++i) {
-                int b = int((in[i].value - lo) * sf);
-                b = b < 0 ? 0 : (b > bm1 ? bm1 : b);
-                bkt[i] = std::uint8_t(b);
-                ++cnt[b];
-            }
-        } else {
-            const double scale = double(B - 1) / range;
-            const double dlo = double(lo);
-            const int bm1 = B - 1;
-            for (int i = 0; i < n; ++i) {
-                int b = int((double(in[i].value) - dlo) * scale);
-                b = b < 0 ? 0 : (b > bm1 ? bm1 : b);
-                bkt[i] = std::uint8_t(b);
-                ++cnt[b];
-            }
-        }
-        std::uint16_t off[129];
-        std::uint16_t pos[128];
-        std::uint16_t acc = 0;
-        for (int b = 0; b < B; ++b) {
-            off[b] = acc;
-            pos[b] = acc;
-            acc = std::uint16_t(acc + cnt[b]);
-        }
-        off[B] = acc;
-        for (int i = 0; i < n; ++i) {
-            tmp[pos[bkt[i]]++] = in[i];
-        }
-        for (int b = 0; b < B; ++b) {
-            const int c = cnt[b];
-            if (c <= 1) continue;
-            Item* p = tmp + off[b];
-            if (c <= 24) {
-                insertion_sort_items(p, c);
-            } else {
-                std::sort(p, p + c, [](const Item& a, const Item& b) { return a.value < b.value; });
-            }
-        }
-        return tmp;
-    }
-    std::sort(in, in + n, [](const Item& a, const Item& b) { return a.value < b.value; });
-    return in;
-}
-
-template <class Item>
-inline void sort_items(Item* __restrict data, int n) noexcept {
-    if (n <= 20) {
-        insertion_sort_items(data, n);
-        return;
-    }
-    if (n <= 1024) {
-        float lo = data[0].value, hi = lo;
-        for (int i = 1; i < n; ++i) {
-            const float v = data[i].value;
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
-        Item tmp[1024];
-        Item* sorted = sort_items_range(data, tmp, n, lo, hi);
-        if (sorted != data) std::memcpy(data, sorted, std::size_t(n) * sizeof(Item));
-        return;
-    }
-    std::sort(data, data + n, [](const Item& a, const Item& b) { return a.value < b.value; });
-}
-
-// ---------------------------------------------------------------------------
 // Exact Gini helper for float64 or int64 class weight vectors
 // ---------------------------------------------------------------------------
 
 inline double gini_i64(std::int64_t sum_sq, std::int64_t w_tot) noexcept {
     const double dw = double(w_tot);
     return 1. - double(sum_sq) / (dw * dw);
-}
-
-inline double gini_f64(const double* __restrict w, int k, double w_tot) noexcept {
-    if (w_tot <= 0.) return 0.;
-    if (w_tot < 1e-145 || w_tot > 1e145) {
-        double sq = 0.;
-        for (int c = 0; c < k; ++c) {
-            const double p = w[c] / w_tot;
-            sq += p * p;
-        }
-        return 1. - sq;
-    }
-    double sq = 0.;
-    for (int c = 0; c < k; ++c) sq += w[c] * w[c];
-    return 1. - sq / (w_tot * w_tot);
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,8 +1208,6 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
     const int fine_nb = ds.n_bins[std::size_t(f)];
     const int nb = (BinShift == 0u) ? fine_nb : ((fine_nb + ((1 << BinShift) - 1)) >> BinShift);
     const std::uint8_t* bconst = ds.bin_const.data() + std::size_t(f) * 256u;
-    const float* bmin = ds.bin_min.data() + std::size_t(f) * 256u;
-    const float* bmax = ds.bin_max.data() + std::size_t(f) * 256u;
     const double dW = double(total_w);
     const double margin = 64. * eps * dW;
     const bool has_best = std::isfinite(best.score);
@@ -1400,8 +1216,8 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
     int surv_bins[256];
     int surv_bw[256];
     int n_surv = 0;
-    std::int8_t bin_to_slot[256];
-    std::memset(bin_to_slot, -1, std::size_t(nb));
+    std::int16_t bin_to_slot[256];
+    std::memset(bin_to_slot, -1, std::size_t(nb) * sizeof(bin_to_slot[0]));
 
     ws.prefix_cw.clear();
     ws.prefix_w.clear();
@@ -1455,7 +1271,7 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
                 const int slot = n_surv++;
                 surv_bins[slot] = b;
                 surv_bw[slot] = int(std::min<std::int64_t>(bw, m));
-                bin_to_slot[b] = std::int8_t(slot);
+                bin_to_slot[b] = std::int16_t(slot);
                 ws.prefix_w.push_back(lw);
                 ws.prefix_n.push_back(ln);
                 ws.prefix_cw.push_back(l0);
@@ -1544,7 +1360,7 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
                 const int slot = n_surv++;
                 surv_bins[slot] = b;
                 surv_bw[slot] = int(std::min<std::int64_t>(bw, m));
-                bin_to_slot[b] = std::int8_t(slot);
+                bin_to_slot[b] = std::int16_t(slot);
                 ws.prefix_w.push_back(lw);
                 ws.prefix_n.push_back(ln);
                 for (int c = 0; c < classes; ++c) ws.prefix_cw.push_back(lcw[c]);
@@ -1573,24 +1389,14 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
         if (int(ws.sort_buf.size()) < cap_sb) ws.sort_buf.resize(std::size_t(cap_sb));
         SortSampleInt* __restrict dst_sb = ws.sort_buf.data();
         int cnt = 0;
-        float lo = std::numeric_limits<float>::infinity();
-        float hi = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < m; ++i) {
             const std::uint32_t r = s[i].row;
-            if ((std::uint32_t(qb[r]) >> BinShift) == target) {
-                const float v = cx[r];
-                if constexpr (BinShift != 0u) {
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
-                dst_sb[cnt++] = {v, s[i].wl};
-            }
+            if ((std::uint32_t(qb[r]) >> BinShift) == target) dst_sb[cnt++] = {cx[r], s[i].wl};
         }
         if (cnt > 1) {
-            if constexpr (BinShift == 0u) { lo = bmin[sb]; hi = bmax[sb]; }
             if (int(ws.sort_tmp.size()) < cnt) ws.sort_tmp.resize(std::size_t(cnt));
-            SortSampleInt* sorted = sort_items_range(dst_sb, ws.sort_tmp.data(), cnt, lo, hi);
-            scan_sorted_int(ds.tolerance, sorted, cnt, classes, w_bits, w_mask,
+            sort_items(dst_sb, ws.sort_tmp.data(), cnt);
+            scan_sorted_int(ds.tolerance, dst_sb, cnt, classes, w_bits, w_mask,
                             m, total_w, total_cw,
                             ws.prefix_n[0], ws.prefix_w[0], ws.prefix_cw.data(),
                             min_leaf, min_weight_leaf, f, order_idx, best);
@@ -1613,7 +1419,7 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
     int* __restrict mpos = ws.multi_pos.data();
     for (int i = 0; i < m; ++i) {
         const std::uint32_t r = s[i].row;
-        const std::int8_t sl = bin_to_slot[std::uint32_t(qb[r]) >> BinShift];
+        const std::int16_t sl = bin_to_slot[std::uint32_t(qb[r]) >> BinShift];
         if (sl >= 0) {
             mbuf[mpos[sl]++] = {cx[r], s[i].wl};
         }
@@ -1624,22 +1430,9 @@ inline void refine_int_quantile_feature(const ForestDataset& ds, int f, int orde
         const int cnt = mpos[sl] - off;
         if (cnt <= 1) continue;
         SortSampleInt* ptr = ws.multi_buf.data() + off;
-        float lo, hi;
-        if constexpr (BinShift == 0u) {
-            const int sb = surv_bins[sl];
-            lo = bmin[sb];
-            hi = bmax[sb];
-        } else {
-            lo = hi = ptr[0].value;
-            for (int i = 1; i < cnt; ++i) {
-                const float v = ptr[i].value;
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
-            }
-        }
         if (int(ws.sort_tmp.size()) < cnt) ws.sort_tmp.resize(std::size_t(cnt));
-        SortSampleInt* sorted = sort_items_range(ptr, ws.sort_tmp.data(), cnt, lo, hi);
-        scan_sorted_int(ds.tolerance, sorted, cnt, classes, w_bits, w_mask,
+        sort_items(ptr, ws.sort_tmp.data(), cnt);
+        scan_sorted_int(ds.tolerance, ptr, cnt, classes, w_bits, w_mask,
                         m, total_w, total_cw,
                         ws.prefix_n[std::size_t(sl)], ws.prefix_w[std::size_t(sl)],
                         ws.prefix_cw.data() + std::size_t(sl) * std::size_t(classes),
@@ -1668,8 +1461,8 @@ inline bool eval_direct_int(const ForestDataset& ds, int f, int order_idx,
     }
     if (hi <= lo + ds.tolerance) return false;
     if (int(ws.sort_tmp.size()) < m) ws.sort_tmp.resize(std::size_t(m));
-    SortSampleInt* sorted = sort_items_range(ws.sort_buf.data(), ws.sort_tmp.data(), m, lo, hi);
-    scan_sorted_int(ds.tolerance, sorted, m, classes, w_bits, w_mask,
+    sort_items(ws.sort_buf.data(), ws.sort_tmp.data(), m);
+    scan_sorted_int(ds.tolerance, ws.sort_buf.data(), m, classes, w_bits, w_mask,
                     m, total_w, total_cw, 0, 0, nullptr,
                     min_leaf, min_weight_leaf, f, order_idx, best);
     return true;
@@ -3226,641 +3019,12 @@ inline void build_tree_int(const ForestDataset& ds, const Index* __restrict labe
 }
 
 // ---------------------------------------------------------------------------
-// Native exact float64-weight tree builder (weighted bootstrap=False, balanced_subsample)
-// ---------------------------------------------------------------------------
-
-struct WeightedSample {
-    std::uint32_t row;
-    std::uint32_t label;
-    double weight;
-};
-
-struct SortSampleF64 {
-    float value;
-    std::uint32_t label;
-    double weight;
-};
-
-struct F64BestSplit {
-    double score = -std::numeric_limits<double>::infinity();
-    int feature = -1;
-    int order_idx = INT_MAX;
-    bool by_bin = false;
-    int bin_cut = -1;
-    int bin_next = -1;
-    float v_lo = 0.f;
-    float v_hi = 0.f;
-    double threshold = 0.;
-    double left_gini = 0., right_gini = 0.;
-    double left_w = 0., right_w = 0.;
-};
-
-struct F64TreeWorkspace {
-    RawVector<WeightedSample> bank[2];
-    std::vector<int> order;
-    std::vector<int> constants;
-    std::vector<SortSampleF64> sort_buf;
-    std::vector<double> cand_hists;
-    std::vector<std::uint32_t> cand_cnts;
-    std::vector<int> cand_feats;
-    std::vector<int> cand_order_idx;
-    std::vector<int> cand_mode;
-    std::vector<double> scratch_w;
-    std::vector<std::uint32_t> scratch_cnt;
-    std::vector<double> prefix_cw;
-    std::vector<double> prefix_w;
-    std::vector<int> prefix_n;
-    std::vector<SortSampleF64> multi_buf;
-    std::vector<int> multi_off;
-    std::vector<int> multi_pos;
-
-    struct Frame {
-        int begin;
-        int size;
-        int depth;
-        int known_constants;
-        int parent;
-        bool left_child;
-        double total_w;
-        std::vector<double> cw;
-    };
-    std::vector<Frame> stack;
-
-    void prepare(int max_n, int d, int k, int max_features) {
-        if (int(bank[0].size()) < max_n) {
-            bank[0].resize(std::size_t(max_n));
-            bank[1].resize(std::size_t(max_n));
-        }
-        order.resize(std::size_t(d));
-        constants.resize(std::size_t(d));
-        const int cap_cand = std::min(d, std::max(max_features, 1));
-        const std::size_t hist_stride = 256u * std::size_t(k);
-        if (cand_hists.size() < std::size_t(cap_cand) * hist_stride)
-            cand_hists.resize(std::size_t(cap_cand) * hist_stride);
-        if (cand_cnts.size() < std::size_t(cap_cand) * 256u)
-            cand_cnts.resize(std::size_t(cap_cand) * 256u);
-        if (scratch_w.size() < hist_stride) scratch_w.resize(hist_stride);
-        if (scratch_cnt.size() < 256u) scratch_cnt.resize(256u);
-        cand_feats.clear();
-        cand_order_idx.clear();
-        cand_mode.clear();
-        stack.clear();
-    }
-};
-
-inline void scan_sorted_f64(float tolerance, const SortSampleF64* __restrict items, int count,
-                            int classes, int total_n, double total_w,
-                            const double* __restrict total_cw,
-                            int init_n, double init_w,
-                            const double* __restrict init_cw,
-                            int min_leaf, double min_weight_leaf,
-                            int feature, int order_idx,
-                            F64BestSplit& best) noexcept {
-    if (count <= 1) return;
-    double lcw_stack[32], rcw_stack[32];
-    std::vector<double> lcw_extra, rcw_extra;
-    double* __restrict lcw = lcw_stack;
-    double* __restrict rcw = rcw_stack;
-    if (classes > 32) {
-        lcw_extra.resize(std::size_t(classes));
-        rcw_extra.resize(std::size_t(classes));
-        lcw = lcw_extra.data();
-        rcw = rcw_extra.data();
-    }
-    for (int c = 0; c < classes; ++c) {
-        const double lc = init_cw ? init_cw[c] : 0.;
-        lcw[c] = lc;
-        rcw[c] = std::max(0., total_cw[c] - lc);
-    }
-    double lw = init_w;
-    int ln = init_n;
-    const int max_ln = total_n - min_leaf;
-
-    for (int i = 0; i < count - 1; ++i) {
-        const double w = items[i].weight;
-        const int c = int(items[i].label);
-        lcw[c] += w;
-        rcw[c] = std::max(0., total_cw[c] - lcw[c]);
-        ++ln;
-        lw += w;
-        if (ln < min_leaf) continue;
-        if (ln > max_ln) break;
-        const double rw = total_w - lw;
-        if (lw < min_weight_leaf || lw <= 0.) continue;
-        if (rw < min_weight_leaf || rw <= 0.) break;
-        const float v0 = items[i].value, v1 = items[i + 1].value;
-        if (v1 <= v0 + tolerance) continue;
-        const double lg = gini_f64(lcw, classes, lw);
-        const double rg = gini_f64(rcw, classes, rw);
-        const double sc = std::fma(-rw, rg, -lw * lg);
-        if (split_is_better(sc, order_idx, lw, best)) {
-            best.score = sc;
-            best.feature = feature;
-            best.order_idx = order_idx;
-            best.by_bin = false;
-            best.v_lo = v0;
-            best.v_hi = v1;
-            best.threshold = (double(v0) + double(v1)) * .5;
-            best.left_gini = lg;
-            best.right_gini = rg;
-            best.left_w = lw;
-            best.right_w = rw;
-        }
-    }
-}
-
-inline void build_tree_f64(const ForestDataset& ds, const Index* __restrict labels,
-                           const double* __restrict weights,
-                           const ForestParams& params, unsigned splitter_seed,
-                           F64TreeWorkspace& ws, BuiltTree& out) {
-    const int n = ds.rows;
-    const int d = ds.features;
-    const int k = ds.classes;
-    const bool use_bin = ds.use_binning;
-
-    int n_active = 0;
-    for (int r = 0; r < n; ++r)
-        if (weights[r] > 0.) ++n_active;
-
-    ws.prepare(std::max(1, n_active), d, k, params.max_features);
-    WeightedSample* bank0 = ws.bank[0].data();
-    double root_w = 0.;
-    std::vector<double> root_cw(std::size_t(k), 0.);
-    int pos = 0;
-    for (int r = 0; r < n; ++r) {
-        const double w = weights[r];
-        if (w > 0.) {
-            const std::uint32_t c = std::uint32_t(labels[r]);
-            bank0[pos++] = {std::uint32_t(r), c, w};
-            root_cw[c] += w;
-            root_w += w;
-        }
-    }
-
-    out.nodes.clear();
-    out.counts_i32.clear();
-    out.counts_f64.clear();
-    out.weighted_f64 = true;
-    out.depth = 0;
-
-    if (n_active == 0) {
-        out.nodes.push_back({-1, -1, -2, 0, -2., 0.});
-        out.counts_f64.assign(std::size_t(k), 0.);
-        return;
-    }
-
-    const double min_weight_leaf = params.min_weight_leaf;
-    const int min_leaf = params.min_leaf;
-    const int min_split = params.min_split;
-    const int max_depth = params.max_depth;
-    const int max_features = params.max_features;
-    const double min_decrease = params.min_decrease;
-    const int direct_limit = (k <= 4) ? 192 : 256;
-    const std::size_t hist_stride = 256u * std::size_t(k);
-
-    std::iota(ws.order.begin(), ws.order.end(), 0);
-    std::iota(ws.constants.begin(), ws.constants.end(), 0);
-    unsigned seed = splitter_seed;
-
-    ws.stack.push_back({0, n_active, 0, 0, -1, false, root_w, std::move(root_cw)});
-
-    while (!ws.stack.empty()) {
-        F64TreeWorkspace::Frame t = std::move(ws.stack.back());
-        ws.stack.pop_back();
-
-        const int node_id = int(out.nodes.size());
-        if (t.parent >= 0) {
-            (t.left_child ? out.nodes[std::size_t(t.parent)].left
-                          : out.nodes[std::size_t(t.parent)].right) = node_id;
-        }
-        if (t.depth > out.depth) out.depth = t.depth;
-        const double impurity = gini_f64(t.cw.data(), k, t.total_w);
-        out.nodes.push_back({-1, -1, -2, t.size, -2., impurity});
-        out.counts_f64.insert(out.counts_f64.end(), t.cw.begin(), t.cw.end());
-
-        if (t.depth >= max_depth || t.size < min_split || t.size / 2 < min_leaf ||
-            impurity <= eps || t.total_w < 2. * min_weight_leaf) {
-            continue;
-        }
-
-        const WeightedSample* src = ws.bank[t.depth & 1].data() + t.begin;
-        F64BestSplit best;
-        const int known = t.known_constants;
-        int f_i = d;
-        int f_j = known;
-        int n_drawn = 0;
-        int n_visited = 0;
-        int n_sampled = 0;
-
-        // Avoid quantile-bin screening when weights are extreme (near under/overflow)
-        // to preserve exact rescaling in gini_f64.
-        const bool extreme_w = (t.total_w < 1e-100 || t.total_w > 1e100);
-        const bool use_hist = use_bin && !extreme_w && (t.size >= direct_limit);
-
-        auto eval_direct = [&](int f, int oidx) -> bool {
-            const float* __restrict cx = ds.col_x(f);
-            ws.sort_buf.resize(std::size_t(t.size));
-            float lo = cx[src[0].row], hi = lo;
-            ws.sort_buf[0] = {lo, src[0].label, src[0].weight};
-            for (int i = 1; i < t.size; ++i) {
-                const float v = cx[src[i].row];
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
-                ws.sort_buf[std::size_t(i)] = {v, src[i].label, src[i].weight};
-            }
-            if (hi <= lo + ds.tolerance) return false;
-            sort_items(ws.sort_buf.data(), t.size);
-            scan_sorted_f64(ds.tolerance, ws.sort_buf.data(), t.size, k, t.size, t.total_w, t.cw.data(),
-                            0, 0., nullptr, min_leaf, min_weight_leaf, f, oidx, best);
-            return true;
-        };
-
-        ws.cand_feats.clear();
-        ws.cand_order_idx.clear();
-        ws.cand_mode.clear();
-
-        while (f_i > f_j && (n_visited < max_features || n_sampled == 0)) {
-            ++n_visited;
-            int j = n_drawn + int(forest_draw(seed) % std::uint32_t(f_i - f_j + known - n_drawn));
-            if (j < known) {
-                std::swap(ws.order[std::size_t(n_drawn++)], ws.order[std::size_t(j)]);
-                continue;
-            }
-            j += f_j - known;
-            const int f = ws.order[std::size_t(j)];
-            const FeatKind fk = ds.kind[std::size_t(f)];
-            if (fk == FeatKind::Constant) {
-                std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                continue;
-            }
-            if (!use_hist) {
-                if (!eval_direct(f, n_sampled)) {
-                    std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                    continue;
-                }
-                ++n_sampled;
-                std::swap(ws.order[std::size_t(--f_i)], ws.order[std::size_t(j)]);
-                continue;
-            }
-
-            if (fk == FeatKind::Binary) {
-                const std::uint8_t* __restrict qb = ds.col_q(f);
-                std::vector<double> rcw(std::size_t(k), 0.);
-                double rw = 0.;
-                int ones_n = 0;
-                for (int i = 0; i < t.size; ++i) {
-                    if (qb[src[i].row]) {
-                        ++ones_n;
-                        rcw[src[i].label] += src[i].weight;
-                        rw += src[i].weight;
-                    }
-                }
-                if (ones_n == 0 || ones_n == t.size) {
-                    std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                    continue;
-                }
-                const int ln = t.size - ones_n;
-                const double lw = t.total_w - rw;
-                if (ln >= min_leaf && ones_n >= min_leaf &&
-                    lw >= min_weight_leaf && rw >= min_weight_leaf && lw > 0. && rw > 0.) {
-                    std::vector<double> lcw(static_cast<std::size_t>(k));
-                    for (int c = 0; c < k; ++c) lcw[c] = std::max(0., t.cw[c] - rcw[c]);
-                    const double lg = gini_f64(lcw.data(), k, lw);
-                    const double rg = gini_f64(rcw.data(), k, rw);
-                    const double sc = std::fma(-rw, rg, -lw * lg);
-                    if (split_is_better(sc, n_sampled, lw, best)) {
-                        best.score = sc;
-                        best.feature = f;
-                        best.order_idx = n_sampled;
-                        best.by_bin = true;
-                        best.bin_cut = 0;
-                        best.bin_next = 1;
-                        best.threshold = ds.bin_thresh[std::size_t(f)];
-                        best.left_gini = lg;
-                        best.right_gini = rg;
-                        best.left_w = lw;
-                        best.right_w = rw;
-                    }
-                }
-                ++n_sampled;
-                std::swap(ws.order[std::size_t(--f_i)], ws.order[std::size_t(j)]);
-                continue;
-            }
-
-            const int nb = ds.n_bins[std::size_t(f)];
-            const int slot = int(ws.cand_feats.size());
-            double* hw;
-            std::uint32_t* hcnt;
-            if (fk == FeatKind::QuantileBinned) {
-                if (ws.cand_hists.size() < std::size_t(slot + 1) * hist_stride) {
-                    ws.cand_hists.resize(std::size_t(slot + 1) * hist_stride);
-                    ws.cand_cnts.resize(std::size_t(slot + 1) * 256u);
-                }
-                hw = ws.cand_hists.data() + std::size_t(slot) * hist_stride;
-                hcnt = ws.cand_cnts.data() + std::size_t(slot) * 256u;
-            } else {
-                hw = ws.scratch_w.data();
-                hcnt = ws.scratch_cnt.data();
-            }
-
-            std::fill_n(hw, std::size_t(nb) * std::size_t(k), 0.);
-            std::memset(hcnt, 0, std::size_t(nb) * sizeof(std::uint32_t));
-            const std::uint8_t* __restrict qb = ds.col_q(f);
-            for (int i = 0; i < t.size; ++i) {
-                const std::uint32_t b = qb[src[i].row];
-                ++hcnt[b];
-                hw[std::size_t(b) * std::size_t(k) + src[i].label] += src[i].weight;
-            }
-
-            int first_b = -1, last_b = -1;
-            for (int b = 0; b < nb; ++b) if (hcnt[b]) { first_b = b; break; }
-            for (int b = nb - 1; b >= first_b; --b) if (hcnt[b]) { last_b = b; break; }
-            const bool is_exact = (fk == FeatKind::ExactBinned);
-            const float* bmin = ds.bin_min.data() + std::size_t(f) * 256u;
-            const std::uint8_t* bconst = ds.bin_const.data() + std::size_t(f) * 256u;
-
-            if (first_b < 0 || first_b == last_b) {
-                if (first_b < 0 || is_exact || bconst[first_b]) {
-                    std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                    continue;
-                }
-                const float* __restrict cx = ds.col_x(f);
-                float lo = cx[src[0].row], hi = lo;
-                for (int i = 1; i < t.size; ++i) {
-                    const float v = cx[src[i].row];
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
-                if (hi <= lo + ds.tolerance) {
-                    std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                    continue;
-                }
-                ws.cand_feats.push_back(f);
-                ws.cand_order_idx.push_back(n_sampled);
-                ws.cand_mode.push_back(1);
-                ++n_sampled;
-                std::swap(ws.order[std::size_t(--f_i)], ws.order[std::size_t(j)]);
-                continue;
-            }
-            if (is_exact && bmin[last_b] <= bmin[first_b] + ds.tolerance) {
-                std::swap(ws.order[std::size_t(f_j++)], ws.order[std::size_t(j)]);
-                continue;
-            }
-
-            // Scan bin boundaries.
-            std::vector<double> lcw(std::size_t(k), 0.), rcw(std::size_t(k), 0.);
-            double lw = 0.;
-            int ln = int(hcnt[first_b]);
-            for (int c = 0; c < k; ++c) {
-                lcw[c] = hw[std::size_t(first_b) * std::size_t(k) + std::size_t(c)];
-                lw += lcw[c];
-            }
-            int prev_b = first_b;
-            const int max_ln = t.size - min_leaf;
-            for (int b = first_b + 1; b <= last_b; ++b) {
-                if (!hcnt[b]) continue;
-                const bool gap_ok = !is_exact || (bmin[b] > bmin[prev_b] + ds.tolerance);
-                if (gap_ok && ln >= min_leaf && ln <= max_ln) {
-                    const double rw = t.total_w - lw;
-                    if (lw >= min_weight_leaf && rw >= min_weight_leaf && lw > 0. && rw > 0.) {
-                        for (int c = 0; c < k; ++c) rcw[c] = std::max(0., t.cw[c] - lcw[c]);
-                        const double lg = gini_f64(lcw.data(), k, lw);
-                        const double rg = gini_f64(rcw.data(), k, rw);
-                        const double sc = std::fma(-rw, rg, -lw * lg);
-                        if (split_is_better(sc, n_sampled, lw, best)) {
-                            best.score = sc;
-                            best.feature = f;
-                            best.order_idx = n_sampled;
-                            best.by_bin = true;
-                            best.bin_cut = prev_b;
-                            best.bin_next = b;
-                            best.threshold = is_exact ? (double(bmin[prev_b]) + double(bmin[b])) * .5 : 0.;
-                            best.left_gini = lg;
-                            best.right_gini = rg;
-                            best.left_w = lw;
-                            best.right_w = rw;
-                        }
-                    }
-                }
-                const double* hrow = hw + std::size_t(b) * std::size_t(k);
-                for (int c = 0; c < k; ++c) {
-                    lcw[c] += hrow[c];
-                    lw += hrow[c];
-                }
-                ln += int(hcnt[b]);
-                prev_b = b;
-            }
-
-            if (fk == FeatKind::QuantileBinned) {
-                ws.cand_feats.push_back(f);
-                ws.cand_order_idx.push_back(n_sampled);
-                ws.cand_mode.push_back(0);
-            }
-            ++n_sampled;
-            std::swap(ws.order[std::size_t(--f_i)], ws.order[std::size_t(j)]);
-        }
-
-        // Stage 2 refinement for QuantileBinned float64 candidates.
-        const double margin = 128. * eps * t.total_w;
-        for (int ci = 0; ci < int(ws.cand_feats.size()); ++ci) {
-            const int f = ws.cand_feats[std::size_t(ci)];
-            const int oidx = ws.cand_order_idx[std::size_t(ci)];
-            if (ws.cand_mode[std::size_t(ci)] == 1) {
-                eval_direct(f, oidx);
-                continue;
-            }
-            const int nb = ds.n_bins[std::size_t(f)];
-            const double* hw = ws.cand_hists.data() + std::size_t(ci) * hist_stride;
-            const std::uint32_t* hcnt = ws.cand_cnts.data() + std::size_t(ci) * 256u;
-            const std::uint8_t* bconst = ds.bin_const.data() + std::size_t(f) * 256u;
-
-            std::vector<double> lcw(std::size_t(k), 0.), rcw(std::size_t(k), 0.);
-            double lw = 0.;
-            int ln = 0;
-            int surv_bins[256];
-            int n_surv = 0;
-            std::int8_t bin_to_slot[256];
-            std::memset(bin_to_slot, -1, std::size_t(nb));
-            ws.prefix_cw.clear();
-            ws.prefix_w.clear();
-            ws.prefix_n.clear();
-
-            for (int b = 0; b < nb; ++b) {
-                const int bc = int(hcnt[b]);
-                if (!bc) continue;
-                const double* hrow = hw + std::size_t(b) * std::size_t(k);
-                double bw = 0.;
-                int nz = 0;
-                for (int c = 0; c < k; ++c) {
-                    bw += hrow[c];
-                    nz += int(hrow[c] > 0.);
-                }
-                const double rw_after = std::max(0., t.total_w - lw - bw);
-                const int rn_after = t.size - ln - bc;
-                bool can_beat = !bconst[b] && bc >= 2 &&
-                                ln + bc - 1 >= min_leaf && rn_after + bc - 1 >= min_leaf &&
-                                lw + bw >= min_weight_leaf && rw_after + bw >= min_weight_leaf;
-                if (can_beat && nz <= 1 && ln >= min_leaf && rn_after >= min_leaf &&
-                    lw >= min_weight_leaf && rw_after >= min_weight_leaf) {
-                    can_beat = false;
-                }
-                if (can_beat && std::isfinite(best.score)) {
-                    double ub;
-                    if (k == 2) {
-                        const double r0 = std::max(0., t.cw[0] - lcw[0] - hrow[0]);
-                        const double r1 = std::max(0., t.cw[1] - lcw[1] - hrow[1]);
-                        ub = bin_upper_bound_binary(lcw[0], lcw[1], r0, r1, hrow[0], hrow[1], t.total_w);
-                    } else {
-                        double lsq = 0., rsq = 0.;
-                        for (int c = 0; c < k; ++c) {
-                            rcw[c] = std::max(0., t.cw[c] - lcw[c] - hrow[c]);
-                            lsq += lcw[c] * lcw[c];
-                            rsq += rcw[c] * rcw[c];
-                        }
-                        const double pL = lw > 0. ? lsq / lw : 0.;
-                        const double pR = rw_after > 0. ? rsq / rw_after : 0.;
-                        ub = bin_upper_bound_multi(lcw.data(), rcw.data(), hrow, k,
-                                                   lw, rw_after, bw, pL, pR, t.total_w);
-                    }
-                    if (ub + margin < best.score) can_beat = false;
-                }
-                if (can_beat) {
-                    const int sl = n_surv++;
-                    surv_bins[sl] = b;
-                    bin_to_slot[b] = std::int8_t(sl);
-                    ws.prefix_w.push_back(lw);
-                    ws.prefix_n.push_back(ln);
-                    for (int c = 0; c < k; ++c) ws.prefix_cw.push_back(lcw[c]);
-                }
-                for (int c = 0; c < k; ++c) lcw[c] += hrow[c];
-                lw += bw;
-                ln += bc;
-            }
-
-            if (n_surv == 0) continue;
-            const std::uint8_t* __restrict qb = ds.col_q(f);
-            const float* __restrict cx = ds.col_x(f);
-            ws.multi_off.assign(std::size_t(n_surv + 1), 0);
-            int tot = 0;
-            for (int sl = 0; sl < n_surv; ++sl) {
-                ws.multi_off[std::size_t(sl)] = tot;
-                tot += int(hcnt[surv_bins[sl]]);
-            }
-            ws.multi_off[std::size_t(n_surv)] = tot;
-            ws.multi_buf.resize(std::size_t(tot));
-            ws.multi_pos.assign(ws.multi_off.begin(), ws.multi_off.begin() + n_surv);
-            for (int i = 0; i < t.size; ++i) {
-                const std::uint32_t r = src[i].row;
-                const std::int8_t sl = bin_to_slot[qb[r]];
-                if (sl >= 0) {
-                    ws.multi_buf[std::size_t(ws.multi_pos[std::size_t(sl)]++)] =
-                        {cx[r], src[i].label, src[i].weight};
-                }
-            }
-            for (int sl = 0; sl < n_surv; ++sl) {
-                const int off = ws.multi_off[std::size_t(sl)];
-                const int cnt = ws.multi_off[std::size_t(sl + 1)] - off;
-                if (cnt <= 1) continue;
-                SortSampleF64* ptr = ws.multi_buf.data() + off;
-                sort_items(ptr, cnt);
-                scan_sorted_f64(ds.tolerance, ptr, cnt, k, t.size, t.total_w, t.cw.data(),
-                                ws.prefix_n[std::size_t(sl)], ws.prefix_w[std::size_t(sl)],
-                                ws.prefix_cw.data() + std::size_t(sl) * std::size_t(k),
-                                min_leaf, min_weight_leaf, f, oidx, best);
-            }
-        }
-
-        std::copy_n(ws.constants.begin(), known, ws.order.begin());
-        std::copy(ws.order.begin() + known, ws.order.begin() + f_j, ws.constants.begin() + known);
-        const int new_known = f_j;
-
-        if (best.feature < 0) continue;
-        const double gain = (t.total_w / root_w) * std::fma(
-            -best.left_w / t.total_w, best.left_gini,
-            std::fma(-best.right_w / t.total_w, best.right_gini, impurity));
-        if (gain + eps < min_decrease) continue;
-
-        int left_n = 0;
-        if (best.by_bin) {
-            const std::uint8_t* __restrict qb = ds.col_q(best.feature);
-            const std::uint8_t cut = std::uint8_t(best.bin_cut);
-            for (int i = 0; i < t.size; ++i) left_n += int(qb[src[i].row] <= cut);
-        } else {
-            const float* __restrict cx = ds.col_x(best.feature);
-            const float vlo = best.v_lo;
-            for (int i = 0; i < t.size; ++i) left_n += int(cx[src[i].row] <= vlo);
-        }
-        const int right_n = t.size - left_n;
-
-        WeightedSample* dst = ws.bank[(t.depth + 1) & 1].data() + t.begin;
-        WeightedSample* out_l = dst;
-        WeightedSample* out_r = dst + left_n;
-        int lp = 0, rp = 0;
-        double threshold = best.threshold;
-        if (best.by_bin) {
-            const std::uint8_t* __restrict qb = ds.col_q(best.feature);
-            const std::uint8_t cut = std::uint8_t(best.bin_cut);
-            const bool need_thr = (ds.kind[std::size_t(best.feature)] == FeatKind::QuantileBinned);
-            const std::uint8_t next_b = std::uint8_t(best.bin_next);
-            const float* __restrict cx = need_thr ? ds.col_x(best.feature) : nullptr;
-            float max_l = -std::numeric_limits<float>::infinity();
-            float min_r = std::numeric_limits<float>::infinity();
-            for (int i = 0; i < t.size; ++i) {
-                const WeightedSample s = src[i];
-                const std::uint8_t b = qb[s.row];
-                if (b <= cut) {
-                    out_l[lp++] = s;
-                    if (need_thr && b == cut) {
-                        const float v = cx[s.row];
-                        if (v > max_l) max_l = v;
-                    }
-                } else {
-                    out_r[rp++] = s;
-                    if (need_thr && b == next_b) {
-                        const float v = cx[s.row];
-                        if (v < min_r) min_r = v;
-                    }
-                }
-            }
-            if (need_thr) threshold = (double(max_l) + double(min_r)) * .5;
-        } else {
-            const float* __restrict cx = ds.col_x(best.feature);
-            const float vlo = best.v_lo;
-            for (int i = 0; i < t.size; ++i) {
-                const WeightedSample s = src[i];
-                if (cx[s.row] <= vlo) out_l[lp++] = s;
-                else out_r[rp++] = s;
-            }
-        }
-
-        out.nodes[std::size_t(node_id)].feature = best.feature;
-        out.nodes[std::size_t(node_id)].threshold = threshold;
-
-        std::vector<double> lcw(std::size_t(k), 0.), rcw(std::size_t(k), 0.);
-        double lw_sum = 0., rw_sum = 0.;
-        for (int i = 0; i < left_n; ++i) {
-            lcw[out_l[i].label] += out_l[i].weight;
-            lw_sum += out_l[i].weight;
-        }
-        for (int i = 0; i < right_n; ++i) {
-            rcw[out_r[i].label] += out_r[i].weight;
-            rw_sum += out_r[i].weight;
-        }
-
-        ws.stack.push_back({t.begin + left_n, right_n, t.depth + 1, new_known,
-                            node_id, false, rw_sum, std::move(rcw)});
-        ws.stack.push_back({t.begin, left_n, t.depth + 1, new_known,
-                            node_id, true, lw_sum, std::move(lcw)});
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Bootstrap generation matching sklearn's _generate_sample_indices exactly
 // ---------------------------------------------------------------------------
 
-// Share the same normalization order between fit, estimators_samples_ and
-// OOB scoring. Accumulating w / sum(w) before normalizing the final CDF
-// matches NumPy's RandomState.choice, including rounding at bin edges.
+// Shared by fit, estimators_samples_ and OOB scoring. For a weighted draw the caller
+// passes scikit-learn's probabilities w / np.sum(w). Accumulating them before normalizing
+// the final CDF matches NumPy's RandomState.choice, including rounding at bin edges.
 struct SampleWeights {
     double constant = 1.;
     bool uniform = true;
@@ -3882,7 +3046,7 @@ struct SampleWeights {
         cdf.resize(n);
         double acc = 0.;
         for (std::size_t i = 0; i < n; ++i) {
-            acc += sw[i] / total;
+            acc += sw[i];
             cdf[i] = acc;
         }
         for (double& c : cdf) c /= acc;

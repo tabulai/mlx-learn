@@ -10,15 +10,30 @@ from __future__ import annotations
 
 import pickle
 import threading
+import warnings
 
 import numpy as np
 import pytest
 from sklearn.base import clone
 from sklearn.datasets import make_classification
 
+import mlxlearn
 from mlxlearn._common.config import tuning_context
+from mlxlearn.cluster import EMeans, KMeans, OMeans
 from mlxlearn.decomposition import PCA
-from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
+from mlxlearn.ensemble import (
+    ExtraTreesClassifier,
+    ExtraTreesRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
+from mlxlearn.linear_model import (
+    ElasticNet,
+    Lasso,
+    LinearRegression,
+    LogisticRegression,
+    Ridge,
+)
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
     KNeighborsRegressor,
@@ -26,7 +41,9 @@ from mlxlearn.neighbors import (
     RadiusNeighborsClassifier,
     RadiusNeighborsRegressor,
 )
+from mlxlearn.patching import _estimators
 from mlxlearn.svm import SVC
+from mlxlearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 SUPERVISED = [
     (KNeighborsClassifier, {"n_neighbors": 5}),
@@ -35,13 +52,36 @@ SUPERVISED = [
     (RadiusNeighborsRegressor, {"radius": 50.0}),
     (LinearRegression, {}),
     (Ridge, {}),
+    (Lasso, {"alpha": 0.01}),
+    (ElasticNet, {"alpha": 0.01}),
     (LogisticRegression, {}),
     (SVC, {}),
+    (DecisionTreeClassifier, {"random_state": 0}),
+    (DecisionTreeRegressor, {"random_state": 0}),
+    (RandomForestClassifier, {"n_estimators": 5, "random_state": 0}),
+    (RandomForestRegressor, {"n_estimators": 5, "random_state": 0}),
+    (ExtraTreesClassifier, {"n_estimators": 5, "random_state": 0}),
+    (ExtraTreesRegressor, {"n_estimators": 5, "random_state": 0}),
 ]
-ALL = SUPERVISED + [
+DISPATCHED = SUPERVISED + [
     (NearestNeighbors, {"n_neighbors": 5, "radius": 50.0}),
     (PCA, {"n_components": 6}),
 ]
+# Clustering always runs on Metal, so it has no dispatch decision to record.
+ALL = DISPATCHED + [
+    (KMeans, {"n_clusters": 8, "n_init": 1, "random_state": 0}),
+    (EMeans, {"n_clusters": 8, "random_state": 0}),
+    (OMeans, {"n_clusters": 8, "random_state": 0}),
+]
+
+
+def test_every_public_estimator_is_covered():
+    public = {
+        name
+        for module in ("cluster", "decomposition", "ensemble", "linear_model", "neighbors", "svm", "tree")
+        for name in getattr(mlxlearn, module).__all__
+    }
+    assert {cls.__name__ for cls, _ in ALL} == public
 
 
 @pytest.fixture(scope="module")
@@ -132,11 +172,7 @@ def test_fit_is_a_pure_function_of_its_arguments(cls, kwargs, data):
 
 @pytest.mark.parametrize("cls, kwargs", ALL, ids=lambda v: getattr(v, "__name__", ""))
 def test_concurrent_fits_match_sequential_fits(cls, kwargs):
-    """Threads must not contend through a process-global device setting.
-
-    ``use_device`` scopes with ``mx.stream`` rather than mutating MLX's default
-    device, so two threads fitting at once cannot disturb each other.
-    """
+    """Threads must not disturb each other through MLX's process-wide default device."""
     def build(seed):
         return make_classification(
             n_samples=1500, n_features=8, n_informative=5, n_redundant=1, random_state=seed
@@ -167,6 +203,44 @@ def test_concurrent_fits_match_sequential_fits(cls, kwargs):
     assert not errors, errors
     for seed in seeds:
         np.testing.assert_array_equal(observed[seed], expected[seed])
+
+
+@pytest.mark.parametrize("backend", ["", "cpu", "mlx"])
+@pytest.mark.parametrize("layer", ["direct", "patched"])
+@pytest.mark.parametrize("cls, kwargs", DISPATCHED, ids=lambda v: getattr(v, "__name__", ""))
+def test_calls_are_recorded_under_the_estimators_own_name(cls, kwargs, layer, backend, data):
+    """Estimators that fit through another class must not leak that class's name."""
+    if layer == "patched":
+        cls = getattr(_estimators, cls.__name__, None)
+        if cls is None:
+            pytest.skip("not patched")
+    X, y = data
+    mlxlearn.clear_backend_diagnostics()
+    model = _fit(cls, kwargs, X, y, backend)
+    fit_events = mlxlearn.get_backend_diagnostics()
+    assert {(event.estimator, event.operation) for event in fit_events} == {(cls.__name__, "fit")}
+    assert fit_events[-1].backend == model.execution_backend_
+    if not backend:  # an automatic choice is recorded when it is final
+        assert {event.backend for event in fit_events} == {model.execution_backend_}
+
+    mlxlearn.clear_backend_diagnostics()
+    _output(model, X[:200])
+    assert {event.estimator for event in mlxlearn.get_backend_diagnostics()} == {cls.__name__}
+
+
+@pytest.mark.parametrize("backend", ["", "cpu", "mlx"])
+@pytest.mark.parametrize("cls, kwargs", ALL, ids=lambda v: getattr(v, "__name__", ""))
+def test_finite_data_cause_no_floating_point_warnings(cls, kwargs, backend):
+    """NumPy before 2.3.2 reports errors that Accelerate left behind for finite products."""
+    rng = np.random.default_rng(0)
+    for shape in ((900, 1), (300, 300), (3000, 40), (20_000, 7)):
+        X = rng.normal(size=shape)
+        y = (X[:, 0] + rng.normal(size=len(X)) > 0).astype(int)
+        if cls is PCA:
+            kwargs = {"n_components": min(6, shape[1])}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            _output(_fit(cls, kwargs, X, y, backend), X[:2000])
 
 
 @pytest.mark.parametrize("cls, kwargs", ALL, ids=lambda v: getattr(v, "__name__", ""))

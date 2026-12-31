@@ -10,7 +10,8 @@ from sklearn.svm import SVC as SkSVC
 
 from mlxlearn._common.config import tuning_context
 from mlxlearn._kernels import svc_cpu
-from mlxlearn._kernels.kernels import KernelSpec, kernel_combine, kernel_diagonal
+from mlxlearn._kernels.kernels import KernelSpec, kernel_diagonal
+from mlxlearn._kernels.svc_predict import PreparedKernel
 from mlxlearn._solvers import native_smo
 from mlxlearn.svm import SVC
 from mlxlearn.svm import _classes as estimator
@@ -139,7 +140,7 @@ def test_zero_support_bias_and_multiclass_boundary_rules(
 
 @pytest.mark.parametrize("backend", ["cpu", "mlx"])
 @pytest.mark.parametrize("kernel", ["linear", "rbf", "poly", "sigmoid"])
-def test_kernel_combine_is_independent_of_query_block_size(backend, kernel):
+def test_decisions_are_independent_of_query_block_size(backend, kernel):
     _require_backend(backend)
     rng = np.random.default_rng(724)
     # Dyadic coordinates make the small dot products and centering exact, so
@@ -149,17 +150,17 @@ def test_kernel_combine_is_independent_of_query_block_size(backend, kernel):
     weights = rng.normal(size=(23, 6))
     bias = rng.normal(size=6)
     spec = KernelSpec(kernel, gamma=0.125, coef0=-0.25, degree=3)
-    kwargs = {"backend": backend, "center": np.full(7, 0.5, np.float32), "bias": bias}
-    expected = kernel_combine(spec, a, b, weights, block_rows=len(a), **kwargs)
+
+    def decide(rows):
+        if backend == "mlx":
+            prepared = PreparedKernel(b, spec, center=np.full(7, 0.5, np.float32))
+            return prepared.combine(a, weights, bias, block_rows=rows)
+        return np.vstack([svc_cpu.decision(a[start:start + rows], b, weights, bias, spec)
+                          for start in range(0, len(a), rows)])
+
+    expected = decide(len(a))
     for rows in (1, 4):
-        actual = kernel_combine(spec, a, b, weights, block_rows=rows, **kwargs)
-        if backend == "cpu" and kernel == "sigmoid":
-            # MLX CPU tanh chooses scalar/vector approximations by tile shape.
-            # Bound two float32 ulps per entry propagated through the weights.
-            atol = 2 * np.finfo(np.float32).eps * np.abs(weights).sum(axis=0).max()
-        else:
-            atol = 2e-14
-        np.testing.assert_allclose(actual, expected, atol=atol, rtol=2e-14)
+        np.testing.assert_allclose(decide(rows), expected, atol=2e-14, rtol=2e-14)
 
 
 @pytest.mark.parametrize("kernel", ["linear", "poly", "sigmoid"])

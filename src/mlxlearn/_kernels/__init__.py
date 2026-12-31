@@ -6,6 +6,13 @@ arrays and typed plain-data objects.
 
 from __future__ import annotations
 
-from .distance import NeighborIndex, build_index, resolve_blocks
-
 __all__ = ["NeighborIndex", "build_index", "resolve_blocks"]
+
+
+def __getattr__(name):
+    # Loading any other kernel module must not load the neighbor search.
+    if name in __all__:
+        from . import distance
+
+        return getattr(distance, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

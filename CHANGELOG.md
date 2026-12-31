@@ -40,6 +40,125 @@ All notable changes to this project are documented here. The format follows
   list and replaces `twin_route`; `reroute_stats` walks it for `OMeans`.
   Sorting the closing rows of `OMeans` out takes 37–45 bytes of GPU memory
   per row for a moment, where it took 50–59.
+- `Lasso` and `ElasticNet` take about 40% of the time on average over 440
+  synthetic problems, and 15% to 23% on 300 with more columns than rows. They
+  solve for a small set of columns first and stop as soon as the duality gap of
+  the stored coefficients meets `tol`, which is checked in float64. Where a
+  strong ridge penalty keeps more columns than there are rows, `ElasticNet`
+  solves the dual problem, which has one unknown per row. `n_iter_` counts
+  passes over the sets and steps on the dual. Far fewer fits run to `max_iter`
+  and warn, above all those where only rounding hid that they had converged, as
+  with small penalties on float32 data or a time stamp among the features. On
+  9,000 difficult random problems the fits prove convergence for 99% of the
+  float32 and 94% of the float64 ones, against 60% and 73% before and similar
+  shares with scikit-learn. Of 48 larger problems with correlated columns, 46
+  take 10% to 99% of the time and two take longer, up to 1.7×: those with 4,422
+  rows, 4,255 strongly correlated columns and a small penalty.
+- `SVC` solves small and medium problems on the CPU several times as fast, and
+  problems that needed millions of pair updates far faster still: the block
+  solver takes Newton steps on the free variables, and independent class pairs
+  are solved on several threads. Digits (1,797 × 64, ten classes) take less than
+  3 ms instead of 18 ms. On the CPU, kernel entries are the float64 values
+  rounded once, as in LIBSVM.
+- `SVC` predictions on the CPU take about half the time, and a fifth for some
+  large queries. In our survey of models with 64 or more features, about 3% of
+  the sigmoid ones and one polynomial one in 700 take over 10% longer, up to
+  1.7×, because float32 may miss the documented accuracy there and 0.1.12 used
+  it regardless. Small queries of models trained on the GPU are answered on the
+  CPU as well, which is 2× to 3× as fast for single rows.
+- `KMeans` fits 1.2× to 6.5× as fast as 0.1.12 in our benchmarks (150 to
+  1,000,000 rows, 2 to 784 columns), with equal inertia. Low-dimensional data
+  use a direct distance kernel, k-means++ settles nearly all candidate pairs on
+  the GPU, and the Lloyd loop waits for the GPU less often. `EMeans` and
+  `OMeans` shuffle rows in native code while the GPU trains, take the same
+  distance kernel and need fewer GPU operations per step, for up to 2.5×.
+  `transform` of all three computes distances in one kernel, for `KMeans` up to
+  25× as fast (100,000 × 128 rows, 1,000 clusters).
+- Trees and forests answer queries on the CPU with a new engine. Sixteen rows
+  go down each tree together, without a branch to predict, and small batches wake
+  fewer threads. 100 trees fitted on 3,000 × 20 rows answer one row in 7 µs
+  instead of 16 µs and 100 rows in 44 µs instead of 330 µs, with the same bits.
+  Plans of forests with many classes need less memory. With `device="auto"`,
+  classification forests with very long paths (40 or more splits on average)
+  stay on the CPU for up to 8,000 rows plus 32 for each level of their deepest
+  tree.
+- Pruning, `decision_path` and `feature_importances_` of trees and forests run
+  in native code and return scikit-learn's values bit for bit. On an M4 Max,
+  `RandomForestRegressor` with `ccp_alpha` fits 3,000 × 20 rows with 100 trees
+  in 16 ms instead of 2.3 s, and its `decision_path` of 500 rows takes 0.9 ms
+  instead of 58 ms. Both were slower than scikit-learn before.
+- `DecisionTreeClassifier` trains on uneven sample weights and class weights
+  with the forest builder. The trees now equal scikit-learn's there too, and
+  fits on small tables take 10% to 40% of the time.
+- Trees and forests on small and medium data use only as many threads as the
+  work of each step pays for. Threads that woke for a few microseconds of work
+  held up the next step. Forests of ten trees on 60 to 12,000 rows fit in 75%
+  to 100% of the time. `RandomForestClassifier` on a million continuous rows
+  takes 35% to 85%, although 0.1.12 skipped a part of the work (see below).
+- Regression forests use their fastest searches on more data. `ExtraTreesRegressor`
+  had them only for up to 64 features, a number of features divisible by four
+  and at least half of the features per split, and a column with a negative zero
+  turned them off. It now takes a third to a half of the time on 65 to 256
+  features or with negative zeros, and 4% to 14% less at other widths.
+  `RandomForestRegressor` keeps presorted columns for up to six features per
+  drawn one, within the same memory limit, and takes 30% to 75% of the time when
+  it draws a third of the features. With `exact_parity=False`,
+  `ExtraTreesRegressor` on more than 256 features is 8× to 13× as fast and draws
+  other trees for a `random_state` than before.
+- Single regression trees no longer restart when a subtree that was built ahead
+  turns out wrong. Most trees with a depth of 8 to 12 on 20,000 or 100,000 × 10
+  rows take about 40% less time, fully grown ones 8% to 18% less. A few
+  depth-limited ones with 64 to 255 rows per possible leaf take up to 1.4× as
+  long.
+- Metal predictions of `RandomForestClassifier` and `ExtraTreesClassifier` with
+  up to 16 classes choose labels on the GPU where the probability sums are
+  exact, as with fully grown trees: 1.3× to 3.6× as fast with 100 such trees on
+  10,000 to 500,000 rows.
+- `Ridge` keeps its fast Cholesky route when columns have different units: 24×
+  as fast on 20,000 × 30 rows of float64 data and 65× on 100,000 × 100 (11×
+  and 32× for float32). Fits on the CPU with a few hundred or more rows and
+  columns take 10% to 50% less time, large column-ordered tables 33% to 80%
+  less, and many tables of counts or one-hot columns 44% to 81% less. `solver_`
+  reports `"cholesky"` for every direct factorization, as scikit-learn does;
+  `ridge_method_` keeps the exact name.
+- pandas DataFrames and other column-major input are converted by several
+  threads. NumPy's own conversion took longer than many fits.
+- Metal kernels are no longer compiled again for each new number of rows,
+  number of clusters or value of `C`. The first `LogisticRegression` fit on the
+  GPU with a new number of rows took about 0.4 s longer than the next one, and
+  now takes 3 ms longer. A new number of columns still compiles its kernels once
+  (0.2 to 0.4 s). `PCA`, the clustering estimators and the neighbor searches had
+  similar delays.
+- Patched `LogisticRegression`, `SVC`, `PCA`, `Lasso` and `ElasticNet` hand
+  small fits to scikit-learn without converting or validating the data first.
+  On 150 × 4 data, `SVC` and `LogisticRegression` add about 20 µs to
+  scikit-learn's fit, where they added 200 to 300 µs and 110 µs.
+- Predictions of the linear models and `PCA.transform` skip the validation that
+  a plain finite array does not need, and large inputs are checked through the
+  much smaller result. Small predictions of the linear models run up to 6× as
+  fast as scikit-learn's, those on 60,000 to 1,000,000 rows up to 3.6×, and
+  small `PCA.transform` calls about 2×.
+- `PCA` transforms and scores on the CPU up to larger inputs. The GPU round
+  trip cost up to four times as much there. Projecting a wide table onto two
+  components on the CPU takes a third to nine tenths of the time.
+- k-neighbor estimators validate a finite array once instead of twice: fits on
+  60 to 3,000 rows and 20 columns take a quarter to two thirds of the time.
+- Radius estimators fit 1.2× to 10× as fast, and queries on low-dimensional
+  data are 1.1× to 1.5× as fast. One-row `KNeighborsClassifier` predictions on
+  the CPU take about half the time.
+- With `device="cpu"`, the k-neighbor estimators search with the certified host
+  index that `device="auto"` uses for small data. It is 4× to 15× as fast as
+  the MLX search it replaces.
+- Labels are encoded without sorting them, which took most of a large fit on
+  string labels.
+- `LogisticRegression` and `SVC` record one diagnostic event per fit, which
+  names the backend that ran. `SVC` adds a second one when float32 is too
+  coarse on the GPU and the CPU takes over.
+- Importing trees, forests, linear models, `SVC` or `PCA` no longer loads the
+  neighbor search.
+- A native module built from another version of the package is ignored with a
+  warning that asks for a new build. An installation from source could silently
+  keep an old one.
 
 ### Fixed
 
@@ -56,6 +175,91 @@ All notable changes to this project are documented here. The format follows
   buffer through DLPack as 0.32.5, by unchanged code, and the whole suite
   passes on it on an M4 Max. A test now checks that export on every admitted
   release. Later series keep the MLX solver until they have been checked.
+- **Wrong trees and crashes on common data.** `RandomForestClassifier` ignored
+  some candidate cuts in large nodes of continuous data (0.1.11 and 0.1.12;
+  mostly above 100,000 rows). In 0.1.12, `RandomForestRegressor` and
+  `DecisionTreeRegressor` wrote outside their histograms on integer-coded
+  tables whose columns differ in their number of levels, which gave wrong
+  trees, exceptions or crashes, and read outside a buffer on sparse data, which
+  crashed fits with more than 262,144 rows in a node. `ExtraTreesRegressor`
+  chose wrong splits with more than eight integer outputs, and misread a full
+  256-level column beside one with missing values. Shallow regression fits on
+  timestamps or ids could raise `RuntimeError`.
+- **Wrong scores after `patch_sklearn()`.** `mutual_info_classif` and
+  `mutual_info_regression` searched neighbors in float32 and returned other
+  scores, and `LocallyLinearEmbedding` raised `TypeError`. Both functions of
+  scikit-learn now get float64 neighbors.
+- **Concurrent first queries** on one fitted or restored k-neighbor model could
+  return wrong neighbors or raise an error. The first query now publishes its
+  preparation only after it is complete.
+- Tree and forest parity: single trees built by several workers, tied columns
+  whose sort reaches scikit-learn's depth limit, four or more outputs with
+  float32 weights, very uneven integer weights, weighted bootstrap samples of
+  large data with scikit-learn 1.9, and `min_weight_fraction_leaf` now follow
+  scikit-learn exactly. With scikit-learn 1.7, `DecisionTreeClassifier` splits
+  columns with small differences as 1.7 does. Forests trained on Metal no
+  longer depend on thread order when many cuts tie. Pruning a tree trained with
+  `exact_parity=False` keeps it valid.
+- Forests notice when `estimators_` is replaced, extended or shortened after a
+  prediction, and when one of its trees is fitted again. Trees notice a new
+  `tree_`. Both went on answering from the old trees. Out-of-bag scores of the
+  first trees of a forest failed and left the forest itself with wrong
+  predictions. A `classes_` assigned after the fit decodes the predictions, as
+  in scikit-learn. Subclasses of `DecisionTreeRegressor` whose constructor has
+  other parameters than the tree's can be fitted.
+- k-neighbor estimators: `weights="distance"` and reported distances are right
+  for very small and very large coordinates on the GPU; patched estimators hand
+  sparse queries and queries beyond the float32 range to scikit-learn instead
+  of rejecting them; patched `KNeighborsRegressor` keeps the shape and type of
+  its targets; votes of many queries with many classes and more than 64
+  neighbors no longer exceed Metal's size limit; pickles hold the training
+  matrix once.
+- Radius estimators sort rows under an unlimited radius, return graphs with
+  32-bit indices that other estimators accept, and release their memory when
+  they are deleted.
+- **`Lasso` and `ElasticNet` returned coefficients around 1e12** on collinear
+  columns such as one-hot codes with an intercept. They now reach
+  scikit-learn's objective.
+- `Ridge`, `Lasso` and `ElasticNet` accept targets and weights that are not
+  aligned in memory, such as a `numpy.memmap` with an odd offset.
+- `LogisticRegression` accepts sample weights of any scale and, with a loose
+  `tol`, reports convergence on data with large offsets only if the exact
+  gradient confirms it. On MLX 0.29.0 to 0.29.2 it no longer returns wrong
+  weighted multiclass fits. Patched `LogisticRegression` and `SVC` leave negative
+  weights to scikit-learn.
+- `SVC`: linear fits reach the optimum of the given data where columns have
+  very different units or `C` is large, and scikit-learn gives up; a column
+  with an offset, such as a year, no longer spoils them. RBF kernels are right
+  next to an unscaled column and for data in very small units (`gamma="scale"`
+  silently became 1). The sigmoid kernel is right for large arguments on the
+  GPU. `C=numpy.inf` is accepted for classes that can be separated. Decision
+  values no longer suffer from float32 rounding when dual coefficients are
+  large or a few rows are much longer than the rest, which could change
+  predicted classes, above all with polynomial kernels and a large `C`. The
+  patched class hands a callable kernel the samples as they were given, so
+  kernels on texts or lists of different lengths work.
+- **`PCA` could corrupt memory or crash** for some shapes with 200 or more
+  components, inside Apple's QR routine, which it now avoids. On the GPU, an
+  unusual first row no longer spoils `noise_variance_` and
+  `explained_variance_ratio_` of randomized fits; `transform` uses edited
+  `components_` and `mean_`; `set_output` works.
+- Clustering fits repeat exactly for a `random_state`: sums are accumulated in
+  integers instead of in thread order, which also moved centers away from the
+  mean of large or offset clusters. The estimators support `set_output` and
+  `get_feature_names_out`.
+- Patched estimators accept pandas tables whose columns are all sparse, and
+  boolean or mixed columns as scikit-learn does.
+- **Threads and processes.** Estimators that use different devices in different
+  threads no longer switch MLX's default device under each other. MLX releases
+  before 0.32 no longer abort when several threads fit or predict. A forked
+  child of a process that used MLX or threaded BLAS now works on the CPU or
+  raises an error that recommends the `spawn` start method; it used to crash.
+  [Support matrix](docs/support_matrix.md#threads-and-processes)
+- **Interrupts.** Ctrl-C during GPU work could leave MLX's default device
+  switched or block later calls. Interrupting an `EMeans` or `OMeans` fit, or
+  ending the program right after one, no longer kills Python 3.13 and older.
+- NumPy 2.2 reported division by zero and overflow in finite matrix products,
+  and fits failed where warnings are errors.
 
 ## [0.1.12] — 2026-12-17
 

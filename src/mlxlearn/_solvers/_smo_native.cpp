@@ -1,77 +1,14 @@
 // Exact C-SVC decomposition optimizer. Float64 state, float32 row cache.
 // Uses the buffer protocol only; NumPy remains an API container, not a solver.
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "_smo_common.h"
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
 #include <cstring>
-#include <limits>
 #include <list>
-#include <new>
-#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
 namespace {
-constexpr double infinity = std::numeric_limits<double>::infinity();
-
-struct Buffer {
-    Py_buffer view{};
-    bool acquired = false;
-    ~Buffer() { if (acquired) PyBuffer_Release(&view); }
-};
-
-bool get_buffer(PyObject* object, Buffer& buffer, bool writable,
-                const char* name, char format, int dimensions) {
-    int flags = PyBUF_FORMAT | PyBUF_C_CONTIGUOUS;
-    if (writable) flags |= PyBUF_WRITABLE;
-    if (PyObject_GetBuffer(object, &buffer.view, flags) < 0) return false;
-    buffer.acquired = true;
-    const auto& v = buffer.view;
-    const Py_ssize_t itemsize = format == 'd' ? sizeof(double) : sizeof(float);
-    if (!v.format || v.format[0] != format || v.format[1] != '\0' ||
-        v.itemsize != itemsize || v.ndim != dimensions || !v.shape || v.len < 0 ||
-        !PyBuffer_IsContiguous(&v, 'C') ||
-        (reinterpret_cast<std::uintptr_t>(v.buf) % itemsize) != 0) {
-        PyErr_Format(PyExc_ValueError, "%s must be an aligned C-contiguous native float%d %s",
-                     name, int(itemsize * 8), dimensions == 1 ? "vector" : "matrix");
-        return false;
-    }
-    Py_ssize_t bytes = itemsize;
-    for (int axis = 0; axis < dimensions; ++axis) {
-        if (v.shape[axis] < 0 || (v.shape[axis] && bytes > PY_SSIZE_T_MAX / v.shape[axis])) {
-            PyErr_Format(PyExc_ValueError, "%s has invalid buffer dimensions", name);
-            return false;
-        }
-        bytes *= v.shape[axis];
-    }
-    auto address = reinterpret_cast<std::uintptr_t>(v.buf);
-    if (bytes != v.len || (bytes && !v.buf) ||
-        static_cast<std::uint64_t>(v.len) > std::numeric_limits<std::uintptr_t>::max() - address) {
-        PyErr_Format(PyExc_ValueError, "%s has inconsistent buffer dimensions", name);
-        return false;
-    }
-    return true;
-}
-
-bool overlaps(const Buffer& a, const Buffer& b) {
-    if (!a.acquired || !b.acquired || !a.view.len || !b.view.len) return false;
-    auto x = reinterpret_cast<std::uintptr_t>(a.view.buf);
-    auto y = reinterpret_cast<std::uintptr_t>(b.view.buf);
-    return x < y + b.view.len && y < x + a.view.len;
-}
-
-// Restore the GIL before any Python API call or any Buffer destructor runs.
-struct AllowThreads {
-    PyThreadState* state;
-    AllowThreads() : state(PyEval_SaveThread()) {}
-    void restore() { if (state) { PyEval_RestoreThread(state); state = nullptr; } }
-    void release() { state = PyEval_SaveThread(); }
-    ~AllowThreads() { restore(); }
-};
-struct PythonError {};
+using namespace smo;
 
 struct CacheEntry { Py_ssize_t index; std::vector<float> row; };
 class RowCache {
@@ -145,7 +82,6 @@ void status(double alpha, double bound, double y, unsigned char& up, unsigned ch
     low = y > 0.0 ? !lower : !upper;
 }
 
-struct Result { double rho, violation; Py_ssize_t iterations; bool converged; };
 Result solve(const double* y, const double* bounds, const double* diagonal,
              double* alpha, Py_ssize_t n, const float* gram, PyObject* fetch,
              double tolerance, Py_ssize_t max_iter, Py_ssize_t capacity, double tau,
@@ -154,9 +90,8 @@ Result solve(const double* y, const double* bounds, const double* diagonal,
     std::vector<unsigned char> up(static_cast<std::size_t>(n)), low(static_cast<std::size_t>(n));
     Selection selected;
     for (Py_ssize_t k = 0; k < n; ++k) {
-        if ((y[k] != 1.0 && y[k] != -1.0) || !std::isfinite(bounds[k]) || bounds[k] < 0.0 ||
-            !std::isfinite(diagonal[k]))
-            throw std::invalid_argument("labels must be +/-1, bounds finite and nonnegative, diagonal finite");
+        if ((y[k] != 1.0 && y[k] != -1.0) || !(bounds[k] >= 0.0) || !std::isfinite(diagonal[k]))
+            throw std::invalid_argument("labels must be +/-1, bounds nonnegative, diagonal finite");
     }
     if (gram) {
         for (Py_ssize_t k = 0; k < n * n; ++k)
@@ -182,6 +117,8 @@ Result solve(const double* y, const double* bounds, const double* diagonal,
     Py_ssize_t until_shrink = shrink_period;
     bool unshrunk = false;
     bool converged = false;
+    const bool hard = std::any_of(bounds, bounds + n, [](double bound) { return bound == infinity; });
+    Certificate certify(tolerance, diagonal, n);
     auto restore = [&]() {
         // Rebuild from the actual cached kernel rows, not the analytic diagonal
         // or an assumed symmetric Gram. This is the same row orientation used
@@ -213,7 +150,8 @@ Result solve(const double* y, const double* bounds, const double* diagonal,
             // A small active-set gap is insufficient. Even an all-active
             // incremental gradient may have drifted during a long linear fit.
             if (shrinking && verified_iteration != iterations) restore();
-            if (selected.empty() || selected.gap() < tolerance) { converged = true; break; }
+            const auto verdict = certify(selected.empty() ? 0.0 : selected.gap(), alpha, n);
+            if (verdict != Certificate::retry) { converged = verdict == Certificate::accept; break; }
         }
         if (shrinking && !unshrunk && until_shrink == 0) {
             until_shrink = shrink_period;
@@ -260,7 +198,12 @@ Result solve(const double* y, const double* bounds, const double* diagonal,
         const double C_i = bounds[i], C_j = bounds[j];
         const double grad_i = y[i] * yg[i], grad_j = y[j] * yg[j];
         double quadratic = diagonal[i] + diagonal[j] - 2.0 * static_cast<double>(row_i[j]);
-        if (quadratic <= 0.0) quadratic = tau;
+        if (quadratic <= 0.0) {
+            // Rows of both classes in one place: without upper bounds nothing ends this step.
+            if (y[i] != y[j] && bounds[i] == infinity && bounds[j] == infinity)
+                throw std::invalid_argument("no hyperplane separates the classes");
+            quadratic = tau;
+        }
         double new_i, new_j;
         if (y[i] != y[j]) {
             const double delta = (-grad_i - grad_j) / quadratic;
@@ -316,33 +259,26 @@ Result solve(const double* y, const double* bounds, const double* diagonal,
         if (until_shrink > 0) --until_shrink;
         // Long fits remain interruptible, with no Python work in their steps.
         if (iterations % 4096 == 0) {
-            threads.restore();
-            if (PyErr_CheckSignals() < 0) throw PythonError{};
-            threads.release();
+            threads.check_signals();
+            // Rounded entries say nothing about the margins of coefficients this large.
+            double load = 0.0;
+            for (Py_ssize_t k = 0; hard && k < n; ++k) load += alpha[k] * std::fabs(diagonal[k]);
+            if (!(0x1p-24 * load <= 1024.0)) throw std::invalid_argument("no hyperplane separates the classes");
         }
     }
     // Budget exhaustion also returns a full, current KKT gap and bias; it
     // must not expose stale gradients from coordinates that were screened.
     if (shrinking && verified_iteration != iterations) restore();
-    double sum = 0.0, ub = infinity, lb = -infinity;
-    Py_ssize_t n_free = 0;
-    for (Py_ssize_t k = 0; k < n; ++k) {
-        const bool upper = alpha[k] >= bounds[k];
-        const bool lower = !upper && alpha[k] <= 0.0;
-        if (!upper && !lower) { ++n_free; sum += yg[k]; }
-        else if ((upper && y[k] < 0.0) || (lower && y[k] > 0.0)) ub = std::min(ub, yg[k]);
-        else lb = std::max(lb, yg[k]);
-    }
-    return {n_free ? sum / n_free : (ub + lb) / 2.0, selected.gap(), iterations, converged};
+    return {intercept(alpha, bounds, y, yg, n), selected.gap(), iterations, converged};
 }
 
 PyObject* py_solve(PyObject*, PyObject* args) {
-    PyObject *y_object, *bounds_object, *diag_object, *alpha_object, *gram_object, *fetch;
+    PyObject *y_object, *bounds_object, *diag_object, *alpha_object, *gram_object, *fetch, *stop = nullptr;
     double tolerance, tau;
     Py_ssize_t max_iter, capacity;
     int shrinking = 0;
-    if (!PyArg_ParseTuple(args, "OOOOOOdnnd|p:solve", &y_object, &bounds_object, &diag_object,
-                          &alpha_object, &gram_object, &fetch, &tolerance, &max_iter, &capacity, &tau, &shrinking))
+    if (!PyArg_ParseTuple(args, "OOOOOOdnnd|pO:solve", &y_object, &bounds_object, &diag_object,
+                          &alpha_object, &gram_object, &fetch, &tolerance, &max_iter, &capacity, &tau, &shrinking, &stop))
         return nullptr;
     if (!std::isfinite(tolerance) || tolerance <= 0.0 || !std::isfinite(tau) || tau <= 0.0 ||
         max_iter < 0 || capacity < 2) {
@@ -373,27 +309,11 @@ PyObject* py_solve(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "alpha output must not overlap inputs");
         return nullptr;
     }
-    try {
-        Result result;
-        {
-            AllowThreads threads;
-            result = solve(static_cast<const double*>(labels.view.buf),
-                           static_cast<const double*>(bounds.view.buf),
-                           static_cast<const double*>(diagonal.view.buf),
-                           static_cast<double*>(alpha.view.buf), n,
-                           gram.acquired ? static_cast<const float*>(gram.view.buf) : nullptr,
-                           fetch, tolerance, max_iter, capacity, tau, shrinking != 0, threads);
-        }
-        return Py_BuildValue("dnOd", result.rho, result.iterations,
-                             result.converged ? Py_True : Py_False, result.violation);
-    } catch (const PythonError&) {
-        return nullptr;
-    } catch (const std::bad_alloc&) {
-        return PyErr_NoMemory();
-    } catch (const std::exception& error) {
-        PyErr_SetString(PyExc_ValueError, error.what());
-        return nullptr;
-    }
+    return run(stop, [&](AllowThreads& threads) {
+        return solve(labels.data<const double>(), bounds.data<const double>(), diagonal.data<const double>(),
+                     alpha.data<double>(), n, gram.data<const float>(), fetch, tolerance, max_iter, capacity, tau,
+                     shrinking != 0, threads);
+    });
 }
 
 PyMethodDef methods[] = {
@@ -403,4 +323,9 @@ PyMethodDef methods[] = {
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_smo_native", nullptr, -1, methods};
 }  // namespace
 
-PyMODINIT_FUNC PyInit__smo_native() { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit__smo_native() {
+    PyObject* created = PyModule_Create(&module);
+    // The version of these functions that native_smo.py expects.
+    if (created && PyModule_AddIntConstant(created, "INTERFACE", 2) < 0) Py_CLEAR(created);
+    return created;
+}

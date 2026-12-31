@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from typing import NamedTuple
 
 import numpy as np
 from scipy import linalg
@@ -13,14 +14,15 @@ from .._kernels.ridge_host import (
     collect_coordinate_gram,
     coordinate_sweeps,
     host_coordinate_gram,
+    native_sweeps,
     primal_moments,
     residual_statistics,
+    row_major,
 )
-from .ridge import _mean, _working
+from ._centering import _mean, _working
 
 
-@dataclass(frozen=True, slots=True)
-class CoordinateResult:
+class CoordinateResult(NamedTuple):
     coef: np.ndarray
     intercept: np.ndarray
     gaps: np.ndarray
@@ -30,8 +32,16 @@ class CoordinateResult:
     method: str
 
 
-def _dual_gap(coef, gradient, residual_energy, l1, l2, positive):
-    """Gap for the centered problem with penalties scaled by the sample count."""
+def _rounding(squares, energy):
+    """Size of rounding errors in the gradient, from the squared norms of the features and the target."""
+    return 8 * np.finfo(np.float64).eps * math.sqrt(energy) * np.sqrt(np.maximum(squares, 0.))
+
+
+def _dual_gap(coef, gradient, residual_energy, l1, l2, positive, noise=0.):
+    """Gap for the centered problem with penalties scaled by the sample count.
+
+    Gradients up to ``noise``, per feature, may be nothing but rounding errors.
+    """
     shifted = gradient - l2 * coef
     if l1 == 0:
         projected = np.maximum(gradient, 0) if positive else gradient
@@ -41,81 +51,113 @@ def _dual_gap(coef, gradient, residual_energy, l1, l2, positive):
         # The ridge penalty is equivalent to augmenting the design with
         # sqrt(l2) I and the target with zeros. Scale the augmented residual
         # until it is dual feasible for the L1 constraint.
-        norm = np.max(shifted if positive else np.abs(shifted))
-        scale = l1 / norm if norm > l1 else 1.
+        size = shifted if positive else np.abs(shifted)
+        scale = l1 / np.max(size, initial=l1, where=~(size <= l1 + noise))
         energy = residual_energy + l2 * (coef @ coef)
         slack = np.maximum(l1 * np.abs(coef) - scale * coef * shifted, 0.)
         gap = .5 * (1. - scale)**2 * energy + slack.sum()
-    return float(gap) if np.isfinite(gap) else np.inf
+    return float(gap) if math.isfinite(gap) else math.inf
 
 
-def _sweeps(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive, gram):
-    """Use the native sweep when built, with the same updates in NumPy otherwise."""
+def _newton(matrix, rhs, coef, gradient, l1, l2, positive):
+    """Move to the solution for the nonzero coordinates of a Gram system.
+
+    With an L1 penalty or a bound, coordinates that would change sign stop at
+    zero, and a step gets shorter until the objective falls. Repeat without
+    those that reached zero.
+    """
+    def objective(coef, gradient):
+        return l1 * np.abs(coef).sum() + .5 * (coef @ (l2*coef - rhs - gradient))
+
+    support = np.flatnonzero(coef)
+    while len(support):
+        old = coef[support]
+        system = matrix[np.ix_(support, support)]
+        # The small shift copes with dependent features.
+        system.flat[::len(support)+1] += l2 + 1e-10*matrix.diagonal()[support]
+        # Units of the features must not look like an ill-conditioned system.
+        scale = 1 / np.sqrt(system.diagonal())
+        system *= scale
+        system *= scale[:, None]
+        try:
+            step = scale * linalg.solve(system, scale * (gradient[support] - l2*old - l1*np.sign(old)),
+                                        assume_a="pos", check_finite=False, overwrite_a=True)
+        except linalg.LinAlgError:
+            break
+        crossing = np.full(len(support), np.inf)
+        if l1 > 0 or positive:
+            stops = old * (old+step) <= 0
+            crossing[stops] = -old[stops] / step[stops]
+        shortest = min(1., crossing.min())
+        length, best, found = 1., objective(coef, gradient), None
+        while True:
+            trial = coef.copy()
+            trial[support] = np.where(crossing <= length, 0., old + length*step)
+            left = rhs - matrix @ trial
+            value = objective(trial, left)
+            if value < best:
+                best, found = value, (trial, left)
+            elif found is not None:
+                break
+            if length <= shortest:
+                break
+            length = max(shortest, .25*length)
+        if found is None:
+            break
+        coef, gradient = found
+        if shortest == 1.:
+            break
+        support = np.flatnonzero(coef)
+    return coef, gradient
+
+
+def _solve(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive, gram):
+    """Use the native solver when built, and otherwise plain passes in NumPy."""
     result = coordinate_sweeps(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive, gram)
     if result is not None:
         return result
     coef = initial.copy()
     residual = rhs - coef @ matrix
     diagonal = matrix.diagonal() if gram else np.einsum("ij,ij->i", matrix, matrix)
-    for _step in range(max_iter):
-        change = 0.
+    noise = _rounding(diagonal, energy)
+    for step in range(1, max_iter+1):
         for j, column in enumerate(matrix):
             old = coef[j]
             rho = (residual[j] if gram else column @ residual) + diagonal[j] * old
             value = max(0., rho - l1) if positive else np.copysign(max(0., abs(rho) - l1), rho)
             coef[j] = value / (diagonal[j] + l2) if diagonal[j]+l2 > 0 else 0.
-            delta = coef[j] - old
-            if delta:
-                residual -= delta * column
-                change = max(change, abs(delta))
-        if change <= tol * np.max(np.abs(coef)):
-            gradient = residual if gram else matrix @ residual
-            norm = max(0., energy - coef @ (rhs + residual)) if gram else residual @ residual
-            if _dual_gap(coef, gradient, norm, l1, l2, positive) <= tol * energy:
-                break
-    return coef, _step + 1
-
-
-def _fit_gram(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive):
-    """Solve a proposed orthant, with coordinate sweeps for uncertain support."""
-    diagonal = matrix.diagonal()
-    diagonal_energy = diagonal @ diagonal
-    coupling = np.einsum("ij,ij->", matrix, matrix) - diagonal_energy
-    if max_iter < 20 or (len(diagonal) > 96 and l1 > 0 and coupling < .08*diagonal_energy):
-        return _sweeps(matrix, rhs, initial, l1, l2, tol, energy, max_iter, positive, True)
-    coef = initial
-    passes = 0
-    for _ in range(5):
-        scores = rhs - matrix @ coef + diagonal * coef
-        support = (scores if positive else np.abs(scores)) > l1
-        if not support.any():
-            candidate = np.zeros_like(coef)
-        else:
-            sign = np.sign(scores[support])
-            system = np.array(matrix[np.ix_(support, support)], order="F")
-            system.flat[::len(system)+1] += l2
-            try:
-                factor = linalg.cho_factor(system, lower=True, check_finite=False, overwrite_a=True)
-            except linalg.LinAlgError:
-                break
-            values = linalg.cho_solve(factor, rhs[support]-l1*sign, check_finite=False)
-            candidate = np.zeros_like(coef)
-            candidate[support] = np.where(values*sign > 0., values, 0.)
-        passes += 1
-        gradient = rhs - matrix @ candidate
-        norm = max(0., energy - candidate @ (rhs + gradient))
-        if _dual_gap(candidate, gradient, norm, l1, l2, positive) <= tol*energy:
-            return candidate, passes
-        if np.array_equal(candidate, coef):
+            if coef[j] != old:
+                residual -= (coef[j] - old) * column
+        gradient = residual if gram else matrix @ residual
+        norm = max(0., energy - coef @ (rhs + residual)) if gram else residual @ residual
+        if _dual_gap(coef, gradient, norm, l1, l2, positive, noise) <= tol * energy:
             break
-        coef = candidate
-    coef, sweeps = _sweeps(matrix, rhs, coef, l1, l2, tol, energy, max_iter-passes, positive, True)
-    return coef, passes+sweeps
+        if gram and step > 1 and max_iter >= 20:
+            coef, residual = _newton(matrix, rhs, coef, residual, l1, l2, positive)
+    return coef, step
+
+
+def _correlations(X, z, xoff, root, accurate=False):
+    """Multiply the transposed design by a vector. Also tells whether float64 was used."""
+    if accurate or (X.shape[1] <= 256 and X.nbytes >= 40_000_000):
+        products = adjoint_product(X, z, xoff, root)  # on more threads than BLAS uses
+        if products is not None:
+            return products[:, 0], True
+    z = (z if root is None else z * root).astype(X.dtype)
+    products = np.dot(z, X).astype(np.float64)
+    if xoff is not None:
+        products -= xoff * z.sum(dtype=np.float64)
+    return products, X.dtype == np.float64
 
 
 def _gram(design):
-    # Feed the column-major design directly to SYRK. Passing its transposed
-    # view selects a slower BLAS path and can copy the entire design.
+    # Feed the column-major design directly to BLAS. Passing its transposed
+    # view selects a slower path and can copy the entire design.
+    k = design.shape[1]
+    if k < 32:
+        # Accelerate has a slow path for the SYRK of so few columns, which a
+        # general product that adds to a matrix avoids.
+        return blas.dgemm(1., design, design, trans_a=1, beta=1., c=np.zeros((k, k), order="F"), overwrite_c=1)
     product = blas.dsyrk(1., design, trans=1, lower=1)
     return product + np.tril(product, -1).T
 
@@ -147,31 +189,52 @@ def solve_coordinate_descent(
     energy = np.einsum("ij,ij->j", work_target, work_target)
     if not np.isfinite(energy).all():
         raise ValueError("The squared target norm is outside the floating-point range.")
-    design = None
+    designs = {}
 
-    def working_design():
-        nonlocal design
-        if design is None:
+    def working_design(kind=np.float64):
+        if kind not in designs:
+            # Sweeps read whole features. Transpose rows in parallel first;
+            # the elementwise passes below then run in memory order.
+            columns = row_major(X.T).T
             if xoff is None and root is None:
-                design = np.asfortranarray(X, dtype=np.float64)
-            else:
-                design = np.empty(X.shape, dtype=np.float64, order="F")
-                np.subtract(X, 0. if xoff is None else xoff, out=design, dtype=np.float64)
-                if root is not None:
-                    design *= root[:, None]
-        return design
+                designs[kind] = np.asfortranarray(columns, dtype=kind)
+                return designs[kind]
+            owned = columns.dtype == kind and not np.may_share_memory(columns, X)
+            design = columns if owned else np.empty(X.shape, dtype=kind, order="F")
+            np.subtract(columns, kind(0) if xoff is None else xoff.astype(kind), out=design, dtype=kind)
+            if root is not None:
+                design *= root.astype(kind)[:, None]
+            designs[kind] = design
+        return designs[kind]
 
-    def check(coef, column):
-        # Certify the coefficients in the precision actually exposed by fit.
-        coef = coef.astype(dtype).astype(np.float64, copy=False)
+    def measure(coef, column):
+        """Gradient and squared norm of the residual."""
         offset = None if yoff is None else yoff[column:column+1]
-        stats = residual_statistics(X, target[:, column], coef, xoff, offset, weights)
+        stats = None
+        if np.float64 not in designs or X.size >= 1 << 21:
+            stats = residual_statistics(X, target[:, column], coef, xoff, offset, weights, minimum=0)
         if stats is None:
             a = working_design()
             residual = work_target[:, column] - a @ coef
             stats = a.T @ residual, residual @ residual
-        gradient, norm = stats
-        return coef, gradient, _dual_gap(coef, gradient, norm, l1, l2, positive)
+        return stats
+
+    def check(coef, column, last=True):
+        # Certify the coefficients in the precision actually exposed by fit.
+        rounded = coef.astype(dtype).astype(np.float64, copy=False)
+        gradient, norm = measure(rounded, column)
+        gap = _dual_gap(rounded, gradient, norm, l1, l2, positive)
+        if last and l1 > 0 and tol*energy[column] < gap < np.inf:
+            # The rounding of the coefficients or of the products may hide that
+            # they solve the problem. The dual solution from before the rounding
+            # proves as much, apart from the change of the objective.
+            squares = np.einsum("i,ij,ij->j", np.ones(n) if weights is None else weights, X, X, dtype=np.float64)
+            noise = _rounding(squares if xoff is None else squares - n*xoff**2, energy[column])
+            pull, left = measure(coef, column)
+            before = _dual_gap(coef, pull, left, l1, l2, positive, noise)
+            penalty = [l1*np.abs(w).sum() + .5*l2*(w @ w) for w in (rounded, coef)]
+            gap = min(gap, before + max(0., .5*(norm-left) + penalty[0]-penalty[1]))
+        return rounded, gradient, gap
 
     tighter = tol/8
     coef = np.empty((k, d), dtype=dtype)
@@ -191,7 +254,7 @@ def solve_coordinate_descent(
             proposal = collect_coordinate_gram(host, X, xoff)
             if (original_rhs is not None and np.isfinite(original_rhs).all() and np.isfinite(proposal).all()
                     and np.min(proposal.diagonal()) >= 0):
-                values, count = _sweeps(proposal, original_rhs.ravel(), initial[0], l1, l2, tighter,
+                values, count = _solve(proposal, original_rhs.ravel(), initial[0], l1, l2, tighter,
                                         energy[0], min(24, max_iter), positive, True)
                 rounded = values.astype(dtype)
                 # Bound the uncentered dot-product scale before using the
@@ -223,48 +286,71 @@ def solve_coordinate_descent(
                 passes, gaps, converged = [count], [gap/n], [True]
                 backend, method = "mlx", "metal-proximal"
 
+    # A tall design is replaced by its Gram matrix. With more features, sweeps
+    # over the few that matter cost less, and even less in binary32. The check
+    # needs no other copy of the design.
+    single = native_sweeps and dtype == np.float32 and tol >= 1e-5 and max_iter >= 100
+    most = 1024 if k > 1 or not native_sweeps else 320 if single else 768
+    tall = d <= most and n >= 8*d and max_iter >= 20
+    squared = tall or (d <= 256 and n >= 4*d)
+
     # Try a restricted CPU solve when a single response has only a few
     # significant features. Full gradients can put omitted features back.
-    if (not passes and k == 1 and d >= 96 and X.size >= 1 << 20 and l1 > 0 and not force_metal
+    if (not passes and k == 1 and d >= 96 and X.size >= 1 << 17 and l1 > 0 and not force_metal
             and not precompute and max_iter >= 20 and not np.any(initial)):
-        original_rhs = adjoint_product(X, work_target, xoff, root)
-        if original_rhs is not None:
-            rhs = original_rhs.ravel()
-            scores = rhs if positive else np.abs(rhs)
-            active = scores > l1
-            capacity = min(d//4, 96)
-            if n < d and np.count_nonzero(active) > capacity:
-                # A wide design can have many marginal correlations even
-                # when the optimal support is small. Start with the strongest.
+        # The fastest products will do to choose features, but not to rule all of them out.
+        with np.errstate(all="ignore"):
+            for accurate in (False, True):
+                scores, reliable = _correlations(X, work_target[:, 0], xoff, root, accurate)
+                if not positive:
+                    scores = np.abs(scores)
+                if reliable or scores.max() > 1.02*l1:
+                    break
+        active = scores > l1
+        capacity = min(d//2, 256)
+        if n < d and (candidates := np.count_nonzero(active)) > capacity:
+            # A few strong predictors can give many other columns marginal
+            # correlations with the target. The energy test alone misses
+            # this when several predictors share the signal. Also try a
+            # small solve if L1 screens at least half the columns and the
+            # strongest scores stand out. Keep ridge-dominated fits out.
+            peak = scores.max()
+            if l1*peak > l2*energy[0] or (l1 >= l2 and candidates <= d//2
+                                         and np.count_nonzero(scores >= .5*peak) <= 32):
                 keep = np.argpartition(scores, -32)[-32:]
                 active.fill(False)
                 active[keep] = True
-            remaining = max_iter
-            guess = initial[0].copy()
-            for _ in range(3):
-                if not np.any(active):
-                    coef.fill(0.)
-                    passes, gaps, converged = [1], [0.], [True]
-                    method = "working-set"
-                    break
-                if np.count_nonzero(active) > capacity or remaining <= 0:
-                    break
-                offsets = None if xoff is None else xoff[active]
-                selected = _working(X[:, active], offsets, root)
-                values, used = _fit_gram(_gram(selected), rhs[active], guess[active],
-                                         l1, l2, tighter, energy[0], remaining, positive)
+        if reliable and scores.max() <= l1:  # false for NaN
+            # No coefficient leaves zero, and nothing is left to check.
+            coef[0] = 0
+            passes, gaps, converged = [1], [0.], [True]
+            method = "working-set"
+        remaining = max_iter
+        guess = initial[0].copy()
+        for _ in range(0 if passes else 3):
+            features = np.flatnonzero(active)
+            if features.size > capacity or remaining <= 0:
+                break
+            if features.size:
+                moments = primal_moments(X, target, xoff, yoff, weights, features=features)
+                if moments is None:
+                    selected = _working(X[:, features], None if xoff is None else xoff[features], root)
+                    moments = _gram(selected), selected.T @ work_target
+                guess[features], used = _solve(moments[0], moments[1][:, 0], guess[features], l1, l2, tighter,
+                                               energy[0], remaining, positive, True)
                 remaining -= used
-                guess[active] = values
-                guess, gradient, gap = check(guess, 0)
-                required = (gradient if positive else np.abs(gradient)) > l1
-                if gap <= tol*energy[0] and not np.any(required & ~active):
+            exact = guess
+            guess, gradient, gap = check(exact, 0, last=False)
+            missing = ((gradient if positive else np.abs(gradient)) > l1) & ~active
+            if not np.any(missing):
+                if gap > tol*energy[0]:
+                    gap = check(exact, 0)[2]
+                if gap <= tol*energy[0]:
                     coef[0] = guess
-                    passes, gaps, converged = [max_iter-remaining], [gap/n], [True]
+                    passes, gaps, converged = [max(1, max_iter-remaining)], [gap/n], [True]
                     method = "working-set"
-                    break
-                if not np.any(required & ~active):
-                    break
-                active |= required
+                break
+            active |= missing
 
     if (not passes and k == 1 and weights is None and not precompute and max_iter >= 20 and tol >= 1e-5
             and 32768 <= n <= 131072 and 384 <= d < 768 and X.dtype == np.float32
@@ -282,7 +368,7 @@ def solve_coordinate_descent(
                 and np.isfinite(fast_gram).all() and np.min(fast_gram.diagonal()) >= 0):
             # For manageable coupling, a few direct sweeps can solve the
             # proposal without factoring successive active orthants.
-            values, count = _sweeps(fast_gram, original_rhs.ravel(), initial[0], l1, l2, tighter,
+            values, count = _solve(fast_gram, original_rhs.ravel(), initial[0], l1, l2, tighter,
                                     energy[0], min(24, max_iter), positive, True)
             rounded, _, gap = check(values, 0)
             if gap <= tol*energy[0]:
@@ -307,13 +393,13 @@ def solve_coordinate_descent(
             guess = initial[0]
             remaining = max_iter
             for _ in range(3):
-                guess, used = _fit_gram(gpu_gram, rhs, guess, l1, l2, tighter, energy[0],
-                                        remaining, positive)
+                guess, used = _solve(gpu_gram, rhs, guess, l1, l2, tighter, energy[0],
+                                     remaining, positive, True)
                 remaining -= used
-                guess, gradient, gap = check(guess, 0)
+                guess, gradient, gap = check(guess, 0, last=False)
                 if gap <= tol*energy[0]:
                     coef[0] = guess
-                    passes, gaps, converged = [max_iter-remaining], [gap/n], [True]
+                    passes, gaps, converged = [max(1, max_iter-remaining)], [gap/n], [True]
                     backend, method = "mlx", "metal-gram"
                     break
                 if remaining <= 0 or not np.isfinite(gradient).all():
@@ -324,31 +410,31 @@ def solve_coordinate_descent(
                 rhs = gpu_gram @ guess + gradient
 
     if not passes:
-        tall = d <= 1024 and n >= 8*d and max_iter >= 20
-        if (d <= 256 and n >= 4*d) or tall:
-            moments = primal_moments(X, target, xoff, yoff, weights, coordinate=tall)
+        if squared:
+            moments = primal_moments(X, target, xoff, yoff, weights, wide=tall)
             if moments is not None:
                 gram, cross = moments
-        if gram is None and ((precompute and d <= 2048) or tall):
+        if gram is None and ((precompute and d <= 2048) or (tall and (k > 1 or not native_sweeps))):
             a = working_design()
             gram, cross = _gram(a), a.T @ work_target
         if gram is not None and (not np.isfinite(gram).all() or not np.isfinite(cross).all()):
             gram = None
+        single = single and gram is None
         if gram is None:
-            matrix = working_design().T
+            matrix = working_design(np.float32 if single else np.float64).T
             targets = work_target
         else:
             matrix = np.ascontiguousarray(gram)
             targets = cross
             method = "gram-coordinate-descent"
         for column in range(k):
-            args = (matrix, targets[:, column], initial[column], l1, l2, tighter,
-                    energy[column], max_iter, positive)
-            values, count = (_sweeps(*args, False) if gram is None else _fit_gram(*args))
+            values, count = _solve(matrix, targets[:, column], initial[column], l1, l2, tighter,
+                                   energy[column], max_iter, positive, gram is not None)
             rounded, _, gap = check(values, column)
-            if gram is not None and gap > tol*energy[column] and count < max_iter:
-                values, extra = _sweeps(
-                    working_design().T, work_target[:, column], rounded, l1, l2,
+            if (single or gram is not None) and gap > tol*energy[column] and count < max_iter:
+                values, extra = _solve(
+                    working_design().T, work_target[:, column],
+                    rounded if np.isfinite(gap) else initial[column], l1, l2,
                     tighter, energy[column], max_iter-count, positive, False,
                 )
                 count += extra

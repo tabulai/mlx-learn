@@ -17,8 +17,8 @@ class RidgeSolution(NamedTuple):
 def try_small_ridge(X, y, alpha, fit_intercept=True):
     """Return a well-conditioned, single-target solution or defer to the main solver."""
     n, d = X.shape
-    if (_native is None or not hasattr(_native, "small_fit") or not 1 <= d <= min(32, n)
-            or n > 2048 or y.size != n or not X.flags.c_contiguous or not y.flags.c_contiguous
+    if (_native is None or not 1 <= d <= min(32, n) or n > 2048
+            or y.size != n or not X.flags.c_contiguous or not y.flags.c_contiguous
             or not X.flags.aligned or not y.flags.aligned or X.dtype != y.dtype
             or X.dtype not in (np.float32, np.float64)):
         return None

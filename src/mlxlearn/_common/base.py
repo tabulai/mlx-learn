@@ -37,8 +37,9 @@ owned numerical search is the same as in the direct interface.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -47,10 +48,23 @@ from ..exceptions import BackendExecutionError, CapabilityError, DeviceError, ML
 from .config import get_config, get_tuning
 from .device import resolve_device
 from .diagnostics import BackendEvent, record_event
+from .threads import serialize_blas_after_fork
 
-__all__ = ["BackendMixin", "Backend", "mlx_guard"]
+__all__ = ["BackendMixin", "Backend", "mlx_guard", "quiet_products"]
 
 Backend = Literal["mlx", "cpu", "sklearn"]
+
+#: Accelerate can leave floating-point error flags set after finite products, and
+#: older NumPy versions then warn about a division by zero or an overflow in ``@``.
+_FALSE_BLAS_WARNINGS = sys.platform == "darwin" and np.lib.NumpyVersion(np.__version__) < "2.3.2"
+_NOTHING = nullcontext()
+
+
+def quiet_products():
+    """Silence the errors that older NumPy versions report for finite matrix products."""
+    if _FALSE_BLAS_WARNINGS:
+        return np.errstate(divide="ignore", over="ignore", invalid="ignore")
+    return _NOTHING
 
 
 @contextmanager
@@ -67,7 +81,8 @@ def mlx_guard(estimator: str, operation: str):
     enforceable: callers can tell a capability mismatch from a crash by type.
     """
     try:
-        yield
+        with quiet_products():
+            yield
     except (MLXLearnError, ValueError, TypeError, KeyboardInterrupt, MemoryError):
         raise
     except Exception as exc:
@@ -112,6 +127,7 @@ class BackendMixin:
         """
         tags = super().__sklearn_tags__()
         if not self._mlxlearn_allow_fallback:
+            tags.array_api_support = False
             tags.input_tags.sparse = False
             if not self._mlxlearn_supports_multi_output:
                 tags.target_tags.multi_output = False
@@ -169,6 +185,7 @@ class BackendMixin:
         name = type(self).__name__
         tuning = get_tuning()
         config = get_config()
+        serialize_blas_after_fork()
 
         if capability_check is not None:
             try:
@@ -242,7 +259,10 @@ class BackendMixin:
 
         if not self._mlxlearn_allow_fallback:
             record_event(name, operation, "cpu", reason=exc.reason, detail=str(exc), shape=shape)
-            raise exc
+            try:
+                raise exc
+            finally:
+                del exc  # its traceback refers to this frame
 
         if policy == "raise":
             record_event(
@@ -273,6 +293,7 @@ class BackendMixin:
     def _set_backend(self, backend: Backend) -> None:
         """Record the backend chosen by ``fit``. Call exactly once per fit."""
         self._execution_backend_ = backend
+        self.__dict__.pop("_fit_incomplete", None)
 
     def _clear_backend(self) -> None:
         """Forget the fitted backend. Call at the start of every ``fit``.
@@ -281,14 +302,21 @@ class BackendMixin:
         ``_execution_backend_`` behind, and the next ``predict`` would route on
         the strength of a fit that never completed.
         """
-        for attribute in ("_execution_backend_", "_mlx_state_"):
-            if hasattr(self, attribute):
-                delattr(self, attribute)
+        self.__dict__.pop("_execution_backend_", None)
+        # No trailing underscore, which would make check_is_fitted accept it.
+        self._fit_incomplete = True
 
     def _fitted_backend(self, operation: str = "predict") -> Backend:
-        """Return the backend ``fit`` chose, for an inference call to reuse."""
+        """Return the backend ``fit`` chose, for an inference call to reuse.
+
+        A patched estimator that was never fitted here holds attributes set by hand.
+        scikit-learn predicts from those, so the patched class lets it.
+        """
+        serialize_blas_after_fork()
         backend = getattr(self, "_execution_backend_", None)
         if backend is None:
+            if self._mlxlearn_allow_fallback and not getattr(self, "_fit_incomplete", False):
+                return "sklearn"
             raise MLXLearnError(
                 f"{type(self).__name__} has no recorded execution backend. This "
                 "instance was not fitted by mlxlearn, or its fit did not complete."
@@ -340,15 +368,3 @@ class BackendMixin:
 
     def _backend_event(self, operation: str, backend: Backend, **kwargs: Any) -> BackendEvent:
         return record_event(type(self).__name__, operation, backend, **kwargs)
-
-
-def problem_work(X: np.ndarray, *, extra: int = 1) -> int:
-    """A crude scalar proxy for how much arithmetic a problem needs.
-
-    ``n_samples * n_features * extra``. Crude on purpose: the crossover thresholds
-    it feeds are measured, and a measured threshold on a simple proxy beats a
-    sophisticated model nobody calibrated.
-    """
-    if X.ndim != 2:
-        return 0
-    return int(X.shape[0]) * int(X.shape[1]) * int(extra)

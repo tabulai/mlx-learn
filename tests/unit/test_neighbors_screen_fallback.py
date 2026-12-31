@@ -384,20 +384,17 @@ def test_bound_skips_exact_comparisons_on_tied_rows(monkeypatch):
     queries = rng.integers(-2, 3, (256, 16)).astype(np.float32)
     index, block = fit_neighbors(mx.array(train)), mx.array(queries)
 
-    def best():
-        mx.eval(index.query(block, 9))
-        times = []
-        for _ in range(5):
+    original, limit = fallback.partitioned_neighbors, {}
+    monkeypatch.setattr(fallback, "partitioned_neighbors",
+                        lambda *args, **options: original(*args, **{**options, **limit}))
+    times = {True: [], False: []}
+    for _ in range(8):  # taking turns, so that a busy moment does not decide
+        for keep in (True, False):
+            limit.clear() if keep else limit.update(bounded=False)
             start = time.perf_counter()
             mx.eval(index.query(block, 9))
-            times.append(time.perf_counter() - start)
-        return min(times)
-
-    bounded = best()
-    original = fallback.partitioned_neighbors
-    monkeypatch.setattr(fallback, "partitioned_neighbors",
-                        lambda *args, **options: original(*args, **{**options, "bounded": False}))
-    unbounded = best()
+            times[keep].append(time.perf_counter() - start)
+    bounded, unbounded = (min(times[keep][1:]) for keep in (True, False))
     assert bounded < 0.75 * unbounded, (bounded, unbounded)
 
 
@@ -436,16 +433,15 @@ def test_tied_rows_cost_little_more_than_certified_rows(monkeypatch):
             return values, indices, mx.maximum(barriers, 1e30)
         return run
 
-    def best():
+    def seconds(merge_kernel):
+        monkeypatch.setattr(screen, "_merge_kernel", merge_kernel)
+        start = time.perf_counter()
         mx.eval(index.query(block, 9))
-        times = []
-        for _ in range(5):
-            start = time.perf_counter()
-            mx.eval(index.query(block, 9))
-            times.append(time.perf_counter() - start)
-        return min(times)
+        return time.perf_counter() - start
 
-    uncertain = best()
-    monkeypatch.setattr(screen, "_merge_kernel", certify_all)
-    certified = best()
-    assert uncertain < 4 * certified + 0.02, (uncertain, certified)
+    uncertain = certified = np.inf
+    for _ in range(40):  # another program may keep the GPU busy for a while
+        uncertain, certified = min(uncertain, seconds(original)), min(certified, seconds(certify_all))
+        if uncertain < 4 * certified + 0.02:
+            return
+    pytest.fail(f"{uncertain:.3f} s instead of {certified:.3f} s")

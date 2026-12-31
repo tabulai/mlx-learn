@@ -15,62 +15,36 @@ is a different solver — and raises rather than being quietly ignored.
 
 from __future__ import annotations
 
-import numbers
-
 import numpy as np
-import scipy.sparse as sp
-import sklearn
 from sklearn.linear_model import LinearRegression as _SkLinearRegression
-from sklearn.utils.validation import check_array, check_non_negative
+from sklearn.utils.validation import check_array
 
-from .._common.base import BackendMixin, mlx_guard
+from .._common.base import mlx_guard
 from .._common.config import get_config, get_tuning
 from .._common.diagnostics import record_event
-from .._common.validation import check_is_fitted, require_dense, validate_data
+from .._common.preparation import record_array_features, record_columns
+from .._common.threads import check_process
+from .._common.validation import (
+    convert_array_like,
+    matrix_shape,
+    plain_values,
+    require_dense,
+    validate_data,
+)
 from .._kernels.ridge_host import checked_dense_arrays
-from .._solvers.ols import _SMALL_WORK, OLSConfig, _check_process, solve_ols
+from .._solvers.ols import _SMALL_WORK, OLSConfig, solve_ols
 from ..exceptions import UnsupportedParameterError
+from ._prediction import LinearPredictor
+from ._regression import _SKLEARN, _checked_small_arrays, _sample_weight_as_stock, _targets_as_stock
 
 __all__ = ["LinearRegression"]
-
-_SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 
 #: scikit-learn 1.9 passes ``tol`` to ``lstsq`` as the dense rank cutoff; 1.7 and
 #: 1.8 use ``max(n_samples, n_features) * eps`` of the working dtype instead.
 _DENSE_CUTOFF_IS_TOL = _SKLEARN >= (1, 9)
 
 
-def _sample_weight_as_stock(sample_weight, X) -> np.ndarray:
-    """scikit-learn's ``_check_sample_weight(..., dtype=X.dtype, ensure_non_negative=True)``.
-
-    Rebuilt from public API (the project allows no private scikit-learn imports
-    outside ``patching/``), with each version's dtype rule and messages: float64
-    weights unless X is float32 or float64; the short 1-D message on 1.7; the
-    all-zero check from 1.9, before the sign check.
-    """
-    n = X.shape[0]
-    dtype = X.dtype if X.dtype in (np.float32, np.float64) else np.float64
-    if isinstance(sample_weight, numbers.Number):
-        weights = np.full(n, sample_weight, dtype=dtype)
-    else:
-        weights = check_array(sample_weight, accept_sparse=False, ensure_2d=False, dtype=dtype,
-                              order="C", input_name="sample_weight")
-        if weights.ndim != 1:
-            if _SKLEARN >= (1, 8):
-                raise ValueError(
-                    f"Sample weights must be 1D array or scalar, got {weights.ndim}D array. "
-                    f"Expected either a scalar value or a 1D array of length {n}."
-                )
-            raise ValueError("Sample weights must be 1D array or scalar")
-        if weights.shape != (n,):
-            raise ValueError(f"sample_weight.shape == {weights.shape}, expected {(n,)}!")
-    if _SKLEARN >= (1, 9) and np.all(weights == 0):
-        raise ValueError("Sample weights must contain at least one non-zero number.")
-    check_non_negative(weights, "`sample_weight`")
-    return weights
-
-
-class LinearRegression(BackendMixin, _SkLinearRegression):
+class LinearRegression(LinearPredictor, _SkLinearRegression):
     """Ordinary least squares with certified rank and singular values.
 
     A drop-in replacement for :class:`sklearn.linear_model.LinearRegression` on
@@ -214,7 +188,7 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         -------
         self : LinearRegression
         """
-        _check_process()
+        check_process("LinearRegression")
         if not self._mlxlearn_allow_fallback:
             # Layer 1 validates first, so its parameter errors are stock's. The
             # patched class leaves that to whichever fit runs: stock's own fit
@@ -222,21 +196,9 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
             self._validate_params()
 
         self._clear_backend()
-        shape = _safe_shape(X)
+        shape = matrix_shape(X)
         if shape is None and not hasattr(X, "shape"):
-            # Lists and other shape-less array-likes: convert once so the size
-            # crossover applies. Validation (and stock, in patched mode) gets the
-            # conversion only when it is an ordinary numeric array; anything else
-            # (ragged rows, None, strings, generators) goes on as the caller
-            # passed it, so the errors and their order are stock's.
-            try:
-                converted = np.asarray(X)
-            except (ValueError, TypeError):
-                converted = None
-            if converted is not None:
-                shape = _safe_shape(converted)
-                if converted.dtype.kind in "biuf" and converted.ndim >= 1:
-                    X = converted
+            X, shape = convert_array_like(X)
         below, detail = False, ""
         if shape is not None and get_config().device == "auto":
             below, detail = self._below_crossover(*shape, _count_targets(y), getattr(X, "dtype", None))
@@ -258,18 +220,16 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         # Validate as stock does: numeric first (MLX float32 stays float32, strings
         # are rejected), keeping the caller's memory layout (the exact fallback
         # reproduces stock's column means, whose rounding depends on it).
-        checked_arrays = _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
-        X_checked, y_checked = validate_data(
-            self,
-            X,
-            y,
-            accept_sparse=False,
-            y_numeric=True,
-            multi_output=True,
-            ensure_min_samples=1,
-            reset=True,
-            skip_check_array=checked_arrays,
-        )
+        source, X, y = X, plain_values(X), plain_values(y)
+        if _checked_small_arrays(X, y) or checked_dense_arrays(X, y):
+            record_array_features(self, X)
+            X_checked, y_checked = X, y
+        else:
+            X_checked, y_checked = validate_data(
+                self, X, y, accept_sparse=False, y_numeric=True, multi_output=True,
+                ensure_min_samples=1, reset=True,
+            )
+        record_columns(self, source, X)
         weights = None
         if sample_weight is not None:
             weights = _sample_weight_as_stock(sample_weight, X_checked)
@@ -341,67 +301,10 @@ class LinearRegression(BackendMixin, _SkLinearRegression):
         self._set_backend(backend)
         return self
 
-    def predict(self, X):
-        """Predict using the linear model.
-
-        Parameters
-        ----------
-        X : array-like of shape (n_queries, n_features)
-
-        Returns
-        -------
-        y : ndarray of shape (n_queries,) or (n_queries, n_targets)
-            float64.
-        """
-        _check_process()
-        check_is_fitted(self)
-        if getattr(self, "_execution_backend_", None) is not None:
-            # A model whose coef_/intercept_ were set by hand has no recorded
-            # backend; stock scikit-learn predicts from it, and so does this.
-            self._note_inference("predict", shape=_safe_shape(X))
-        return super().predict(X)
-
-
-def _targets_as_stock(y, dtype) -> np.ndarray:
-    """``check_array(y, dtype=X.dtype, ensure_2d=False)`` as stock's _preprocess_data runs it.
-
-    validate_data has already checked a numeric y, so a clean one only needs the
-    cast and one finiteness pass; sparse, string or object targets, and any
-    non-finite value (from a narrowing cast, or None/'nan' in an object or
-    string y, which validate_data does not catch), go through stock's own call
-    for its exact error. It honours ``assume_finite`` as stock does.
-    """
-    if sp.issparse(y) or getattr(y, "dtype", None) is None or y.dtype.kind not in "biuf":
-        return check_array(y, dtype=dtype, ensure_2d=False)
-    y_arr = np.asarray(y, dtype=dtype)
-    if not np.isfinite(y_arr).all():
-        return check_array(y, dtype=dtype, ensure_2d=False)
-    return y_arr
-
-
-def _safe_shape(X) -> tuple[int, ...] | None:
-    shape = getattr(X, "shape", None)
-    if shape is None or len(shape) != 2:
-        return None
-    return (int(shape[0]), int(shape[1]))
-
-
-def _checked_small_arrays(X, y) -> bool:
-    """Check the ordinary NumPy case while sklearn still resets feature metadata."""
-    return (
-        type(X) is np.ndarray and type(y) is np.ndarray
-        and X.ndim == 2 and y.ndim in (1, 2)
-        and X.size > 0 and y.size > 0 and X.shape[0] == y.shape[0]
-        and X.size + y.size <= 65_536
-        and X.dtype in (np.float64, np.float32) and y.dtype == X.dtype
-        and X.dtype.metadata is None and y.dtype.metadata is None
-        and np.isfinite(X).all() and np.isfinite(y).all()
-    )
-
 
 def _count_targets(y) -> int:
     """Estimate target count for dispatch without converting or validating y."""
-    shape = _safe_shape(y)
+    shape = matrix_shape(y)
     if shape is not None:
         return shape[1]
     if isinstance(y, (list, tuple)) and y:

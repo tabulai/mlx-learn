@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import sys
 import textwrap
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -147,7 +149,7 @@ def test_stock_twin_uses_fit_time_parameters(rng):
     model.set_params(algorithm="brute", radius=0.5)
     radii = np.full(len(Q), 0.5)
     model.radius_neighbors(Q, radius=radii)
-    twin = model._knn_query_state_["stock_radius"]
+    twin = model._knn_query_state_["stock"]
     assert twin.algorithm == "auto" and twin.radius == 0.5
 
 
@@ -198,21 +200,22 @@ def test_misaligned_queries(rng, route):
         np.testing.assert_array_equal(a, b)
 
 
-def test_thread_policy_follows_joblib():
+def test_thread_policy_follows_joblib(monkeypatch):
     import os
 
+    from mlxlearn._common import threads
+
     cores = os.cpu_count() or 1
-    assert radius_module.resolve_threads(None) == cores
-    assert radius_module.resolve_threads(-1) == cores
-    assert radius_module.resolve_threads(-2) == max(1, cores - 1)
-    assert radius_module.resolve_threads(3) == 3
+    assert threads.radius_threads() == cores
+    assert threads.radius_threads(-1) == cores
+    assert threads.radius_threads(-2) == max(1, cores - 1)
+    assert threads.radius_threads(-10_000) == 1
+    assert threads.radius_threads(3) == 3
     with tuning_context(radius_threads=2):
-        assert radius_module.resolve_threads(-1) == 2
-
-
-def test_forked_children_run_single_threaded(monkeypatch):
-    monkeypatch.setattr(radius_module, "_FORKED", True)
-    assert radius_module.resolve_threads(None) == 1
+        assert threads.radius_threads(-1) == 2
+        assert threads.radius_threads(8) == 2
+    monkeypatch.setattr(threads, "dispatch_lost", lambda: True)
+    assert threads.radius_threads() == threads.radius_threads(8) == threads.host_threads() == 1
 
 
 def test_missing_extension_reports_unavailable():
@@ -250,3 +253,83 @@ def test_native_vote_buffers_are_checked_without_overflow():
         raw.result_fill_votes(result._capsule if hasattr(result, "_capsule") else result._result,
                               np.zeros(4, np.int64), 2**62, False, np.zeros(0),
                               np.zeros(4, np.int64))
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("radius", [np.inf, 1e200])
+@pytest.mark.parametrize("cls", [NearestNeighbors, patched.NearestNeighbors])
+def test_unlimited_radius_orders_rows_above_the_gemm_cutoff(rng, monkeypatch, cls, radius, native):
+    X, Q = _data(rng, 300, 17, 20)
+    X[::3] = X[0]  # ties are ordered by index
+    monkeypatch.setattr(radius_module, "_GEMM_SCREEN_WORK", 0)
+    if not native:
+        monkeypatch.setattr(radius_module, "native_engine", lambda: None)
+    model = cls(radius=radius).fit(X)
+    with tuning_context(radius_route="brute"):
+        distances, indices = model.radius_neighbors(Q, sort_results=True)
+        graph = model.radius_neighbors_graph(Q, mode="distance", sort_results=True)
+    exact = ((Q[:, None].astype(np.float64) - X[None]) ** 2).sum(-1)
+    for row in range(len(Q)):
+        assert np.all(np.diff(distances[row]) >= 0)
+        np.testing.assert_allclose(distances[row], np.sort(np.sqrt(exact[row])), rtol=1e-14)
+        tied = np.flatnonzero(np.diff(distances[row]) == 0)
+        assert np.all(indices[row][tied] < indices[row][tied + 1])
+        np.testing.assert_array_equal(graph[row].indices, indices[row])
+
+
+def test_radius_state_is_released_without_the_cyclic_collector(rng):
+    X, Q = _data(rng, 500, 3)
+    model = NearestNeighbors(radius=0.5).fit(X)
+    model.radius_neighbors(Q)
+    state = weakref.ref(model._index_._radius_search)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert state() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize(("n", "d", "nq", "integers", "device"), [
+    (3000, 10, 1000, True, "cpu"),
+    (20_000, 20, 1000, False, "cpu"),
+    (3000, 10, 1000, False, "auto"),
+], ids=["integer-gram", "gemm-screen", "density-sample"])
+def test_float64_products_raise_no_false_warnings(rng, n, d, nq, integers, device):
+    # NumPy 2.2 reports the floating-point flags that Accelerate's kernels set by accident.
+    data = rng.integers(-4, 5, (n + nq, d)) if integers else rng.normal(size=(n + nq, d))
+    X, Q = np.split(data.astype(np.float32), [n])
+    with config_context(device=device), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for radius in (1.0, 2.0):
+            NearestNeighbors(radius=radius).fit(X).radius_neighbors(Q, return_distance=False)
+
+
+@pytest.mark.parametrize("mode", ["connectivity", "distance"])
+def test_radius_graph_has_32_bit_indices(rng, mode):
+    # Several scikit-learn estimators reject sparse input with 64-bit indices.
+    X, _ = _data(rng, 300, 3)
+    graph = patched.NearestNeighbors(radius=0.8).fit(X).radius_neighbors_graph(mode=mode)
+    assert graph.indices.dtype == graph.indptr.dtype == np.int32
+    assert graph.data.dtype == np.float64
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+@pytest.mark.parametrize("queries", ["new", "training", "mixed", "empty"])
+def test_float32_target_prediction_dtype(rng, monkeypatch, queries, weights, native):
+    if not native:
+        monkeypatch.setattr(radius_module, "native_engine", lambda: None)
+    X, Q = _data(rng, 400, 3, 30)
+    y = rng.normal(size=400).astype(np.float32)
+    Q = {"new": Q, "training": X[:30], "mixed": np.concatenate([X[:29], Q[:1]]),
+         "empty": Q + np.float32(100)}[queries]
+    options = {"radius": 1.5, "weights": weights}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = sk_neighbors.RadiusNeighborsRegressor(**options).fit(X, y).predict(Q)
+        actual = RadiusNeighborsRegressor(**options).fit(X, y).predict(Q)
+    assert actual.dtype == expected.dtype
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)

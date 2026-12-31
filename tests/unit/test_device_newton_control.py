@@ -31,7 +31,7 @@ def cpu_newton(monkeypatch):
 
     def original_score(X, center, theta, y, sw, total, l2):
         reg = mx.concatenate((mx.full((X.shape[1],), l2), mx.zeros((1,))))
-        loss, gradient, _, _ = _newton._evaluate_fallback(X - center, y, sw, theta,
+        loss, gradient, _, _ = _newton._evaluate(X - center, y, sw, theta,
                                                         mx.array(total), reg)
         # This fixture uses zero centers, so the CPU gradient is also original-coordinate.
         return loss, mx.max(mx.abs(gradient)), gradient, mx.zeros_like(gradient), mx.array(0.0)
@@ -91,7 +91,7 @@ def test_exhausted_budget_is_not_promoted_by_final_gradient_score(cpu_newton):
 
 def test_nonfinite_candidate_gradient_never_replaces_last_accepted_parameters(cpu_newton, monkeypatch):
     X, center, y, weights = _problem((0, 1, 1, 1))
-    original_evaluate = _newton._evaluate_fallback
+    original_evaluate = _newton._evaluate
     evaluations = 0
 
     def broken_candidate(*args):
@@ -102,7 +102,7 @@ def test_nonfinite_candidate_gradient_never_replaces_last_accepted_parameters(cp
             gradient = mx.full_like(gradient, float("nan"))
         return loss, gradient, curvature, logits
 
-    monkeypatch.setattr(_newton, "_evaluate_fallback", broken_candidate)
+    monkeypatch.setattr(_newton, "_evaluate", broken_candidate)
     # The final independent certificate remains finite; it must not conceal
     # the candidate failure or turn the initial parameter into convergence.
     monkeypatch.setattr(_newton, "score_original", lambda *_a: (

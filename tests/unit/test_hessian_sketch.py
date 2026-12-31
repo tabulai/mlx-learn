@@ -141,7 +141,7 @@ def test_native_seed_history_and_device_output(weight_mode):
         owners = (caps, *values, seed_caps, hs, hy, hc, device_caps, center, output)
         groups, fg, rows = 2, 1, 16
         blocks = (n + (groups // fg) * rows - 1) // ((groups // fg) * rows)
-        source = native_command._source(n, d, d + 1, 10, 8, blocks, groups, rows, fg, weighted)
+        source = native_command._source(d, d + 1, 10, 8, groups, rows, fg, weighted)
         weighted_argument = (1,) if weighted else ()
         # Match the bridge's stricter internal weighted tolerance while still
         # certifying the returned model against the original requested tol.

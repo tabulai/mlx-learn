@@ -618,9 +618,7 @@ PyObject* fit_forest(PyObject*, PyObject* args) {
     }
     if (random_splitter && (has_sw || balanced_subsample)) Py_RETURN_NONE;
 
-    const int workers = (n_threads > 0)
-        ? mlx_radius::clamp_threads(n_threads)
-        : int(std::max(1u, std::thread::hardware_concurrency()));
+    const int workers = thread_limit(n_threads);
 
     ForestParams base_params{};
     base_params.max_depth = max_depth;
@@ -1760,6 +1758,9 @@ struct MetalForestPlan {
     std::uint32_t n_features = 0;
     std::uint32_t n_classes = 0;
     std::uint32_t payload_width = 0;
+    // Every leaf probability is a multiple of 2**-10 and the forest is small
+    // enough that float32 class sums never round (for example, pure leaves).
+    bool exact_sums = false;
 };
 
 void destroy_metal_plan(PyObject* capsule) {
@@ -1892,9 +1893,7 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
 
     if (total_nodes > std::size_t(INT32_MAX)) return PyErr_NoMemory();
 
-    const int workers = (n_threads > 0)
-        ? mlx_radius::clamp_threads(n_threads)
-        : int(std::max(1u, std::thread::hardware_concurrency()));
+    const int workers = thread_limit(n_threads);
 
     std::unique_ptr<MetalForestPlan> plan;
     std::exception_ptr error;
@@ -1951,8 +1950,14 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                     loff += (node_counts[std::size_t(t)] + 1u) / 2u;
                 }
 
+                std::atomic<bool> rounds{n_trees > 8192};
                 parallel_for(std::size_t(n_trees), std::min(workers, int(n_trees)),
                              double(total_nodes) * 18., [&](std::size_t t) {
+                    bool coarse = true;
+                    const auto leaf_prob = [&](double p) {
+                        coarse = coarse && p * 1024. == std::floor(p * 1024.);
+                        return split_df(p);
+                    };
                     const char* bytes = packed_ptrs[t];
                     const std::size_t count = node_counts[t];
                     const std::size_t max_leaves = (count + 1u) / 2u;
@@ -1998,10 +2003,10 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                 } else {
                                     p0 = vals[std::size_t(id) * 2u];
                                     const std::size_t lidx = base_leaf + leaf_local;
-                                    lp_dst[lidx] = split_df(vals[std::size_t(id) * 2u + 1u]);
+                                    lp_dst[lidx] = leaf_prob(vals[std::size_t(id) * 2u + 1u]);
                                     mn.child = std::uint32_t(lidx + 1u);
                                 }
-                                const Float2 df = split_df(p0);
+                                const Float2 df = leaf_prob(p0);
                                 std::memcpy(&mn.lo, &df.x, 4);
                                 std::memcpy(&mn.hi, &df.y, 4);
                             } else if (n_classes == 1) {
@@ -2017,15 +2022,15 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                                     if (f64_c) {
                                         const double* sp = cnt64 + std::size_t(id) * std::size_t(n_classes);
                                         for (int c = 0; c < n_classes; ++c) tot += sp[c];
-                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(sp[c] / tot);
+                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = leaf_prob(sp[c] / tot);
                                     } else {
                                         const std::int32_t* sp = cnt32 + std::size_t(id) * std::size_t(n_classes);
                                         for (int c = 0; c < n_classes; ++c) tot += double(sp[c]);
-                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(double(sp[c]) / tot);
+                                        for (int c = 0; c < n_classes; ++c) dst_p[c] = leaf_prob(double(sp[c]) / tot);
                                     }
                                 } else {
                                     const double* src_p = vals + std::size_t(id) * std::size_t(n_classes);
-                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = split_df(src_p[c]);
+                                    for (int c = 0; c < n_classes; ++c) dst_p[c] = leaf_prob(src_p[c]);
                                 }
                             }
                             ++leaf_local;
@@ -2066,7 +2071,9 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
                         d64[i] = mn;
                     }
                     if (ids.size() != count) throw InputError("unreachable tree nodes");
+                    if (!coarse) rounds.store(true, std::memory_order_relaxed);
                 });
+                plan->exact_sums = !rounds.load(std::memory_order_relaxed);
             }
         } catch (...) {
             error = std::current_exception();
@@ -2079,6 +2086,12 @@ PyObject* prepare_query(PyObject*, PyObject* args) {
     PyObject* capsule = PyCapsule_New(plan.get(), metal_query_capsule, destroy_metal_plan);
     if (capsule) plan.release();
     return capsule;
+}
+
+PyObject* sums_are_exact(PyObject*, PyObject* capsule) {
+    const auto* plan = static_cast<const MetalForestPlan*>(PyCapsule_GetPointer(capsule, metal_query_capsule));
+    if (!plan) return nullptr;
+    return PyBool_FromLong(plan->exact_sums);
 }
 
 // Output buffer pool matching _tree_metal_query.mm for zero-copy shared output views.
@@ -2273,6 +2286,8 @@ PyMethodDef methods[] = {
      "Train a dense Gini forest with best or randomized thresholds."},
     {"prepare_query", prepare_query, METH_VARARGS,
      "Upload compact flat BFS forest query buffers to Metal shared memory."},
+    {"sums_are_exact", sums_are_exact, METH_O,
+     "Whether class sums of this plan never round, so labels need no recheck."},
     {"predict_forest", predict_forest, METH_VARARGS,
      "Validate coordinates and traverse all trees on Metal for predict, predict_proba, or apply."},
     {nullptr, nullptr, 0, nullptr},
@@ -2288,5 +2303,8 @@ PyMODINIT_FUNC PyInit__forest_metal() {
     output_type.tp_as_buffer = &output_buffer_api;
     output_type.tp_flags = Py_TPFLAGS_DEFAULT;
     if (PyType_Ready(&output_type) < 0) return nullptr;
-    return PyModule_Create(&module);
+    PyObject* created = PyModule_Create(&module);
+    // The version that the load_extension call in Python expects.
+    if (created && PyModule_AddIntConstant(created, "INTERFACE", 2) < 0) Py_CLEAR(created);
+    return created;
 }

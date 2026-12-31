@@ -160,7 +160,7 @@ Every row needs its second-nearest distance. The dense assignment kernels
 return it from the search they already do: each keeps the second-smallest
 score next to the smallest one in registers, so no distance is computed
 twice. Two more Metal kernels accumulate the removal cost and axis sums of a
-batch (one SIMD group per row, float32 atomics as for the centroid sums) and
+batch (one SIMD group per row, exact sums as for the centroids) and
 apply their EMA and normalize the axes (one SIMD group per centroid). The
 selection of moves is a few sorts over the centroids on the GPU and reads
 nothing back to the host. Training keeps three more float32 tables of the
@@ -247,18 +247,18 @@ epoch, −0.20%, −0.62%, −0.20% and −0.56% at two and −0.32%, −0.55%, 
 and −0.55% at three. There 35 of 36 seed-level comparisons favoured the cost
 rule; the other was +0.01%.
 
-A one-epoch fit gains most from following every split, because its closing
-pass is the whole fit: with the first later split alone (releases 0.1.8 to
-0.1.12) the one-epoch changes were −0.88%, −1.39%, −0.35%, −1.38% and −0.84%
-in the order of the table. All 15 one-epoch fits are lower now, by 0.03–0.31%
-and 0.15% on average. Two fits with one seed can end a few hundredths of a
-percent apart, so one such difference measures little; that all fifteen went
-one way does, and their average is what the two closings differ by when both
-are scored on one training run (0.15% at one epoch, lower in all ten runs).
-From two epochs up few rows of the closing pass have more than one split to
-follow: the 18 of 30 fits that made as many moves as before changed by
-0.001% at most, and the others by up to 0.06% in either direction, as
-repeated fits do.
+A one-epoch fit gains most from following every split, because its closing pass
+is the whole fit: with the first later split alone (releases 0.1.8 to 0.1.12)
+the one-epoch changes were −0.88%, −1.39%, −0.35%, −1.38% and −0.84% in the
+order of the table. All 15 one-epoch fits are lower now, by 0.03–0.31% and
+0.15% on average. Before batch sums became exact, two fits with one seed could
+end a few hundredths of a percent apart, so one such difference measures
+little; that all fifteen went one way does, and their average is what the two
+closings differ by when both are scored on one training run (0.15% at one
+epoch, lower in all ten runs). From two epochs up few rows of the closing pass
+have more than one split to follow: the 18 of 30 fits that made as many moves
+as before changed by 0.001% at most, and the others by up to 0.06% in either
+direction, as repeated fits did.
 
 The differences are tenths of a percent. They matter because error falls so
 slowly with more epochs: the mass rule needs 1.4–1.8 epochs to match one epoch
@@ -311,8 +311,8 @@ take 6–11% longer at one epoch and 1–6% longer at two.
   visited are the initial centroids themselves and their removal costs start
   at zero. `revival="mass"` keeps the pinned reference's seed rule for every
   seed.
-- Batch sums are float32 atomics, as everywhere in this estimator, so repeated
-  fits agree to rounding only.
+- Batch sums are exact fixed-point totals, as everywhere in this estimator, so
+  a fixed `random_state` repeats a fit bit for bit on the same machine.
 
 ### Limits
 
@@ -456,7 +456,7 @@ even though computation is tiled.
 GPU row permutations require at most `2**31 - 1` input rows. Centroid and
 statistical-batch element counts must each fit unsigned 32-bit indexing;
 oversized configurations raise an error rather than wrapping their indices.
-Statistical batches are limited to `2**24` rows so float32 atomic counts remain
+Statistical batches are limited to `2**24` rows so float32 counts remain
 exact. Larger datasets remain supported through multiple statistical batches.
 
 ## Reproducing measurements

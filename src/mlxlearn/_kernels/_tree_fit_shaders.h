@@ -34,7 +34,7 @@ struct FrontierConfig {
     uint row_mask;
     uint num_cols;
     uint out_offset;
-    uint pad;
+    uint any_gap;   // split any distinct values (scikit-learn 1.7)
 };
 
 struct BestCut {
@@ -50,8 +50,9 @@ inline uint order_key(float v) {
     return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
 }
 
-inline bool valid_gap(float lo, float hi) {
-    return order_key(hi) > order_key(lo + 1.e-7f);
+// Keys compare subnormal values that shader arithmetic would flush to zero.
+inline bool valid_gap(float lo, float hi, uint any_gap) {
+    return order_key(hi) > (any_gap ? order_key(lo) : order_key(lo + 1.e-7f));
 }
 
 inline float ambiguity_margin(float best1, uint k, uint n) {
@@ -83,6 +84,7 @@ struct SimdSideState {
     uint best_cut;
     float best_lo;
     float best_hi;
+    uint any_gap;
 };
 
 template <uint K>
@@ -119,7 +121,7 @@ inline void simd_flush_one(thread SimdSideState& st,
         const uint votes0 = uint(ulong(simd_ballot(l_cur == 0u)));
         const uint l0 = carry[0] + popcount(votes0 & below);
         carry[0] += popcount(votes0);
-        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
+        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur, st.any_gap)) {
             const float fd = float(as_type<int>(n * l0 - cut * tot_reg[0]));
             s = (fd * fd) / (float(cut) * float(n - cut));
         }
@@ -155,7 +157,7 @@ inline void simd_flush_one(thread SimdSideState& st,
             const float fd = float(as_type<int>(n * lc - cut * tc));
             sum_d2 = fma(fd, fd, sum_d2);
         }
-        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
+        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur, st.any_gap)) {
             s = sum_d2 / (float(cut) * float(n - cut));
         }
         const float fmax = simd_max(s);
@@ -201,7 +203,7 @@ inline float simd_emit(thread const SimdSideState& st,
                        device BestCut* best_out,
                        device uint* counts_out,
                        uint side_slot, uint k, uint n) {
-    if (!valid_gap(st.first_v, st.prev_v)) {
+    if (!valid_gap(st.first_v, st.prev_v, st.any_gap)) {
         return as_type<float>(0x7fc00000u);
     }
     if (isfinite(st.best1)) {
@@ -267,8 +269,8 @@ inline void frontier_simd_impl(device const Entry* src,
 
     uint carryL[CM] = {};
     uint carryR[CM] = {};
-    SimdSideState stL = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, 0u, 0.f, 0.f};
-    SimdSideState stR = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, 0u, 0.f, 0.f};
+    SimdSideState stL = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, 0u, 0.f, 0.f, cfg.any_gap};
+    SimdSideState stR = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, 0u, 0.f, 0.f, cfg.any_gap};
     uint woffL = 0u, woffR = 0u;
 
     threadgroup float* vL = sh.valL[simd];
@@ -357,6 +359,7 @@ struct TgSideState {
     float prev_v;
     float best1;
     float best2;
+    uint any_gap;
 };
 
 struct TgWinner {
@@ -415,7 +418,7 @@ inline void tg_flush_one(thread TgSideState& st,
         const uint sg_pre = (simd > 0u ? c0 : 0u) + (simd > 1u ? c1 : 0u) + (simd > 2u ? c2 : 0u);
         const uint l0 = carry[0] + sg_pre + popcount(votes0 & below);
         carry[0] += c0 + c1 + c2 + c3;
-        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
+        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur, st.any_gap)) {
             const float fd = centered_diff(n, l0, cut, tot_reg[0]);
             s = (fd * fd) / (float(cut) * float(n - cut));
         }
@@ -471,7 +474,7 @@ inline void tg_flush_one(thread TgSideState& st,
             const float fd = centered_diff(n, lc, cut, tc);
             sum_d2 = fma(fd, fd, sum_d2);
         }
-        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur)) {
+        if (ok && cut >= minleaf && n - cut >= minleaf && valid_gap(v_prev, v_cur, st.any_gap)) {
             s = sum_d2 / (float(cut) * float(n - cut));
         }
         const float sm1 = simd_max(s);
@@ -537,7 +540,7 @@ inline float tg_emit(thread const TgSideState& st,
                      device BestCut* best_out,
                      device uint* counts_out,
                      uint side_slot, uint k, uint n) {
-    if (!valid_gap(st.first_v, st.prev_v)) {
+    if (!valid_gap(st.first_v, st.prev_v, st.any_gap)) {
         return as_type<float>(0x7fc00000u);
     }
     if (isfinite(st.best1)) {
@@ -602,8 +605,8 @@ inline void frontier_tg_impl(device const Entry* src,
 
     uint carryL[CM] = {};
     uint carryR[CM] = {};
-    TgSideState stL = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY};
-    TgSideState stR = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY};
+    TgSideState stL = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, cfg.any_gap};
+    TgSideState stR = {0u, 0u, 0.f, 0.f, -INFINITY, -INFINITY, cfg.any_gap};
     uint woffL = 0u, woffR = 0u;
 
     for (uint at = 0u; at < size; at += 128u) {

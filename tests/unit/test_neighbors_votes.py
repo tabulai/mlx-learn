@@ -6,6 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlxlearn_device import _neighbors_votes
 from mlxlearn_device._neighbors_votes import class_predictions, class_probabilities
 
 
@@ -121,3 +122,30 @@ def test_infinite_distances_have_zero_weight_and_all_infinite_rows_are_invalid(d
     assert np.asarray(probabilities)[0, 0] == 1
     assert np.isnan(np.asarray(probabilities)[1]).all()
     np.testing.assert_array_equal(np.asarray(predictions), [0, -1])
+
+
+@pytest.mark.parametrize("n_classes,k", [(40, 7), (3, 65), (40, 65)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_large_batches_are_split_below_the_metal_grid_limit(monkeypatch, n_classes, k, weighted):
+    rng = np.random.default_rng(7)
+    targets = mx.array(rng.integers(n_classes, size=500, dtype=np.int32))
+    indices = mx.array(rng.integers(500, size=(83, k), dtype=np.int32))
+    distances = mx.array(rng.random((83, k), dtype=np.float32)) if weighted else None
+    with mx.stream(mx.gpu):
+        whole = np.array(class_probabilities(indices, targets, n_classes, distances))
+        monkeypatch.setattr(_neighbors_votes, "_GRID_MAX", 32 * n_classes * 10 + 5)
+        split = np.array(class_probabilities(indices, targets, n_classes, distances))
+    np.testing.assert_array_equal(split, whole)
+
+
+def test_many_queries_with_many_neighbors_and_classes():
+    # rows * classes * 32 exceeds the largest Metal grid.
+    rows, k, n_classes = 70_000, 100, 1000
+    rng = np.random.default_rng(8)
+    targets = rng.integers(n_classes, size=5000, dtype=np.int32)
+    indices = rng.integers(5000, size=(rows, k), dtype=np.int32)
+    with mx.stream(mx.gpu):
+        predictions = np.array(class_predictions(mx.array(indices), mx.array(targets), n_classes))
+    sample = slice(None, None, 7001)
+    np.testing.assert_array_equal(
+        predictions[sample], _reference(indices[sample], targets, n_classes, None, False)[1])

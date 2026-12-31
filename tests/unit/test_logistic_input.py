@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from mlxlearn._common.device import gpu_available, use_device
-from mlxlearn._kernels.logistic_input import prepare_centered
+from mlxlearn._kernels.logistic_input import _center_copy, prepare_centered
 from mlxlearn._solvers.lbfgs import LBFGSConfig
 from mlxlearn._solvers.logistic import _native_binary_objective
 from mlxlearn._solvers.native_logistic import initial, initial_from_parts, minimize_binary
@@ -33,6 +33,23 @@ def _reference_initial(design, y, weights, denominator, intercept):
         gradient = np.append(gradient, residual.sum() / denominator)
         diagonal = np.append(diagonal, 0.25 * weights.sum() / denominator)
     return gradient, diagonal.mean()
+
+
+@pytest.mark.parametrize("small", [0, 1])  # 0 is for matrices of 2**32 values and more
+@pytest.mark.parametrize("width", [5, 300])
+def test_centered_copy_subtracts_the_center_of_each_column(width, small):
+    rng = np.random.default_rng(11)
+    rows = 4099 // width + 7
+    X, center = rng.normal(size=(rows, width)).astype(np.float32), rng.normal(size=width).astype(np.float32)
+    blocks = (X.size + 1023) // 1024
+    owned, flags = _center_copy(
+        inputs=[mx.array(X), mx.array(center), *(mx.array(v, dtype=mx.uint32) for v in (rows, blocks, blocks, width))],
+        template=[("CENTER", 1), ("SMALL", small)],
+        grid=(blocks * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[X.shape, (blocks,)], output_dtypes=[mx.float32, mx.uint32],
+    )
+    np.testing.assert_array_equal(np.asarray(owned), X - center)
+    assert np.asarray(flags).all()
 
 
 @pytest.mark.parametrize("width", [1, 31, 32, 33, 1024])

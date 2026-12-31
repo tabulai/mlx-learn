@@ -6,20 +6,29 @@ what patching *cannot* do.
 
 from __future__ import annotations
 
+import importlib
 import pickle
 import subprocess
 import sys
 import textwrap
+import warnings
 
 import numpy as np
 import pytest
 import sklearn.linear_model
 import sklearn.neighbors
 import sklearn.svm
+from sklearn.exceptions import NotFittedError
 
 import mlxlearn
-from mlxlearn.exceptions import MLXLearnPatchWarning
-from mlxlearn.patching import get_patch_map, is_patched, patch_names, patched_estimators
+from mlxlearn.exceptions import MLXLearnFallbackWarning, MLXLearnPatchWarning
+from mlxlearn.patching import (
+    ESTIMATOR_REGISTRY,
+    get_patch_map,
+    is_patched,
+    patch_names,
+    patched_estimators,
+)
 
 # ----------------------------------------------------------------------------------
 # the locked two-liner
@@ -218,6 +227,17 @@ def test_registry_contains_only_gated_estimators():
     }
 
 
+def test_registry_names_the_release_that_first_patched_each_estimator():
+    since = {name.rsplit(".", 1)[1]: entry["since"] for name, entry in get_patch_map().items()}
+    first = ["NearestNeighbors", "KNeighborsClassifier", "KNeighborsRegressor", "LogisticRegression", "SVC"]
+    assert since == {
+        **dict.fromkeys(first, "0.1.0"),
+        "PCA": "0.1.2",
+        **dict.fromkeys(["RadiusNeighborsClassifier", "RadiusNeighborsRegressor", "LinearRegression"], "0.1.7"),
+        **dict.fromkeys(["ElasticNet", "Lasso", "Ridge"], "0.1.9"),
+    }
+
+
 @pytest.mark.parametrize(
     "name", ["SVR", "NuSVR", "NuSVC", "RandomForestClassifier", "ExtraTreesClassifier", "KMeans"]
 )
@@ -256,6 +276,26 @@ def test_patched_estimator_falls_back_for_capability_mismatch(small_classificati
     assert event is not None
     events = [e for e in mlxlearn.get_backend_diagnostics() if e.fallback]
     assert any("algorithm" in e.reason for e in events)
+
+
+@pytest.mark.parametrize("X", [
+    ["ab", "a", "c", "cd", "ba", "d"],
+    [[1, 2, 3], [1, 2], [4], [4, 5], [1], [5]],
+    [[1.0, 2.0], [2.0, 1.0], [3.0, 4.0], [4.0, 3.0], [1.0, 1.0], [3.0, 3.0]],
+], ids=["strings", "ragged", "numbers"])
+def test_a_callable_kernel_gets_the_samples_of_the_caller(X, recwarn):
+    """scikit-learn hands any sequence to such a kernel, whatever its samples are."""
+    mlxlearn.patch_sklearn()
+    seen = set()
+
+    def shared(a, b):
+        seen.update(map(type, (a, b, a[0], b[0])))
+        return np.array([[float(len(set(p) & set(q))) for q in b] for p in a])
+
+    y = [1, 1, 0, 0, 1, 0]
+    model = sklearn.svm.SVC(kernel=shared).fit(X, y)
+    assert model.predict(X).tolist() == y
+    assert seen == {list, type(X[0])}
 
 
 def test_layer1_raises_where_layer2_falls_back(small_classification_data):
@@ -378,3 +418,105 @@ def test_patched_linear_classes_resolve_from_the_previous_pickle_module():
 
     assert pickle.loads(b"cmlxlearn.patching._estimators\nLasso\n.") is Lasso
     assert pickle.loads(b"cmlxlearn.patching._estimators\nElasticNet\n.") is ElasticNet
+
+
+@pytest.mark.parametrize(
+    "name, estimator, tuning",
+    [("svm", "SVC", "svc"), ("linear_model", "LogisticRegression", "logreg")],
+)
+def test_negative_sample_weights_are_left_to_stock(small_classification_data, name, estimator, tuning):
+    """The dual of a negatively weighted SVC has an infeasible box, and stock drops such rows."""
+    import importlib
+
+    from mlxlearn._common.config import tuning_context
+
+    module = importlib.import_module(f"sklearn.{name}")
+    X, y = small_classification_data
+    weights = np.ones(len(X))
+    weights[::5] = -1.0
+    expected = getattr(module, estimator)().fit(X, y, sample_weight=weights).decision_function(X)
+    mlxlearn.patch_sklearn(estimator)
+
+    def fit():
+        return getattr(module, estimator)().fit(X, y, sample_weight=weights)
+
+    # A small fit is scikit-learn's anyway, so there is nothing to report.
+    with warnings.catch_warnings(), mlxlearn.config_context(fallback_policy="raise"):
+        warnings.simplefilter("error", mlxlearn.MLXLearnFallbackWarning)
+        small = fit()
+    with tuning_context(**{f"{tuning}_min_samples": 1, f"{tuning}_min_work": 1}):
+        with pytest.warns(mlxlearn.MLXLearnFallbackWarning, match="negative"):
+            large = fit()
+        with mlxlearn.config_context(fallback_policy="raise"), pytest.raises(
+            mlxlearn.CapabilityError, match="negative"
+        ):
+            fit()
+    for model in (small, large):
+        assert model.execution_backend_ == "sklearn"
+        np.testing.assert_allclose(model.decision_function(X), expected)
+
+
+@pytest.mark.parametrize(
+    "name, params, calls",
+    [
+        ("linear_model.LogisticRegression", {}, ("predict", "decision_function", "predict_proba")),
+        ("linear_model.Ridge", {}, ("predict",)),
+        ("linear_model.Lasso", {"alpha": 0.01}, ("predict",)),
+        ("decomposition.PCA", {"n_components": 3}, ("transform", "score_samples")),
+        ("svm.SVC", {}, ("predict", "decision_function")),
+        ("neighbors.KNeighborsClassifier", {}, ("predict", "predict_proba", "kneighbors")),
+        ("neighbors.RadiusNeighborsRegressor", {"radius": 9.0}, ("predict", "radius_neighbors")),
+    ],
+)
+def test_attributes_set_by_hand_predict_as_in_stock(small_classification_data, name, params, calls):
+    """Loading saved coefficients into a fresh estimator, as federated training does."""
+    import importlib
+
+    module_name, estimator = name.split(".")
+    module = importlib.import_module(f"sklearn.{module_name}")
+    X, y = small_classification_data
+    fitted = getattr(module, estimator)(**params).fit(X, y)
+    mlxlearn.patch_sklearn(estimator)
+    model = getattr(module, estimator)(**params)
+    with pytest.raises(NotFittedError):
+        getattr(model, calls[0])(X)
+    for attribute, value in vars(fitted).items():
+        if attribute not in params:
+            setattr(model, attribute, value)
+    for call in calls:
+        actual, expected = getattr(model, call)(X[:20]), getattr(fitted, call)(X[:20])
+        if not isinstance(expected, tuple):
+            actual, expected = (actual,), (expected,)
+        for ours, stock in zip(actual, expected, strict=True):
+            for our_row, stock_row in zip(ours, stock, strict=True):
+                np.testing.assert_array_equal(our_row, stock_row)
+
+
+@pytest.mark.parametrize(
+    "spec", [spec for spec in ESTIMATOR_REGISTRY if not spec.name.endswith("SVC")], ids=lambda spec: spec.name
+)
+def test_tables_with_only_sparse_columns(spec):
+    """scikit-learn converts such a table, like pandas.get_dummies(sparse=True) gives, to a sparse matrix.
+
+    Only its SVC then fails on it.
+    """
+    pd = pytest.importorskip("pandas")
+    module, name = spec.name.rsplit(".", 1)
+    rng = np.random.default_rng(0)
+    raw = pd.DataFrame({"a": rng.choice(list("abcdefghijkl"), 900), "b": rng.integers(0, 40, 900).astype(str)})
+    table = pd.get_dummies(raw, sparse=True, dtype=float)
+    y = table.to_numpy() @ rng.normal(size=table.shape[1])
+    y = (y > 0).astype(int) if name.endswith("Classifier") or name == "LogisticRegression" else y
+    options = {"radius": 2.0} if name.startswith("Radius") else {}
+
+    def run():
+        model = getattr(importlib.import_module(module), name)(**options).fit(table, y)
+        if name == "NearestNeighbors":
+            return model.kneighbors(table[:30])[0]
+        return model.transform(table[:30]) if name == "PCA" else model.predict(table[:30])
+
+    expected = run()
+    mlxlearn.patch_sklearn(name)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", MLXLearnFallbackWarning)
+        np.testing.assert_allclose(run(), expected, atol=1e-6)

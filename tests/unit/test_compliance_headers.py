@@ -25,6 +25,14 @@ def _repository(tmp_path, monkeypatch, *, path=SOURCE, text=None, notices=None):
     return source
 
 
+@pytest.mark.parametrize("package", ["mlxlearn", "mlxlearn_common", "mlxlearn_device"])
+def test_private_scikit_learn_imports_are_found_in_every_package(tmp_path, monkeypatch, package):
+    text = "from sklearn.utils._openmp_helpers import something\n"
+    source = _repository(tmp_path, monkeypatch, path=f"src/{package}/module.py", text=text)
+    result = compliance.check_private_imports([source])
+    assert result.checked == 1 and not result.ok
+
+
 def _notice(path=SOURCE, header=None, section=1):
     title = "Copied or derived source" if section == 1 else "Runtime dependencies"
     return f"## {section}. {title}\n\n`{path}` retains `{header or _header()}` under MIT.\n"

@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
+from mlxlearn_common._mlx import default_device
+
 
 @dataclass(frozen=True)
 class DualityGapResult:
@@ -100,7 +102,7 @@ def logistic_duality_gap(
             raise ValueError(f"{name} must be a normal positive float32 value")
     if device not in (mx.cpu, mx.gpu):
         raise ValueError("device must select the MLX CPU or GPU")
-    with mx.stream(device):
+    with default_device("gpu" if device == mx.gpu else "cpu"):
         intercept = theta.size == d + 1
         raw = X @ theta[:d] if logits is None else logits
         if logits is None and intercept:

@@ -61,7 +61,7 @@ inline void build_qrow_blocked(const std::uint8_t* __restrict qcol,
     const std::size_t n = std::size_t(n_rows);
     const std::size_t d = std::size_t(n_features);
     constexpr std::size_t block_rows = 256u;
-    parallel_for((n + block_rows - 1u) / block_rows, workers, double(n) * double(d) * 2.,
+    parallel_for((n + block_rows - 1u) / block_rows, workers, double(n) * double(d) * .8,
         [&](std::size_t blk) {
             const std::size_t r0 = blk * block_rows;
             const std::size_t r1 = std::min(r0 + block_rows, n);
@@ -283,7 +283,7 @@ struct FastU8CpuDataset {
         auto* __restrict qr = columns_only ? nullptr : qrow.data();
         std::atomic<bool> failed{false};
         constexpr std::size_t block_rows = 256;
-        parallel_for((n + block_rows - 1) / block_rows, workers, double(nd) * 3., [&](std::size_t blk) {
+        parallel_for((n + block_rows - 1) / block_rows, workers, double(nd) * 1.5, [&](std::size_t blk) {
             const std::size_t stop = std::min(n, (blk + 1) * block_rows);
             const auto start = blk * block_rows;
             if (failed.load(std::memory_order_relaxed)) return;
@@ -335,7 +335,7 @@ struct FastU8CpuDataset {
         very_sparse.resize(d);
         csc_nnz.resize(d);
         csc_off.resize(d + 1);
-        parallel_for(d, workers, double(nd), [&](std::size_t f) {
+        parallel_for(d, workers, double(nd) * .06, [&](std::size_t f) {
             const auto* col = qc + f * n;
             std::uint8_t lo = 255, hi = 0;
             std::size_t nz = 0, i = 0;
@@ -2254,7 +2254,7 @@ inline PyObject* pack_trees_to_python(const std::vector<BuiltTree>& trees,
     if (total_bytes >= (2u << 20) && workers > 1 && n_estimators > 1) {
         Py_BEGIN_ALLOW_THREADS
         parallel_for(std::size_t(n_estimators), std::min(workers, n_estimators),
-                     double(total_bytes) * 0.5, [&](std::size_t i) {
+                     double(total_bytes) * .1, [&](std::size_t i) {
             const auto& bt = trees[i];
             const auto& jb = jobs[i];
             if (jb.p_bytes) std::memcpy(jb.p_dst, bt.nodes.data(), jb.p_bytes);

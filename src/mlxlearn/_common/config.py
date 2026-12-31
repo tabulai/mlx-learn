@@ -253,11 +253,9 @@ class Tuning:
             not isinstance(self.lbfgs_sketch_size, int) or
             not 0 <= self.lbfgs_sketch_size <= min(self.lbfgs_history, 32)):
             raise ValueError("lbfgs_sketch_size must be an integer between 0 and min(lbfgs_history, 32)")
-        if self.radius_route not in ("auto", "tree", "brute", "metal", "stock"):
-            raise ValueError(
-                "radius_route must be one of 'auto', 'tree', 'brute', 'metal', 'stock'; "
-                f"got {self.radius_route!r}"
-            )
+        _validate_choice("force_backend", self.force_backend or "", ("", "mlx", "cpu", "sklearn"))
+        _validate_choice("radius_route", self.radius_route,
+                         ("auto", "tree", "brute", "metal", "stock"))
         if not 0.0 < self.smo_kernel_cache_fraction <= 1.0:
             raise ValueError(
                 "smo_kernel_cache_fraction must be in (0, 1], got "
@@ -393,6 +391,6 @@ def reset_config() -> None:
 
 
 # Importable so a test can assert the public surface has not silently grown. The
-# plan fixes this list at six entries; the 50 environment variables of the
-# ancestor do not get to become 50 public options by accident.
+# list grows only on purpose; the 50 environment variables of the ancestor do not
+# get to become 50 public options by accident.
 PUBLIC_CONFIG_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(Config))

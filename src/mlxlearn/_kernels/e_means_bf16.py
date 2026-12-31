@@ -19,12 +19,16 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mlxlearn_device._mlx_release import metal_kernel
+
 _UINT32_MAX = 2**32 - 1
 _SCRATCH_BYTES = 256 * 1024**2
+
 
 # Copyright © 2024 Apple Inc.
 # Modified for mlxlearn: native BF16 loads and fused centroid argmin, 2026-11-14.
 _TILE_SOURCE = r"""
+    const uint N = uint(x_shape[0]);
 
     constexpr uint TM = BM / (8 * WM);
     constexpr uint TN = BN / (8 * WN);
@@ -56,7 +60,7 @@ _TILE_SOURCE = r"""
         // Match its reduction order even when scores differ by one ulp.
         uint f0 = sizeof(T) == sizeof(float) && D % BK
                   ? (step == 0 ? D - D % BK : step - BK) : step;
-        if constexpr (VECTOR_LOAD) {
+        {
             constexpr uint AV = BM * BK / THREADS;
             constexpr uint BV = BN * BK / THREADS;
             constexpr uint AC = BK / AV, BC = BK / BV;
@@ -66,7 +70,7 @@ _TILE_SOURCE = r"""
             #pragma clang loop unroll(full)
             for (uint i = 0; i < BM; i += AR) {
                 uint r = i + tid / AC, f = (tid % AC) * AV;
-                if (NATIVE && r0 + r < N && f0 + f + AV <= D) {
+                if (r0 + r < N && f0 + f + AV <= D) {
                     *reinterpret_cast<threadgroup AVector*>(xs + r * LD + f) =
                         emeans_bf16_load_vector<AVector>(x + (r0 + r) * D + f0 + f);
                 } else {
@@ -78,7 +82,7 @@ _TILE_SOURCE = r"""
             #pragma clang loop unroll(full)
             for (uint i = 0; i < BN; i += BR) {
                 uint c = i + tid / BC, f = (tid % BC) * BV;
-                if (NATIVE && c0 + c < K && f0 + f + BV <= D) {
+                if (c0 + c < K && f0 + f + BV <= D) {
                     *reinterpret_cast<threadgroup BVector*>(cs + c * LD + f) =
                         emeans_bf16_load_vector<BVector>(centers + (c0 + c) * D + f0 + f);
                 } else {
@@ -87,15 +91,6 @@ _TILE_SOURCE = r"""
                         cs[c * LD + f + j] = c0 + c < K && f0 + f + j < D ? T(centers[(c0 + c) * D + f0 + f + j]) : T(0);
                 }
             }
-        } else {
-            for (uint i = tid; i < BM * BK; i += THREADS) {
-                uint r = i / BK, f = i % BK;
-                xs[r * LD + f] = r0 + r < N && f0 + f < D ? T(x[(r0 + r) * D + f0 + f]) : T(0);
-            }
-            for (uint i = tid; i < BN * BK; i += THREADS) {
-                uint c = i / BK, f = i % BK;
-                cs[c * LD + f] = c0 + c < K && f0 + f < D ? T(centers[(c0 + c) * D + f0 + f]) : T(0);
-            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
@@ -103,21 +98,13 @@ _TILE_SOURCE = r"""
             metal::simdgroup_matrix<T,8,8> aa[TM], bb[TN];
             #pragma clang loop unroll(full)
             for (uint m = 0; m < TM; ++m) {
-                if constexpr (MANUAL) {
-                    uint offset = ((m * WM + wm) * 8 + fm_load) * LD + f + fn_load;
-                    reinterpret_cast<thread metal::vec<T,2>&>(aa[m].thread_elements()) = metal::vec<T,2>(xs[offset],xs[offset+1]);
-                } else {
-                    metal::simdgroup_load(aa[m], xs + (m * WM + wm) * 8 * LD + f, LD);
-                }
+                uint offset = ((m * WM + wm) * 8 + fm_load) * LD + f + fn_load;
+                reinterpret_cast<thread metal::vec<T,2>&>(aa[m].thread_elements()) = metal::vec<T,2>(xs[offset],xs[offset+1]);
             }
             #pragma clang loop unroll(full)
             for (uint n = 0; n < TN; ++n) {
-                if constexpr (MANUAL) {
-                    uint offset = ((n * WN + wn) * 8 + fn_load) * LD + f + fm_load;
-                    reinterpret_cast<thread metal::vec<T,2>&>(bb[n].thread_elements()) = metal::vec<T,2>(cs[offset],cs[offset+LD]);
-                } else {
-                    metal::simdgroup_load(bb[n], cs + (n * WN + wn) * 8 * LD + f, LD, ulong2(0,0), true);
-                }
+                uint offset = ((n * WN + wn) * 8 + fn_load) * LD + f + fm_load;
+                reinterpret_cast<thread metal::vec<T,2>&>(bb[n].thread_elements()) = metal::vec<T,2>(cs[offset],cs[offset+LD]);
             }
             #pragma clang loop unroll(full)
             for (uint m = 0; m < TM; ++m)
@@ -273,32 +260,30 @@ _TILE_HEADER = r"""
 
 @lru_cache(None)
 def _tile_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_tiled", input_names=["x", "centers", "norms"],
         output_names=["partial_scores", "partial_indices"], source=_TILE_SOURCE,
         header=_TILE_HEADER,
-        compile_options={"math_mode": "safe"},
     )
 
 
 @lru_cache(None)
 def _tile_second_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_tiled_second", input_names=["x", "centers", "norms"],
         output_names=["partial_scores", "partial_seconds", "partial_indices"],
         source=_TILE_SECOND_SOURCE, header=_TILE_HEADER,
-        compile_options={"math_mode": "safe"},
     )
 
 
 @lru_cache(None)
 def _norm_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_norms", input_names=["centers"], output_names=["norms"],
         source=r"""
         uint row = thread_position_in_grid.x / 32;
         uint lane = thread_index_in_simdgroup;
-        if (row >= K) return;
+        if (row >= uint(centers_shape[0])) return;
         float sum = 0;
         for (uint f = lane; f < D; f += 32) {
             float v = float(centers[row * D + f]);
@@ -312,9 +297,10 @@ def _norm_kernel():
 
 @lru_cache(None)
 def _merge_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_merge", input_names=["scores", "indices"],
         output_names=["labels", "best_scores"], source=r"""
+        const uint N = uint(scores_shape[0]);
         uint row = thread_position_in_grid.x / 32;
         uint lane = thread_index_in_simdgroup;
         if (row >= N) return;
@@ -337,9 +323,10 @@ def _merge_kernel():
 @lru_cache(None)
 def _coalesced_merge_kernel():
     """Merge part-major tiles with contiguous row reads in every SIMD group."""
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_merge_coalesced", input_names=["scores", "indices"],
         output_names=["labels", "best_scores"], source=r"""
+        const uint N = uint(scores_shape[1]);
         uint lane = thread_index_in_simdgroup;
         uint warp = simdgroup_index_in_threadgroup;
         uint tid = thread_index_in_threadgroup;
@@ -369,16 +356,17 @@ def _coalesced_merge_kernel():
             labels[row] = index;
             best_scores[row] = best;
         }
-        """, compile_options={"math_mode": "safe"},
+        """,
     )
 
 
 @lru_cache(None)
 def _merge_second_kernel():
     """``_merge_kernel`` that also merges the tiles' second scores."""
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_merge_second", input_names=["scores", "seconds", "indices"],
         output_names=["labels", "best_scores", "second_scores"], source=r"""
+        const uint N = uint(scores_shape[0]);
         uint row = thread_position_in_grid.x / 32;
         uint lane = thread_index_in_simdgroup;
         if (row >= N) return;
@@ -405,9 +393,10 @@ def _merge_second_kernel():
 @lru_cache(None)
 def _coalesced_merge_second_kernel():
     """``_coalesced_merge_kernel`` that also merges the tiles' second scores."""
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="emeans_bf16_merge_coalesced_second", input_names=["scores", "seconds", "indices"],
         output_names=["labels", "best_scores", "second_scores"], source=r"""
+        const uint N = uint(scores_shape[1]);
         uint lane = thread_index_in_simdgroup;
         uint warp = simdgroup_index_in_threadgroup;
         uint tid = thread_index_in_threadgroup;
@@ -441,7 +430,7 @@ def _coalesced_merge_second_kernel():
             best_scores[row] = best;
             second_scores[row] = second;
         }
-        """, compile_options={"math_mode": "safe"},
+        """,
     )
 
 
@@ -463,7 +452,7 @@ def prepare_centers(centers):
     k, d = _check_centers(centers)
     represented = centers.astype(mx.bfloat16)
     norms = _norm_kernel()(
-        inputs=[represented], template=[("K", k), ("D", d)],
+        inputs=[represented], template=[("D", d)],
         grid=(k * 32, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(k,)], output_dtypes=[mx.float32], stream=mx.gpu,
     )[0]
@@ -486,10 +475,9 @@ def streaming_tile(x, centers, norms, *, spherical, bm, bk, pad, coalesced, seco
     partial_shape = (parts, rows) if coalesced else (rows, parts)
     partials = (_tile_second_kernel() if second else _tile_kernel())(
         inputs=[x, centers, norms],
-        template=[("T", x.dtype), ("N", rows), ("K", k), ("D", d),
+        template=[("T", x.dtype), ("K", k), ("D", d),
                   ("BM", bm), ("BN", bn), ("BK", bk), ("WM", wm),
                   ("WN", wn), ("PAD", pad), ("PARTS", parts),
-                  ("MANUAL", True), ("VECTOR_LOAD", True), ("NATIVE", True),
                   ("SPHERICAL", bool(spherical)), ("COALESCED", coalesced)],
         grid=(((rows + bm - 1) // bm) * threads, parts, 1),
         threadgroup=(threads, 1, 1),
@@ -503,7 +491,7 @@ def streaming_tile(x, centers, norms, *, spherical, bm, bk, pad, coalesced, seco
         merge = _coalesced_merge_kernel() if coalesced else _merge_kernel()
     return tuple(merge(
         inputs=list(partials),
-        template=[("N", rows), ("PARTS", parts)] + ([("WARPS", 8)] if coalesced else []),
+        template=[("PARTS", parts)] + ([("WARPS", 8)] if coalesced else []),
         grid=(((rows + 31) // 32) * 256 if coalesced else rows * 32, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows,)] * (3 if second else 2),

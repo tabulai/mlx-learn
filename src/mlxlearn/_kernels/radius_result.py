@@ -23,7 +23,6 @@ __all__ = [
     "concatenate",
     "csr_to_objects",
     "empty_result",
-    "pairs_to_csr",
     "sort_rows",
     "to_graph",
     "to_ragged",
@@ -81,10 +80,15 @@ def empty_result(n_query: int, *, need_distance: bool, route: str = "") -> Radiu
 
 def csr_to_objects(indptr: np.ndarray, values: np.ndarray) -> np.ndarray:
     """An object array of 1-d row views of ``values``, one per CSR row."""
-    bounds = np.asarray(indptr).tolist()
-    count = len(bounds) - 1
+    from .radius import native_engine
+
+    count = len(indptr) - 1
     if count <= 0:
         return np.empty(0, dtype=object)
+    native = native_engine()
+    if native is not None:
+        return native.row_views(indptr, values)
+    bounds = np.asarray(indptr).tolist()
     rows = map(values.__getitem__, map(slice, bounds[:-1], bounds[1:]))
     return np.fromiter(rows, dtype=object, count=count)
 
@@ -137,14 +141,12 @@ def to_graph(parts: list[RadiusCSR], n_samples_fit: int, *, mode: str):
         data = np.ones(joined.nnz)
     else:
         data = joined.distances
-    # Mirror sklearn: build a csr_array, then align with the configured
-    # sparse interface (csr_matrix by default).
-    graph = sparse.csr_array(
-        (data, joined.indices, joined.indptr), shape=(joined.n_query, int(n_samples_fit)),
-    )
-    if get_sklearn_config().get("sparse_interface", "spmatrix") == "spmatrix":
-        graph = sparse.csr_matrix(graph)
-    return graph
+    # csr_matrix keeps 32-bit indices when they fit, as kneighbors_graph does;
+    # several scikit-learn estimators reject 64-bit indices.
+    constructor = (sparse.csr_array if get_sklearn_config().get("sparse_interface") == "sparray"
+                   else sparse.csr_matrix)
+    return constructor((data, joined.indices, joined.indptr),
+                       shape=(joined.n_query, int(n_samples_fit)))
 
 
 def sort_rows(result: RadiusCSR) -> RadiusCSR:
@@ -180,23 +182,6 @@ def sort_rows(result: RadiusCSR) -> RadiusCSR:
             indices[start:stop] = indices[start:stop][fix]
             dist[start:stop] = dist[start:stop][fix]
     return RadiusCSR(result.indptr, indices, dist, result.route)
-
-
-def pairs_to_csr(rows: np.ndarray, cols: np.ndarray, values: np.ndarray | None,
-                 n_query: int, n_train: int, *, route: str = "") -> RadiusCSR:
-    """Group unordered (row, col) pairs into rows with ascending columns."""
-    rows = np.asarray(rows, dtype=INDEX_DTYPE)
-    cols = np.asarray(cols, dtype=INDEX_DTYPE)
-    if rows.size:
-        key = rows * np.int64(n_train) + cols
-        order = np.argsort(key)
-        rows, cols = rows[order], cols[order]
-        if values is not None:
-            values = np.asarray(values)[order]
-    counts = np.bincount(rows, minlength=n_query) if rows.size else np.zeros(n_query, INDEX_DTYPE)
-    indptr = np.zeros(n_query + 1, dtype=INDEX_DTYPE)
-    np.cumsum(counts, out=indptr[1:])
-    return RadiusCSR(indptr, cols, None if values is None else np.asarray(values, np.float64), route)
 
 
 def from_grouped(row_lengths: np.ndarray, cols: np.ndarray, distances: np.ndarray | None,

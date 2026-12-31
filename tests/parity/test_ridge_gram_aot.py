@@ -89,8 +89,9 @@ def test_public_gram_can_fall_back_to_mlx(monkeypatch):
         monkeypatch.setattr(ridge_aot, "_runtime", lambda: (SimpleNamespace(gram=gram), library))
         precompiled = Ridge().fit(x, y)
         assert calls == [True] and not mlx_calls
-        monkeypatch.setattr(ridge_aot, "_runtime", lambda: (SimpleNamespace(), library))
-        legacy = Ridge().fit(x, y)
+        declining = SimpleNamespace(gram=lambda *args: None)
+        monkeypatch.setattr(ridge_aot, "_runtime", lambda: (declining, library))
+        portable = Ridge().fit(x, y)
         assert mlx_calls == [True]
-    assert precompiled.execution_backend_ == legacy.execution_backend_ == "mlx"
-    np.testing.assert_allclose(precompiled.coef_, legacy.coef_, atol=3e-8, rtol=2e-5)
+    assert precompiled.execution_backend_ == portable.execution_backend_ == "mlx"
+    np.testing.assert_allclose(precompiled.coef_, portable.coef_, atol=3e-8, rtol=2e-5)

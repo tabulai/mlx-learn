@@ -27,12 +27,22 @@ from functools import lru_cache
 import mlx.core as mx
 
 from mlxlearn_device._binary32 import matmul
+from mlxlearn_device._mlx_release import metal_kernel
 from mlxlearn_device._neighbors_fused import select_topk
 
-from .e_means import LINEAGE_WALK, _check_splits, assign, batch_stats, gather_bf16
-from .e_means_bf16 import prepare_centers
+from .e_means import (
+    FIXED_POINT,
+    LINEAGE_WALK,
+    _check_splits,
+    assign,
+    batch_stats,
+    coordinate_reach,
+    gather_bf16,
+    statistics_scale,
+    total_values,
+)
+from .e_means_bf16 import _UINT32_MAX, prepare_centers
 
-_UINT32_MAX = 2**32 - 1
 # An empty cell must lose to every cell that holds a centroid, yet stay finite
 # so that the selection order among empty cells is defined.
 EMPTY_NORM = 1e37
@@ -62,7 +72,7 @@ def _shape(*values):
 @lru_cache(None)
 def _kernel(name):
     if name == "histogram":
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_histogram", input_names=["values", "shape"],
             output_names=["counts"], atomic_outputs=True, source=r"""
             uint i = thread_position_in_grid.x;
@@ -72,7 +82,7 @@ def _kernel(name):
     if name == "place":
         # Counting sort of the (row, probe) pairs by cell. Every output of an
         # atomic kernel is atomic, so the pair list uses atomic stores.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_place_pairs", input_names=["probes", "pair_offsets", "shape"],
             output_names=["cursor", "pairs"], atomic_outputs=True, source=r"""
             uint i = thread_position_in_grid.x;
@@ -87,19 +97,16 @@ def _kernel(name):
         # ``lineage_route`` does. A row whose final centroid is not the one it
         # was counted under moves: its weighted offset from the final centroid
         # is added to that centroid's entry, and its weighted offset from the
-        # counted centroid is taken from that one's. Offsets from the
-        # centroids are sums of small terms of either sign, which one float32
-        # accumulator per coordinate keeps well however many rows move; sums
-        # of the coordinates themselves, or of the weights, would not be. A
-        # row that follows no split and stays where it was counted costs its
-        # labels and two entries of the table, and is not read.
-        # Every output of an atomic kernel is atomic, so the labels use atomic
-        # stores.
-        return mx.fast.metal_kernel(
-            name="omeans_reroute",
+        # counted centroid is taken from that one's. The sums are exact
+        # (``FIXED_POINT``). A row that follows no split and stays where it was
+        # counted costs its labels and two entries of the table, and is not
+        # read. Every output of an atomic kernel is atomic, so the labels use
+        # atomic stores.
+        return metal_kernel(
+            name="omeans_exact_reroute",
             input_names=["data", "order", "counted", "labels", "since", "weights", "offsets", "times",
-                         "children", "centers", "shape"],
-            output_names=["moved", "routed"], atomic_outputs=True, source=r"""
+                         "children", "centers", "scale", "shape"],
+            output_names=["totals", "routed"], atomic_outputs=True, header=FIXED_POINT, source=r"""
             const uint row = thread_position_in_grid.x / 32;
             const uint lane = thread_index_in_simdgroup;
             if (row >= uint(shape[0])) return;
@@ -113,21 +120,23 @@ def _kernel(name):
             if (lane == 0) atomic_store_explicit(&routed[row], winner, memory_order_relaxed);
             if (winner == before) return;
             const float weight = WEIGHTED ? weights[row] : 1.0f;
+            const float limit = 0x1p61f / float(shape[0]);
             const bool counted_before = before != 0xffffffffu;
+            const ulong high = ulong(centers_shape[0]) * (D + 1);
             for (uint f = lane; f < D; f += 32) {
                 const float value = HALF ? float(bfloat16_t(data[base + f])) : float(data[base + f]);
-                atomic_fetch_add_explicit(&moved[winner * D + f],
-                                          weight * (value - centers[winner * D + f]), memory_order_relaxed);
+                fixed_add(totals, high, winner * (D + 1) + f,
+                          fixed_point(weight * (value - centers[winner * D + f]) * scale[f], limit));
                 if (counted_before)
-                    atomic_fetch_add_explicit(&moved[before * D + f],
-                                              -(weight * (value - centers[before * D + f])), memory_order_relaxed);
+                    fixed_add(totals, high, before * (D + 1) + f,
+                              fixed_point(weight * (centers[before * D + f] - value) * scale[f], limit));
             }
             """)
     if name == "scalar_scan":
         # One SIMD group per (row, probe) pair. Lanes stride over the centroids
         # of the probed cell. This is the reference fine scan: it needs no
         # bucketing and is used to verify the tiled scan.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_scalar_scan",
             input_names=["x", "centers", "norms", "probes", "offsets", "shape"],
             output_names=["scores", "positions"], source=r"""
@@ -156,7 +165,7 @@ def _kernel(name):
         # ``scalar_scan`` that also keeps the smallest score among the other
         # centroids of the cell: equal to the best one on a tie, infinite
         # where the cell holds fewer than two centroids.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_scalar_scan_second",
             input_names=["x", "centers", "norms", "probes", "offsets", "shape"],
             output_names=["scores", "positions", "seconds"], source=r"""
@@ -188,7 +197,7 @@ def _kernel(name):
         # Merge each row's probes, then follow the winner's split links: a
         # centroid split since the last cell build is still filed under its
         # donor's cell, so the donor's child and grandchild are tested too.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_reduce_links",
             input_names=["x", "centers", "norms", "scores", "positions",
                          "order", "rank", "child", "shape"],
@@ -237,7 +246,7 @@ def _kernel(name):
         # point at their own centroid or back at the best match. A linked
         # centroid that also lies in a probed cell scores no lower there than
         # the best match, so counting it again changes rounding at most.
-        return mx.fast.metal_kernel(
+        return metal_kernel(
             name="omeans_reduce_links_second",
             input_names=["x", "centers", "norms", "scores", "seconds", "positions",
                          "order", "rank", "child", "shape"],
@@ -582,35 +591,22 @@ _SCAN_HEADER = r"""
 
 @lru_cache(None)
 def _tiled_scan_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="omeans_tiled_scan",
         input_names=["x", "centers", "norms", "pairs", "plan", "shape"],
         output_names=["scores", "positions"], source=_TILED_SCAN,
         header=_SCAN_HEADER,
-        compile_options={"math_mode": "safe"},
     )
 
 
 @lru_cache(None)
 def _tiled_scan_second_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="omeans_tiled_scan_second",
         input_names=["x", "centers", "norms", "pairs", "plan", "shape"],
         output_names=["scores", "positions", "seconds"], source=_TILED_SCAN_SECOND,
         header=_SCAN_HEADER,
-        compile_options={"math_mode": "safe"},
     )
-
-
-@lru_cache(maxsize=1)
-def tiled_scan_available():
-    """Whether this MLX release can build the tiled scan."""
-    try:
-        _tiled_scan_kernel()
-    except TypeError:
-        # Earlier supported MLX releases lack the safe-math compile option.
-        return False
-    return True
 
 
 def histogram(values, bins):
@@ -778,15 +774,14 @@ def tiled_scan(batch, mirror, norms, probes, cells, *, tile=None, second=False):
         stream=mx.gpu))
 
 
-def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto", tile=None,
+def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="tiled", tile=None,
                      second=False):
     """Assign rows to centroid ids by searching their nearest cells only.
 
     ``batch`` and ``mirror`` share a dtype (float32 or bfloat16) and
     coordinates; ``mirror`` is cell-sorted with ``norms`` the float32 squared
     norms of its rows. ``child`` holds each centroid's split link or -1.
-    ``scan`` selects the matrix-tile scan or the scalar reference scan;
-    ``auto`` uses the tiled scan wherever this MLX release can build it.
+    ``scan`` selects the matrix-tile scan or the scalar reference scan.
     Returns ``labels`` (uint32 centroid ids), the winning scores
     ``||c||² - 2 x·c`` and the number of distances evaluated (float32).
 
@@ -811,10 +806,8 @@ def two_level_assign(batch, mirror, norms, cells, n_probe, child, *, scan="auto"
         raise ValueError(f"n_probe must be between 1 and min(n_cells, {MAX_PROBES})")
     if rows * max(d, n_probe * 32) > _UINT32_MAX or k * d > _UINT32_MAX:
         raise ValueError("two-level assignment exceeds Metal uint32 indexing capacity")
-    if scan not in {"auto", "tiled", "scalar"}:
-        raise ValueError("scan must be 'auto', 'tiled' or 'scalar'")
-    if scan == "auto":
-        scan = "tiled" if tiled_scan_available() else "scalar"
+    if scan not in {"tiled", "scalar"}:
+        raise ValueError("scan must be 'tiled' or 'scalar'")
     probes = probe_cells(batch, cells, n_probe)
     if scan == "tiled":
         found = tiled_scan(batch, mirror, norms, probes, cells, tile=tile, second=second)
@@ -839,7 +832,7 @@ _REROUTE_ROWS = 2**25
 UNCOUNTED = 2**32 - 1
 
 
-def reroute_stats(data, order, counted, labels, since, splits, centers, weights=None, *, half=False):
+def reroute_stats(data, order, counted, labels, since, splits, centers, weights=None, *, half=False, reach=None):
     """Route closing rows to their final centroids and move those that changed centroid.
 
     ``data[order]`` are the closing rows in the order of assignment.
@@ -859,8 +852,10 @@ def reroute_stats(data, order, counted, labels, since, splits, centers, weights=
     from the counted centroid in that one's. With ``held`` the weight of the
     rows a centroid holds in the end and ``before`` the weight it was counted
     with, its closing sums change by ``moved + centers * (held - before)``.
-    The offsets are accumulated with float32 atomics; the weights are left to
-    the caller, who can count the final labels exactly.
+    The offsets are accumulated exactly, in fixed point; the weights are left
+    to the caller, who can count the final labels exactly. ``reach`` bounds the
+    offset of any row from any centroid in every feature, for weights up to
+    one; without it the data, centroids and weights are scanned.
     """
     n, d = data.shape
     k, rows = centers.shape[0], order.shape[0]
@@ -873,24 +868,30 @@ def reroute_stats(data, order, counted, labels, since, splits, centers, weights=
             or (weights is not None and (weights.shape != (rows,) or weights.dtype != mx.float32)):
         raise ValueError("counted, labels, since and float32 weights must have one entry per closing row")
     _check_splits(splits, k)
-    if k * max(d, 32) > 2**32 - 1:
+    if k * max(d + 1, 32) > 2**32 - 1:
         raise ValueError("centroid matrix exceeds Metal kernel indexing capacity")
     moved = mx.zeros((k, d), mx.float32)
     if rows == 0:
         return moved, mx.zeros((0,), mx.uint32)
+    if reach is None:
+        reach = coordinate_reach(data, centers)
+        if weights is not None:
+            reach = reach * mx.max(mx.abs(weights))
+    # A row adds to two centroids at most.
+    scale = statistics_scale(reach, 2 * min(rows, _REROUTE_ROWS))
     kernel, routed = _kernel("reroute"), []
     for start in range(0, rows, _REROUTE_ROWS):
         part = slice(start, min(start + _REROUTE_ROWS, rows))
         size = part.stop - part.start
-        part_moved, part_routed = kernel(
+        totals, part_routed = kernel(
             inputs=[data, order[part], counted[part], labels[part], since[part],
                     mx.zeros((1,), mx.float32) if weights is None else weights[part], *splits, centers,
-                    _shape(size)],
+                    scale, _shape(size)],
             template=[("D", d), ("HALF", bool(half)), ("WEIGHTED", weights is not None)],
             grid=(size * 32, 1, 1), threadgroup=(256, 1, 1),
-            output_shapes=[(k, d), (size,)],
-            output_dtypes=[mx.float32, mx.uint32], init_value=0, stream=mx.gpu)
-        moved = moved + part_moved
+            output_shapes=[(2, k, d + 1), (size,)],
+            output_dtypes=[mx.uint32] * 2, init_value=2**31, stream=mx.gpu)
+        moved = moved + total_values(totals, scale)[0]
         routed.append(part_routed)
     return moved, routed[0] if len(routed) == 1 else mx.concatenate(routed)
 

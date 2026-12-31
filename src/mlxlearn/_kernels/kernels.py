@@ -1,39 +1,30 @@
-"""Blocked SVM kernel evaluation in MLX.
+"""SVM kernels: ``linear``, ``poly``, ``rbf`` and ``sigmoid``.
 
-Four kernels — ``linear``, ``poly``, ``rbf``, ``sigmoid`` — with scikit-learn's
-``gamma`` resolution, evaluated one row block at a time so that the working set on
-the device is bounded by a byte budget rather than by ``n_samples²``. Nothing here
-knows what an estimator is; everything takes and returns arrays and frozen
-plain-data objects.
+Nothing here knows what an estimator is; everything takes and returns arrays and
+frozen plain-data objects. A solver receives float32 kernel values from one of two
+sources.
 
-Three things this module is responsible for.
+**The host** (``backend="cpu"``) evaluates them as LIBSVM does: products, distances
+and transforms in float64, rounded once (:mod:`mlxlearn._kernels.svc_cpu`).
 
-**Never requiring a full Gram.** :class:`KernelRows` answers "give me row ``i``"
-from device-resident training data, and :func:`kernel_combine` folds
-``K(A, B) @ W`` block by block. The dense ``n × n`` matrix is materialized only
-when a caller explicitly asks for it via :func:`kernel_matrix`, which is what an
-SMO fit does when — and only when — its row-cache budget already permits holding
-every row.
-
-**Exactness under float32.** The squared distance inside the RBF kernel comes from
-the expanded identity ``‖a‖² + ‖b‖² − 2⟨a, b⟩``, which is hostile in float32 for
+**The GPU** (``backend="mlx"``) has float32 only. The squared distance inside the RBF
+kernel comes from the expanded identity ``‖a‖² + ‖b‖² − 2⟨a, b⟩``, which cancels for
 data far from the origin (``docs/fp32_policy.md`` §2.1). Distances are
-translation-invariant, so both matrices are translated by a common ``center``
-before the identity is applied — exact mathematics, and it is what keeps the
-cancellation at the variance scale instead of the coordinate scale. Centering is
-applied *only* to the RBF kernel: ``linear``, ``poly`` and ``sigmoid`` read the raw
-inner product, which is not translation-invariant, and shifting it would compute a
-different kernel.
+translation-invariant, so both matrices are first translated by a common ``center``,
+which keeps the cancellation at the variance scale instead of the coordinate scale.
+The other kernels read the raw inner product, and shifting it would compute a
+different kernel. :func:`fits_float32` tells whether that arithmetic is accurate
+enough for given data; if not, the host serves the fit.
 
-**Integer powers by repeated squaring.** ``poly`` is ``(γ⟨a,b⟩ + coef0)ᵈ`` with an
-integer degree. Evaluating that as a floating-point power returns NaN whenever the
-base is negative, which happens routinely for ``coef0=0`` and a negative inner
-product. LIBSVM uses binary exponentiation and so does this module, so a negative
-base raised to an odd degree yields the negative value it should.
+Neither source requires a full Gram. :class:`KernelRows` answers "give me these
+rows", and :func:`kernel_matrix` is for callers whose row cache already permits
+holding every row.
 """
 
 from __future__ import annotations
 
+import math
+import operator
 from dataclasses import dataclass
 
 import numpy as np
@@ -41,6 +32,7 @@ import numpy as np
 from .._common.arrays import NUMPY_FLOAT
 from .._common.config import get_tuning
 from .._common.device import use_device
+from .._common.validation import FLOAT32_MAX
 from ..exceptions import UnsupportedParameterError
 from . import svc_cpu
 
@@ -48,16 +40,32 @@ __all__ = [
     "SUPPORTED_KERNELS",
     "KernelSpec",
     "KernelRows",
-    "resolve_gamma",
-    "kernel_matrix",
-    "kernel_combine",
+    "build_kernel_rows",
+    "fits_float32",
     "kernel_diagonal",
+    "kernel_matrix",
+    "kernel_overflows",
+    "largest_squared_norm",
+    "offset_from_origin",
+    "resolve_gamma",
 ]
 
 #: The kernels mlxlearn evaluates. ``"precomputed"`` and callables are absent on
 #: purpose: they are not slower here, they are simply not this module's job, and a
 #: caller must be told so rather than handed a different kernel's answer.
 SUPPORTED_KERNELS = ("linear", "poly", "rbf", "sigmoid")
+
+#: Largest float32 error allowed in the argument of an exponential or tanh. In 6,600
+#: RBF fits the solver met ``tol`` with errors up to about 1e-5 and missed it in more
+#: than a third of the fits with errors around 1e-3.
+_LARGEST_ARGUMENT_ERROR = 2.0**-15
+
+#: Largest error of that argument from rounding the coordinates before they are centered.
+#: It moves the solution by about as much but does not keep the solver from ``tol``.
+_LARGEST_OFFSET_ERROR = 2.0**-10
+
+#: Rows evaluated together by :meth:`KernelRows.rows`; smaller requests are padded.
+ROW_BATCH = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +127,9 @@ def resolve_gamma(gamma, X: np.ndarray) -> float:
 
     Notes
     -----
-    ``"scale"`` is ``1 / (n_features * X.var())``, falling back to ``1.0`` when the
-    variance is at or below ``1e-12``; a constant ``X`` would otherwise divide by
-    zero. ``"auto"`` is ``1 / n_features``.
+    ``"scale"`` is ``1 / (n_features * X.var())``, or ``1.0`` when the variance is
+    exactly zero. Any other cutoff would silently ignore data in small units, such
+    as wavelengths in metres. ``"auto"`` is ``1 / n_features``.
 
     The variance is computed on the float64 validated matrix, not on the float32
     copy mlxlearn computes with. A float32 variance differs in the ninth
@@ -141,9 +149,7 @@ def resolve_gamma(gamma, X: np.ndarray) -> float:
     if isinstance(gamma, str):
         if gamma == "scale":
             variance = svc_cpu.variance(X)
-            if variance is None:
-                variance = float(X.var())
-            return 1.0 / (X.shape[1] * variance) if variance > 1e-12 else 1.0
+            return 1.0 / (X.shape[1] * variance) if variance != 0.0 else 1.0
         if gamma == "auto":
             return 1.0 / X.shape[1]
         raise UnsupportedParameterError(
@@ -170,283 +176,204 @@ def resolve_gamma(gamma, X: np.ndarray) -> float:
     return value
 
 
-def kernel_diagonal(spec: KernelSpec, X: np.ndarray) -> np.ndarray:
+def kernel_diagonal(spec: KernelSpec, X: np.ndarray, squared=None) -> np.ndarray:
     """``K(x, x)`` for every row, computed in closed form, float64.
 
+    ``squared`` holds the squared norms of the rows if they are known.
+
     Reading the diagonal off a materialized Gram would force one to exist; the
-    closed forms below do not. They are also what LIBSVM uses, and it evaluates
-    them in double while holding the cached kernel rows in single — the same split
-    mlxlearn uses, which is why the two agree on the working-set quadratic
-    coefficient to better than the tolerance the solver stops on.
+    closed forms do not. They are also what LIBSVM uses, and it evaluates them in
+    double while holding the cached kernel rows in single — the same split mlxlearn
+    uses, which is why the two agree on the working-set quadratic coefficient to
+    better than the tolerance the solver stops on.
     """
-    native = svc_cpu.diagonal(X, spec)
-    if native is not None:
-        return native
     if spec.kernel == "rbf":
         # ‖x − x‖² = 0 exactly, so exp(0) = 1 exactly. Computing it would only
         # introduce a rounding error the analytic value does not have.
         return np.ones(X.shape[0], dtype=np.float64)
+    if squared is None:
+        squared = np.einsum("ij,ij->i", X, X, dtype=np.float64)
+    return svc_cpu.from_products(spec, squared)
 
-    squared = np.einsum("ij,ij->i", X, X, dtype=np.float64)
+
+# --------------------------------------------------------------------------------------
+# limits of float32
+# --------------------------------------------------------------------------------------
+
+
+def _in_float32_range(value: float) -> bool:
+    """Whether float32 represents ``value`` and moderate multiples of it."""
+    return 1e-30 < value < 1e30
+
+
+def offset_from_origin(X: np.ndarray) -> np.ndarray | None:
+    """Column offsets to subtract before taking inner products, or ``None`` for none.
+
+    The means, rounded to a power of two that is small against the range of the
+    column, and to integers for columns of integers. float32 often holds products of
+    integers exactly, and a solver that meets its first rounded entry with exact
+    duplicates in the data can stall. A column whose range float64 cannot express
+    keeps its origin.
+    """
+    with np.errstate(all="ignore"):
+        spread = X.max(axis=0) - X.min(axis=0)
+        unit = np.exp2(np.frexp(spread)[1] - 6.0)
+        whole = np.arange(X.shape[1])
+        step = max(64, 2**16 // X.shape[1])  # blocks: copying a wide matrix is slow
+        for start in range(0, len(X), step):
+            rows = X[start:start + step]
+            if len(whole) < X.shape[1]:
+                rows = rows[:, whole]
+            whole = whole[(rows == np.rint(rows)).all(axis=0)]
+            if not len(whole):
+                break
+        unit[whole] = np.maximum(unit[whole], 1.0)
+        offset = np.where(spread > 0, np.rint(svc_cpu.column_mean(X) / unit) * unit, X[0])
+    offset[~np.isfinite(offset)] = 0.0
+    return offset if offset.any() else None
+
+
+def largest_squared_norm(X: np.ndarray, center: np.ndarray | None = None) -> float:
+    """``max ‖x − center‖²``, summed in float32 unless that overflows or vanishes."""
+    largest = 0.0
+    for dtype in (NUMPY_FLOAT, np.float64):
+        largest = 0.0
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            for start in range(0, len(X), 4096):
+                rows = np.asarray(X[start:start + 4096], dtype=dtype)
+                if center is not None:
+                    rows = np.subtract(rows, center, dtype=dtype)
+                largest = max(largest, float(np.einsum("ij,ij->i", rows, rows).max()))
+        if _in_float32_range(largest):
+            break
+    return largest
+
+
+def fits_float32(spec: KernelSpec, largest: float, center: np.ndarray | None = None) -> bool:
+    """Whether the GPU evaluates ``spec`` accurately for rows up to this squared norm.
+
+    An inner product or a squared distance rounds by about four units of the largest
+    squared norm, and ``gamma`` multiplies that error inside the exponential or tanh.
+    Rows are rounded to float32 before the GPU subtracts ``center``, so a large center
+    costs accuracy as well.
+    A query much farther out than every training row does not matter for ``rbf``,
+    because its kernel values vanish.
+    """
+    if not _in_float32_range(largest) or int(spec.degree) >= 2**64:
+        return False
     if spec.kernel == "linear":
-        return squared
-    z = spec.gamma * squared + spec.coef0
-    if spec.kernel == "sigmoid":
-        return np.tanh(z)
-    return _host_integer_power(z, int(spec.degree))
+        return True
+    if spec.kernel == "poly":
+        return _in_float32_range(spec.gamma)
+    unit = spec.gamma * 2.0**-22
+    offset = 0.0 if center is None else float(np.abs(center).max())
+    return (spec.gamma > 1e-30 and unit * largest <= _LARGEST_ARGUMENT_ERROR
+            and unit * math.sqrt(largest) * offset <= _LARGEST_OFFSET_ERROR)
 
 
-def _host_integer_power(base: np.ndarray, degree: int) -> np.ndarray:
-    """``base ** degree`` by repeated squaring, correct for negative bases."""
-    if degree == 0:
-        return np.ones_like(base)
-    result: np.ndarray | None = None
-    factor = base
-    exponent = degree
-    while exponent:
-        if exponent & 1:
-            result = factor.copy() if result is None else result * factor
-        exponent >>= 1
-        if exponent:
-            factor = factor * factor
-    assert result is not None
-    return result
+def kernel_overflows(spec: KernelSpec, largest: float) -> bool:
+    """Whether kernel values between rows up to this squared norm can exceed float32.
+
+    The value of the longest row with itself bounds all of them. RBF and sigmoid
+    values cannot overflow.
+    """
+    if spec.kernel == "poly":
+        inner = spec.gamma * largest + abs(spec.coef0)
+        return inner > 1.0 and int(spec.degree) * math.log2(inner) >= 128
+    return spec.kernel == "linear" and largest > FLOAT32_MAX
 
 
 # --------------------------------------------------------------------------------------
-# device evaluation
+# evaluation
 # --------------------------------------------------------------------------------------
 
 
-def _device(backend: str) -> str:
-    return "gpu" if backend == "mlx" else "cpu"
-
-
-def _block_rows(n_rows: int, n_cols: int, backend: str, block_rows: int | None) -> int:
-    """How many rows of the left operand to evaluate at once.
+def _block_rows(n_rows: int, n_cols: int, block_rows: int | None) -> int:
+    """How many rows of the left operand the GPU evaluates at once.
 
     Derived from the same byte budget the distance kernel uses, halved because a
     block needs both the inner-product tile and the transformed tile alive at the
     same time. A fixed constant would be wrong by an order of magnitude on both an
     8 GB laptop and a 128 GB desktop.
     """
-    if block_rows is not None:
-        return max(1, min(int(block_rows), max(n_rows, 1)))
-    tuning = get_tuning()
-    budget = (
-        tuning.distance_block_bytes if backend == "mlx" else tuning.cpu_distance_block_bytes
-    )
-    rows = int(budget // max(8 * n_cols, 1))
-    return max(1, min(max(n_rows, 1), rows))
+    if block_rows is None:
+        block_rows = get_tuning().distance_block_bytes // max(8 * n_cols, 1)
+    return max(1, min(n_rows, int(block_rows)))
 
 
-def _integer_power(mx, base, degree: int):
-    """``base ** degree`` on device, by repeated squaring.
-
-    ``mx.power`` with a floating exponent returns NaN for a negative base, and a
-    negative base is the normal case for ``coef0=0`` with an obtuse angle between
-    two samples. Repeated squaring is also exactly what LIBSVM's ``powi`` does, so
-    the rounding sequence matches.
-    """
-    if degree == 0:
-        return mx.ones_like(base)
-    result = None
-    factor = base
-    exponent = degree
-    while exponent:
-        if exponent & 1:
-            result = factor if result is None else result * factor
-        exponent >>= 1
-        if exponent:
-            factor = factor * factor
-    return result
-
-
-def _transform(mx, spec: KernelSpec, dot, a_sq, b_sq, *, backend="cpu"):
-    """Turn an inner-product tile into a kernel tile, on device."""
-    if backend == "mlx" and 0 <= int(spec.degree) < 2**64:
-        from .svc_fused import transform
-
-        return transform(spec, dot, a_sq, b_sq)
-    if spec.kernel == "linear":
-        return dot
-    if spec.kernel == "rbf":
-        squared = a_sq[:, None] + b_sq[None, :] - 2.0 * dot
-        # Clamp before the exponential: the identity can produce a small negative
-        # value for two nearly identical rows, and exp(-gamma * negative) would
-        # return a kernel entry greater than one.
-        return mx.exp(-spec.gamma * mx.maximum(squared, 0.0))
-    z = spec.gamma * dot + spec.coef0
-    if spec.kernel == "sigmoid":
-        return mx.tanh(z)
-    return _integer_power(mx, z, int(spec.degree))
-
-
-def _prepare(A) -> np.ndarray:
-    """Convert the input buffer; translation is evaluated on the MLX device."""
-    return np.ascontiguousarray(A, dtype=NUMPY_FLOAT)
-
-
-def _device_array(mx, spec, data, center):
-    """Upload once and translate on device, keeping array arithmetic out of NumPy."""
-    out = mx.array(data, dtype=mx.float32)
+def device_array(mx, spec: KernelSpec, data, center):
+    """Upload float32 rows, translated for the kernels that permit it."""
+    out = mx.array(np.ascontiguousarray(data, dtype=NUMPY_FLOAT))
     if center is not None and spec.uses_center:
         out = out - mx.array(center, dtype=mx.float32)
     return out
 
 
+def device_tile(spec: KernelSpec, a, a_sq, b, b_sq):
+    """The lazy float32 tile ``K(a, b)`` from device rows and their squared norms."""
+    from mlxlearn_device._binary32 import matmul
+
+    from .svc_fused import transform
+
+    return transform(spec, matmul(a, b, transpose_b=True), a_sq, b_sq)
+
+
 def kernel_matrix(
     spec: KernelSpec,
-    A: np.ndarray,
-    B: np.ndarray | None = None,
+    X: np.ndarray,
     *,
     backend: str = "cpu",
     center: np.ndarray | None = None,
     block_rows: int | None = None,
 ) -> np.ndarray:
-    """The dense kernel matrix ``K(A, B)``, float32.
+    """The dense kernel matrix ``K(X, X)``, float32.
 
     Parameters
     ----------
     spec : KernelSpec
-    A : ndarray of shape (n_a, n_features)
-    B : ndarray of shape (n_b, n_features), optional
-        Defaults to ``A``.
+    X : ndarray of shape (n_samples, n_features)
     backend : {"mlx", "cpu"}, default="cpu"
-        Which MLX device evaluates the blocks.
     center : ndarray of shape (n_features,), optional
-        Common translation, applied only for ``kernel="rbf"``.
+        Common translation. Only the GPU uses it, and only for ``kernel="rbf"``.
     block_rows : int, optional
-        Rows of ``A`` per block. Defaults to a memory-derived size.
+        Rows per GPU block. Defaults to a memory-derived size.
 
     Returns
     -------
-    ndarray of shape (n_a, n_b), float32
+    ndarray of shape (n_samples, n_samples), float32
 
     Notes
     -----
-    This is the one function here that does materialize an ``n_a × n_b`` result, so
-    callers who cannot afford that should use :func:`kernel_combine` or
-    :class:`KernelRows` instead. The *evaluation* is still blocked: the device
-    never holds more than one block at a time regardless of the output size.
+    Callers who cannot afford the full matrix should use :class:`KernelRows`
+    instead. The *evaluation* is still blocked: the device never holds more than
+    one block at a time regardless of the output size.
     """
+    if backend == "cpu":
+        return svc_cpu.kernel(X, None, spec)
     import mlx.core as mx
 
-    from mlxlearn_device._binary32 import matmul
-
-    A32 = _prepare(A)
-    B32 = A32 if B is None else _prepare(B)
-    n_a, n_b = A32.shape[0], B32.shape[0]
-    out = np.empty((n_a, n_b), dtype=NUMPY_FLOAT)
-    if n_a == 0 or n_b == 0:
-        return out
-
-    rows = _block_rows(n_a, n_b, backend, block_rows)
-    needs_norms = spec.kernel == "rbf"
-
-    with use_device(_device(backend)):
-        right = _device_array(mx, spec, B32, center)
-        b_sq = mx.sum(right * right, axis=1) if needs_norms else None
-        for start in range(0, n_a, rows):
-            end = min(start + rows, n_a)
-            block = right[start:end] if B is None else _device_array(
-                mx, spec, A32[start:end], center
-            )
-            a_sq = None
-            if needs_norms:
-                a_sq = b_sq[start:end] if B is None else mx.sum(block * block, axis=1)
-            tile = _transform(mx, spec, matmul(block, right, transpose_b=True), a_sq, b_sq,
-                              backend=backend)
+    n_samples = X.shape[0]
+    if n_samples == 0:
+        return np.empty((0, 0), dtype=NUMPY_FLOAT)
+    rows = _block_rows(n_samples, n_samples, block_rows)
+    # A single block is returned as the evaluated array's own host view.
+    out = np.empty((n_samples, n_samples), dtype=NUMPY_FLOAT) if rows < n_samples else None
+    with use_device("gpu"):
+        data = device_array(mx, spec, X, center)
+        norms = mx.sum(data * data, axis=1)
+        for start in range(0, n_samples, rows):
+            end = min(start + rows, n_samples)
+            tile = device_tile(spec, data[start:end], norms[start:end], data, norms)
             mx.eval(tile)
+            if out is None:
+                return np.asarray(tile)
             out[start:end] = np.asarray(tile)
-    return out
-
-
-def kernel_combine(
-    spec: KernelSpec,
-    A: np.ndarray,
-    B: np.ndarray,
-    weights: np.ndarray,
-    *,
-    backend: str = "cpu",
-    center: np.ndarray | None = None,
-    block_rows: int | None = None,
-    bias: np.ndarray | None = None,
-) -> np.ndarray:
-    """``K(A, B) @ weights``, blocked over ``A``, returned as float64.
-
-    Parameters
-    ----------
-    spec : KernelSpec
-    A : ndarray of shape (n_a, n_features)
-    B : ndarray of shape (n_b, n_features)
-    weights : ndarray of shape (n_b, n_outputs)
-    backend : {"mlx", "cpu"}, default="cpu"
-    center : ndarray of shape (n_features,), optional
-    block_rows : int, optional
-    bias : ndarray of shape (n_outputs,), optional
-        Subtract this intercept convention in the native reduction.
-
-    Returns
-    -------
-    ndarray of shape (n_a, n_outputs), float64
-
-    Notes
-    -----
-    Kernel entries are computed in float32 on device. Native CPU code contracts
-    them against float64 weights and subtracts the optional bias in float64.
-    This preserves the decision-value precision contract without NumPy numerical
-    work. Installations without the optional extension use the portable NumPy
-    reduction. GPU evaluation fuses each nonlinear kernel's transform into one
-    pass after MLX's tuned matrix multiply (a binary32 kernel on M5-generation
-    GPUs, where MLX would use TF32 operands).
-
-    Different ``block_rows`` remain numerically equivalent within float32
-    kernel precision; matrix multiplication and transcendental routines can
-    select different accumulation/vectorization orders for different shapes.
-    """
-    import mlx.core as mx
-
-    from mlxlearn_device._binary32 import matmul
-
-    A32 = _prepare(A)
-    B32 = _prepare(B)
-    n_a, n_b = A32.shape[0], B32.shape[0]
-    W = np.asarray(weights, dtype=np.float64)
-    out = np.zeros((n_a, W.shape[1]), dtype=np.float64)
-    if n_a == 0:
-        return out
-    if n_b == 0:
-        native = svc_cpu.contract(np.empty((n_a, 0), dtype=NUMPY_FLOAT), W, bias)
-        if native is not None:
-            return native
-        return out if bias is None else out - bias
-
-    rows = _block_rows(n_a, n_b, backend, block_rows)
-    needs_norms = spec.kernel == "rbf"
-
-    with use_device(_device(backend)):
-        right = _device_array(mx, spec, B32, center)
-        b_sq = mx.sum(right * right, axis=1) if needs_norms else None
-        for start in range(0, n_a, rows):
-            end = min(start + rows, n_a)
-            block = _device_array(mx, spec, A32[start:end], center)
-            a_sq = mx.sum(block * block, axis=1) if needs_norms else None
-            tile = _transform(mx, spec, matmul(block, right, transpose_b=True), a_sq, b_sq,
-                              backend=backend)
-            mx.eval(tile)
-            native = svc_cpu.contract(np.asarray(tile), W, bias)
-            if native is not None:
-                out[start:end] = native
-            else:
-                block_out = np.asarray(tile).astype(np.float64) @ W
-                out[start:end] = block_out if bias is None else block_out - bias
     return out
 
 
 @dataclass(slots=True)
 class KernelRows:
-    """Device-resident training data answering single-row kernel queries.
+    """Training data that answers kernel-row queries.
 
     Owned by whoever built it and released with it. Deliberately not a
     module-level cache keyed on the identity of the caller's array: an SMO fit
@@ -456,101 +383,79 @@ class KernelRows:
     Attributes
     ----------
     X : ndarray of shape (n_samples, n_features)
-        Owned float32 C-ordered copy of the original coordinates.
+        Owned C-ordered copy of the original coordinates, float64 for the host and
+        float32 for the GPU.
     spec : KernelSpec
     backend : {"mlx", "cpu"}
 
     Notes
     -----
-    Each row streams the resident ``(n, d)`` design. The GPU fuses its dot
-    products or direct squared distances with the kernel transform; CPU MLX
-    uses a matrix-vector product. Computing rows on demand keeps large
-    decomposition problems within the cache budget.
+    Computing rows on demand keeps large decomposition problems within the cache
+    budget.
     """
 
     X: np.ndarray
     spec: KernelSpec
     backend: str
     center: np.ndarray | None = None
-    _device_X: object = None  # mx.array (n, d)
-    _device_sq: object = None  # mx.array (n,), only for rbf
+    _data: object = None  # mx.array of shape (n, d) on the GPU
+    _norms: object = None  # squared row norms
 
     def __post_init__(self) -> None:
+        if self.backend == "cpu":
+            self._norms = np.einsum("ij,ij->i", self.X, self.X)
+            return
         import mlx.core as mx
 
-        with use_device(_device(self.backend)):
-            data = _device_array(mx, self.spec, self.X, self.center)
-            self._device_X = data
-            if self.spec.kernel == "rbf" and self.backend != "mlx":
-                self._device_sq = mx.sum(data * data, axis=1)
-                mx.eval(data, self._device_sq)
-            else:
-                mx.eval(data)
+        with use_device("gpu"):
+            self._data = device_array(mx, self.spec, self.X, self.center)
+            self._norms = mx.sum(self._data * self._data, axis=1)
+            mx.eval(self._data, self._norms)
 
     @property
     def n_samples(self) -> int:
         return int(self.X.shape[0])
 
     def row(self, index: int) -> np.ndarray:
-        """``K(X[index], X)`` as a float32 array of length ``n_samples``."""
+        """``K(X[index], X)`` as a float32 array of length ``n_samples``.
+
+        On the GPU one launch sums the products, or squared differences, of the row
+        and transforms them. The pair solver asks for single rows only and the
+        working-set solver for batches only, so one fit never mixes the two formulas.
+        """
+        if self.backend == "cpu":
+            return self.rows([index])[0]
         import mlx.core as mx
 
-        with use_device(_device(self.backend)):
-            data = self._device_X
-            if self.backend == "mlx" and 0 <= int(self.spec.degree) < 2**64:
-                from .svc_fused import row
+        from .svc_fused import row
 
-                out = row(self.spec, data, index)
-                mx.eval(out)
-                return np.asarray(out, dtype=NUMPY_FLOAT)
-            dot = (data @ data[index][:, None])[:, 0]
-            if self.spec.kernel == "linear":
-                out = dot
-            elif self.spec.kernel == "rbf":
-                sq = self._device_sq
-                if sq is None:
-                    sq = mx.sum(data * data, axis=1)
-                squared = sq[index] + sq - 2.0 * dot
-                out = mx.exp(-self.spec.gamma * mx.maximum(squared, 0.0))
-            else:
-                z = self.spec.gamma * dot + self.spec.coef0
-                if self.spec.kernel == "sigmoid":
-                    out = mx.tanh(z)
-                else:
-                    out = _integer_power(mx, z, int(self.spec.degree))
+        with use_device("gpu"):
+            out = row(self.spec, self._data, index)
             mx.eval(out)
             return np.asarray(out, dtype=NUMPY_FLOAT)
 
     def rows(self, indices) -> np.ndarray:
-        """Evaluate a working set together and synchronize once for the batch."""
-        import operator
+        """Evaluate a working set together and synchronize once for the batch.
 
-        import mlx.core as mx
-
-        from mlxlearn_device._binary32 import matmul
-
+        A device batch always has the same shape: float32 matrix products round
+        differently for different row counts, and a solver that sees two versions
+        of one row can drift without converging.
+        """
         ids = [operator.index(index) for index in indices]
         if any(index < 0 or index >= self.n_samples for index in ids):
             raise IndexError("kernel row index out of bounds")
         if not ids:
             return np.empty((0, self.n_samples), dtype=NUMPY_FLOAT)
-        with use_device(_device(self.backend)):
-            if self.backend == "mlx" and 0 <= int(self.spec.degree) < 2**64:
-                from .svc_fused import rows
+        if self.backend == "cpu":
+            # Rounded once from float64, entries practically never depend on the batch.
+            return svc_cpu.kernel(self.X[ids], self.X, self.spec, self._norms)
+        import mlx.core as mx
 
-                out = rows(self.spec, self._device_X, ids)
-            else:
-                data = self._device_X
-                selected = mx.array(ids, dtype=mx.int32)
-                left = data[selected]
-                a_sq = b_sq = None
-                if self.spec.uses_center:
-                    b_sq = self._device_sq
-                    if b_sq is None:
-                        b_sq = mx.sum(data * data, axis=1)
-                    a_sq = b_sq[selected]
-                out = _transform(mx, self.spec, matmul(left, data, transpose_b=True), a_sq, b_sq,
-                                 backend=self.backend)
+        padded = ids + [ids[0]] * (-len(ids) % ROW_BATCH)
+        with use_device("gpu"):
+            selected = mx.array(padded, dtype=mx.int32)
+            out = device_tile(self.spec, self._data[selected], self._norms[selected],
+                              self._data, self._norms)[:len(ids)]
             mx.eval(out)
             return np.asarray(out, dtype=NUMPY_FLOAT)
 
@@ -562,14 +467,12 @@ def build_kernel_rows(
     backend: str,
     center: np.ndarray | None = None,
 ) -> KernelRows:
-    """Build a :class:`KernelRows` over a float32 copy of ``X``.
+    """Build a :class:`KernelRows` over an owned copy of ``X``.
 
-    The copy is deliberate, and forced rather than incidental: ``_prepare`` returns
-    its argument unchanged when it is already float32 and C-ordered, so without the
-    explicit copy a row source could alias the caller's buffer and change its own
-    answers when the caller mutated their array, mid-fit.
+    The copy is forced rather than incidental: a conversion returns its argument
+    unchanged when the dtype and order already match, so without it a row source
+    could alias the caller's buffer and change its own answers when the caller
+    mutated their array, mid-fit.
     """
-    prepared = _prepare(X)
-    if prepared is X or np.shares_memory(prepared, X):
-        prepared = prepared.copy()
-    return KernelRows(X=prepared, spec=spec, backend=backend, center=center)
+    owned = np.array(X, dtype=np.float64 if backend == "cpu" else NUMPY_FLOAT, order="C", copy=True)
+    return KernelRows(X=owned, spec=spec, backend=backend, center=center)

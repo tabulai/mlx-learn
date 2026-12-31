@@ -1,6 +1,7 @@
 // Shared dense CART training and seeded split selection.
 #pragma once
 #include "_radius_common.h"
+#include "_sorting.h"
 #include <deque>
 #include <numeric>
 
@@ -37,30 +38,11 @@ struct Split {
 };
 
 inline unsigned bit_width_u32(std::uint32_t v) noexcept {
-    if (v == 0u) return 0u;
-#if defined(__GNUC__) || defined(__clang__)
-    return 32u - unsigned(__builtin_clz(v));
-#else
-    unsigned w = 0u;
-    while (v) {
-        v >>= 1;
-        ++w;
-    }
-    return w;
-#endif
+    return v == 0u ? 0u : 32u - unsigned(__builtin_clz(v));
 }
 
 inline unsigned ctz_u64(std::uint64_t v) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
     return unsigned(__builtin_ctzll(v));
-#else
-    unsigned c = 0u;
-    while ((v & 1ull) == 0ull) {
-        v >>= 1;
-        ++c;
-    }
-    return c;
-#endif
 }
 
 // Inline class label packing into the unused high bits of Entry.row.
@@ -68,17 +50,6 @@ struct LabelPacking {
     unsigned shift = 32;
     std::uint32_t row_mask = 0xffffffffu;
     bool enabled = false;
-
-    Index pack(Index row, Index label) const noexcept {
-        return enabled ? static_cast<Index>((std::uint32_t(label) << shift) | std::uint32_t(row))
-                       : row;
-    }
-    Index unpack_row(Index packed) const noexcept {
-        return static_cast<Index>(std::uint32_t(packed) & row_mask);
-    }
-    int unpack_label(Index packed) const noexcept {
-        return int(std::uint32_t(packed) >> shift);
-    }
 };
 
 inline LabelPacking make_label_packing(int rows, int classes) noexcept {
@@ -101,7 +72,7 @@ inline double gini(std::int64_t sum_squares, double n) {
 
 inline Split packed_binary_best_threshold_bounded(const Entry* __restrict entries, int n,
                                                   const Index* __restrict total, int min_leaf,
-                                                  unsigned shift, double* bound_io) {
+                                                  unsigned shift, double* bound_io, float tolerance) {
     Split best;
     if (n < 2 * min_leaf) return best;
     const std::int64_t t0 = total[0], t1 = total[1], nn = n;
@@ -139,7 +110,7 @@ inline Split packed_binary_best_threshold_bounded(const Entry* __restrict entrie
                     const double d = double(det);
                     const double sq = d * d, den = dp * dq;
                     if (__builtin_expect(sq >= bound * den, 0)) {
-                        if (ep[j + 1].value <= ep[j].value + feature_tolerance) continue;
+                        if (ep[j + 1].value <= ep[j].value + tolerance) continue;
                         const int pj = p0 + j;
                         const std::int64_t l1 = pj - cl0, r0 = t0 - cl0, r1 = t1 - l1;
                         const double li = gini(cl0 * cl0 + l1 * l1, dp),
@@ -166,7 +137,7 @@ inline Split packed_binary_best_threshold_bounded(const Entry* __restrict entrie
         const double d = double(det);
         const double square = d * d, denom = dp * dq;
         if (__builtin_expect(square >= bound * denom, 0)) {
-            if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
+            if (entries[p].value <= entries[p - 1].value + tolerance) continue;
             const std::int64_t left1 = p - left0, right0 = t0 - left0, right1 = t1 - left1;
             const double li = gini(left0 * left0 + left1 * left1, dp),
                          ri = gini(right0 * right0 + right1 * right1, dq);
@@ -180,69 +151,13 @@ inline Split packed_binary_best_threshold_bounded(const Entry* __restrict entrie
     }
     if (bound_io && bound > *bound_io) *bound_io = bound;
     return best;
-}
-
-inline Split packed_binary_best_threshold(const Entry* __restrict entries, int n,
-                                          const Index* __restrict total, int min_leaf,
-                                          unsigned shift) {
-    return packed_binary_best_threshold_bounded(entries, n, total, min_leaf, shift, nullptr);
-}
-
-inline Split binary_best_threshold_bounded(const Entry* __restrict entries, int n,
-                                           const Index* __restrict y, const Index* __restrict total,
-                                           int min_leaf, double* bound_io) {
-    Split best;
-    if (n < 2 * min_leaf) return best;
-    const std::int64_t t0 = total[0], t1 = total[1];
-    std::int64_t left0 = 0;
-    std::int64_t det = 0;
-    for (int p = 1; p < min_leaf; ++p) {
-        const bool is0 = (y[entries[p - 1].row] == 0);
-        left0 += is0;
-        det += is0 ? t1 : -t0;
-    }
-    // Binary Gini improvement is monotone in D^2/(p*q), where D =
-    // n*left0 - p*total0. This determinant fits in int64 for int32
-    // row counts. D^2/(p*q) <= n^2; the margin covers conversion,
-    // multiplication, division and roundoff in the canonical Gini score.
-    double bound = bound_io ? *bound_io : -1.;
-    const double error = 64. * eps * double(n) * double(n);
-    const int limit = n - min_leaf;
-    double dp = double(min_leaf), dq = double(n - min_leaf);
-    for (int p = min_leaf; p <= limit; ++p, dp += 1., dq -= 1.) {
-        const bool is0 = (y[entries[p - 1].row] == 0);
-        left0 += is0;
-        det += is0 ? t1 : -t0;
-        const double d = double(det);
-        const double square = d * d, denom = dp * dq;
-        if (__builtin_expect(square >= bound * denom, 0)) {
-            if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
-            const std::int64_t left1 = p - left0, right0 = t0 - left0, right1 = t1 - left1;
-            const double li = gini(left0 * left0 + left1 * left1, dp),
-                         ri = gini(right0 * right0 + right1 * right1, dq);
-            const double score = std::fma(-dq, ri, -dp * li);
-            if (score > best.score) {
-                best = {score, p, li, ri};
-                const double nb = square / denom - error;
-                if (nb > bound) bound = nb;
-            }
-        }
-    }
-    if (bound_io && bound > *bound_io) *bound_io = bound;
-    return best;
-}
-
-inline Split binary_best_threshold(const Entry* __restrict entries, int n,
-                                   const Index* __restrict y, const Index* __restrict total,
-                                   int min_leaf) {
-    return binary_best_threshold_bounded(entries, n, y, total, min_leaf, nullptr);
 }
 
 template <int MaxK, bool Packed>
 inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
                                      const Index* __restrict y, int classes,
                                      const Index* __restrict total, std::int64_t squares,
-                                     int min_leaf, unsigned shift, double* bound_io = nullptr) {
+                                     int min_leaf, unsigned shift, double* bound_io, float tolerance) {
     Split best;
     if (size < 2 * min_leaf) return best;
     double bound = bound_io ? *bound_io : -1.;
@@ -283,7 +198,7 @@ inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
                 const double num = std::fma(dq, double(lsq), dp * double(rsq));
                 const double den = dp * dq;
                 if (__builtin_expect(num >= bound * den, 0)) {
-                    if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
+                    if (entries[p].value <= entries[p - 1].value + tolerance) continue;
                     const double l = gini(lsq, dp), r = gini(rsq, dq);
                     const double sc = std::fma(-dq, r, -dp * l);
                     if (sc > best.score) {
@@ -358,7 +273,7 @@ inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
                         const double num = std::fma(dq, double(clsq), dp * double(crsq));
                         const double den = dp * dq;
                         if (__builtin_expect(num >= bound * den, 0)) {
-                            if (ep[j + 1].value <= ep[j].value + feature_tolerance) continue;
+                            if (ep[j + 1].value <= ep[j].value + tolerance) continue;
                             const double l = gini(clsq, dp), r = gini(crsq, dq);
                             const double sc = std::fma(-dq, r, -dp * l);
                             if (sc > best.score) {
@@ -384,7 +299,7 @@ inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
                 const double num = std::fma(dq, double(lsq), dp * double(rsq));
                 const double den = dp * dq;
                 if (__builtin_expect(num >= bound * den, 0)) {
-                    if (entries[p].value <= entries[p - 1].value + feature_tolerance) continue;
+                    if (entries[p].value <= entries[p - 1].value + tolerance) continue;
                     const double l = gini(lsq, dp), r = gini(rsq, dq);
                     const double sc = std::fma(-dq, r, -dp * l);
                     if (sc > best.score) {
@@ -430,7 +345,7 @@ inline Split multiclass_divfree_impl(const Entry* __restrict entries, int size,
         const double num = std::fma(dq, double(left_sq), dp * double(right_sq));
         const double den = dp * dq;
         if (__builtin_expect(num >= bound * den, 0)) {
-            if (ptr[1].value <= ptr[0].value + feature_tolerance) continue;
+            if (ptr[1].value <= ptr[0].value + tolerance) continue;
             const double l = gini(left_sq, dp), r = gini(right_sq, dq);
             const double score = std::fma(-dq, r, -dp * l);
             if (score > best.score) {
@@ -465,63 +380,40 @@ inline void atomic_max_double(std::atomic<std::uint64_t>& slot, double val) noex
 
 inline Split packed_best_threshold_bounded(const Entry* entries, int size, int classes,
                                            const Index* total, std::int64_t squares, int min_leaf,
-                                           unsigned shift, double* bound_io) {
+                                           unsigned shift, double* bound_io, float tolerance) {
     if (classes <= 4)
-        return multiclass_divfree_impl<4, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+        return multiclass_divfree_impl<4, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io, tolerance);
     if (classes <= 8)
-        return multiclass_divfree_impl<8, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+        return multiclass_divfree_impl<8, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io, tolerance);
     if (classes <= 16)
-        return multiclass_divfree_impl<16, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
-    return multiclass_divfree_impl<0, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io);
+        return multiclass_divfree_impl<16, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io, tolerance);
+    return multiclass_divfree_impl<0, true>(entries, size, nullptr, classes, total, squares, min_leaf, shift, bound_io, tolerance);
 }
 
-inline Split packed_best_threshold(const Entry* entries, int size, int classes,
-                                   const Index* total, std::int64_t squares, int min_leaf,
-                                   unsigned shift) {
-    return packed_best_threshold_bounded(entries, size, classes, total, squares, min_leaf, shift, nullptr);
-}
-
+// Unpacked labels need more than 2**(32 - label_bits) rows, so there are more
+// than two classes and the generic kernel serves every count.
 inline Split divfree_best_threshold_bounded(const Entry* entries, int size, const Index* y, int classes,
                                             const Index* total, std::int64_t squares, int min_leaf,
-                                            double* bound_io) {
-    if (classes == 2) return binary_best_threshold_bounded(entries, size, y, total, min_leaf, bound_io);
-    if (classes <= 4)
-        return multiclass_divfree_impl<4, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
-    if (classes <= 8)
-        return multiclass_divfree_impl<8, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
-    if (classes <= 16)
-        return multiclass_divfree_impl<16, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
-    return multiclass_divfree_impl<0, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io);
-}
-
-inline Split divfree_best_threshold(const Entry* entries, int size, const Index* y, int classes,
-                                    const Index* total, std::int64_t squares, int min_leaf) {
-    return divfree_best_threshold_bounded(entries, size, y, classes, total, squares, min_leaf, nullptr);
-}
-
-// Moving a single observation of class k changes sum(count**2) by
-// 2*count[k]+1. Each distinct threshold therefore costs O(1), irrespective
-// of the number of classes. Score arithmetic follows the CART Gini proxy.
-inline Split best_threshold(const Entry* entries, int size, const Index* y, int classes,
-                            const Index* total, std::int64_t squares, int min_leaf) {
-    return divfree_best_threshold(entries, size, y, classes, total, squares, min_leaf);
+                                            double* bound_io, float tolerance) {
+    return multiclass_divfree_impl<0, false>(entries, size, y, classes, total, squares, min_leaf, 0u, bound_io, tolerance);
 }
 
 // Incremental chunked scorers for last-active-level no-write scoring.
 // Feed consecutive sorted Entry chunks directly from L1D stack staging buffers.
-template <bool Packed>
 struct BinaryStreamScorer {
     int n = 0, min_leaf = 1, p = 0;
     std::int64_t t0 = 0, t1 = 0, left0 = 0, det = 0;
     float first_val = 0.f, prev_val = 0.f;
     double bound = -1., error = 0.;
     unsigned shift = 0;
-    const Index* labels = nullptr;
     Split best;
     double best_thresh = 0.;
     Index best_left0 = 0;
 
-    void init(int size, const Index* total, int minleaf, unsigned s, const Index* y) noexcept {
+    float tolerance = feature_tolerance;
+
+    void init(int size, const Index* total, int minleaf, unsigned s, float gap) noexcept {
+        tolerance = gap;
         n = size;
         min_leaf = minleaf;
         p = 0;
@@ -533,16 +425,12 @@ struct BinaryStreamScorer {
         bound = -1.;
         error = 64. * eps * double(size) * double(size);
         shift = s;
-        labels = y;
         best = Split{};
         best_thresh = 0.;
         best_left0 = 0;
     }
 
-    bool is_zero(Entry e) const noexcept {
-        if constexpr (Packed) return (std::uint32_t(e.row) >> shift) == 0u;
-        return labels[e.row] == 0;
-    }
+    bool is_zero(Entry e) const noexcept { return (std::uint32_t(e.row) >> shift) == 0u; }
 
     void feed(const Entry* __restrict buf, int cnt) noexcept {
         if (cnt <= 0) return;
@@ -572,7 +460,7 @@ struct BinaryStreamScorer {
                 const double d = double(det);
                 const double sq = d * d, den = double(p) * double(q);
                 if (__builtin_expect(sq >= bound * den, 0)) {
-                    if (e.value > prev_val + feature_tolerance) {
+                    if (e.value > prev_val + tolerance) {
                         const std::int64_t l1 = p - left0, r0 = t0 - left0, r1 = t1 - l1;
                         const double li = gini(left0 * left0 + l1 * l1, p),
                                      ri = gini(r0 * r0 + r1 * r1, q);
@@ -598,7 +486,7 @@ struct BinaryStreamScorer {
     }
 
     void finish() noexcept {
-        if (p > 0 && prev_val <= first_val + feature_tolerance) {
+        if (p > 0 && prev_val <= first_val + tolerance) {
             best = Split{};
             best.cut = -1;
         }
@@ -622,8 +510,11 @@ struct MultiStreamScorer {
     Split best;
     double best_thresh = 0.;
 
+    float tolerance = feature_tolerance;
+
     void init(int size, int k, const Index* tot, std::int64_t squares, int minleaf,
-              unsigned s, const Index* y, Index* left_out) {
+              unsigned s, const Index* y, Index* left_out, float gap) {
+        tolerance = gap;
         n = size;
         classes = k;
         min_leaf = minleaf;
@@ -693,7 +584,7 @@ struct MultiStreamScorer {
                 const double num = double(q) * double(left_sq) + double(p) * double(right_sq);
                 const double den = double(p) * double(q);
                 if (__builtin_expect(num >= bound * den, 0)) {
-                    if (e.value > prev_val + feature_tolerance) {
+                    if (e.value > prev_val + tolerance) {
                         const double l = gini(left_sq, p), r = gini(right_sq, q);
                         const double score = std::fma(-double(q), r, -double(p) * l);
                         if (score > best.score) {
@@ -715,7 +606,7 @@ struct MultiStreamScorer {
     }
 
     void finish() noexcept {
-        if (p > 0 && prev_val <= first_val + feature_tolerance) {
+        if (p > 0 && prev_val <= first_val + tolerance) {
             best = Split{};
             best.cut = -1;
         }
@@ -736,11 +627,13 @@ struct Task {
     int bin_id = -1;
     int saved_id = -1;
 
-    void prepare(int features, int max_depth, int min_split, int min_leaf) {
+    void prepare(int features, int max_depth, int min_split) {
         squares = 0;
         for (Index n : total) squares += std::int64_t(n) * n;
-        if (depth < max_depth && size >= min_split && size / 2 >= min_leaf &&
-            gini(squares, size) > eps)
+        // min_split covers 2 * min_samples_leaf. A node that a minimum leaf mass
+        // makes unsplittable is still searched, as in scikit-learn: the search
+        // consumes seeded draws and learns constant features.
+        if (depth < max_depth && size >= min_split && gini(squares, size) > eps)
             candidates.resize(features);
     }
 };
@@ -748,8 +641,7 @@ struct Task {
 inline bool is_last_active_level(const Task& c, int max_depth, int min_split, int min_leaf) noexcept {
     if (c.candidates.empty()) return false;
     if (c.depth + 1 >= max_depth) return true;
-    const int max_child = c.size - min_leaf;
-    return max_child < min_split || (max_child / 2) < min_leaf;
+    return c.size - min_leaf < min_split;
 }
 
 inline int unique_best_feature(const std::vector<Split>& candidates) noexcept {
@@ -773,41 +665,10 @@ inline double split_gain(const Task& task, const Split& split, int rows) {
         std::fma(-double(right) / task.size, split.right_gini, gini(task.squares, task.size)));
 }
 
-// Backward-compatible unpacked route_children.
-inline void route_children(const Entry* chosen, const Index* labels, unsigned char* goes_left,
-                           Task& left, Task& right, int features, int max_depth, int min_split, int min_leaf) {
-    const int total_size = left.size + right.size;
-    if (left.size <= right.size) {
-        for (int i = 0; i < left.size; ++i) {
-            const Index row = chosen[i].row;
-            goes_left[row] = 1;
-            ++left.total[labels[row]];
-        }
-        for (int i = left.size; i < total_size; ++i) goes_left[chosen[i].row] = 0;
-        for (std::size_t k = 0; k < right.total.size(); ++k) right.total[k] -= left.total[k];
-    } else {
-        for (int i = 0; i < left.size; ++i) goes_left[chosen[i].row] = 1;
-        std::vector<Index> parent_total;
-        parent_total.swap(right.total);
-        right.total.assign(parent_total.size(), 0);
-        for (int i = left.size; i < total_size; ++i) {
-            const Index row = chosen[i].row;
-            goes_left[row] = 0;
-            ++right.total[labels[row]];
-        }
-        for (std::size_t k = 0; k < parent_total.size(); ++k)
-            left.total[k] = parent_total[k] - right.total[k];
-    }
-    left.prepare(features, max_depth, min_split, min_leaf);
-    right.prepare(features, max_depth, min_split, min_leaf);
-}
-
-// Packed-aware, smaller-child-counted, optionally parallel route_children.
-// On entry: left.total is zero-sized or zero-filled of length classes; right.total holds parent.total.
 inline void route_children_packed(const Entry* __restrict chosen, const Index* __restrict labels,
                                   LabelPacking packing, unsigned char* __restrict goes_left,
                                   Task& left, Task& right, int features, int max_depth,
-                                  int min_split, int min_leaf, int workers = 1) {
+                                  int min_split, int workers = 1) {
     const int lsz = left.size;
     const int rsz = right.size;
     const int total_size = lsz + rsz;
@@ -917,8 +778,8 @@ inline void route_children_packed(const Entry* __restrict chosen, const Index* _
         }
         for (int k = 0; k < classes; ++k) left.total[k] -= right.total[k];
     }
-    left.prepare(features, max_depth, min_split, min_leaf);
-    right.prepare(features, max_depth, min_split, min_leaf);
+    left.prepare(features, max_depth, min_split);
+    right.prepare(features, max_depth, min_split);
 }
 
 // Branchless 256-entry stack-staged partitioning. Zero mispredictions and
@@ -1057,7 +918,7 @@ inline void partition_ids_branchless(const Index* __restrict in, int size,
     }
 }
 
-inline void partition_ids_parallel(const Index* __restrict in, int size, int /*left_size*/,
+inline void partition_ids_parallel(const Index* __restrict in, int size,
                                    const unsigned char* __restrict goes_left,
                                    std::uint32_t row_mask,
                                    Index* __restrict out_left,
@@ -1097,126 +958,45 @@ inline void partition_ids_parallel(const Index* __restrict in, int size, int /*l
 }
 
 // ---------------------------------------------------------------------------
-// Blocked transpose & radix sort with trivial pass skipping
+// Presorted columns
 // ---------------------------------------------------------------------------
 
-inline void transpose_blocked(const float* x, int rows, int features, Entry* dst, int workers) {
-    constexpr std::size_t block_rows = 512;
-    const std::size_t n = std::size_t(rows);
-    const std::size_t d = std::size_t(features);
-    const std::size_t entries = n * d;
-    parallel_for((n + block_rows - 1) / block_rows, workers, double(entries) * 8.,
-        [&](std::size_t block) {
-            const std::size_t begin = block * block_rows;
-            const std::size_t end = std::min(begin + block_rows, n);
-            for (std::size_t f = 0; f < d; ++f) {
-                Entry* column = dst + f * n;
-                for (std::size_t row = begin; row < end; ++row)
-                    column[row].value = x[row * d + f];
+// Fills column c of `columns` with the sorted values of feature kept[c] (of feature c if `kept` is null), each with its
+// row and, if packed, its label, and passes both to done(feature, column). `scratch` is as large as `columns`.
+template <class Done>
+inline void presort_columns(const float* x, int rows, int features, const int* kept, int n_kept, Entry* columns,
+                            Entry* scratch, const Index* labels, LabelPacking packing, int workers, Done done) {
+    const std::size_t n = std::size_t(rows), d = std::size_t(features), m = std::size_t(n_kept);
+    const auto feature = [&](std::size_t c) { return kept ? std::size_t(kept[c]) : c; };
+    const bool packed = packing.enabled && labels != nullptr;
+    // A large table is transposed in blocks first: reading it column by column would miss the cache at every row.
+    const bool transpose = m >= 32 && n * m >= (std::size_t(1) << 22);
+    if (transpose) {
+        constexpr std::size_t block_rows = 512;
+        parallel_for((n + block_rows - 1) / block_rows, workers, double(n * m), [&](std::size_t block) {
+            const std::size_t begin = block * block_rows, end = std::min(begin + block_rows, n);
+            for (std::size_t c = 0; c < m; ++c) {
+                Entry* column = columns + c * n;
+                const float* values = x + feature(c);
+                for (std::size_t row = begin; row < end; ++row) column[row].value = values[row * d];
             }
         });
-}
-
-inline std::uint32_t float_radix_key(float value) noexcept {
-    std::uint32_t bits = mlx_radius::float_bits(value);
-    if ((bits << 1) == 0u) bits = 0u;  // canonicalize -0.0f to +0.0f
-    return bits ^ ((bits >> 31) ? UINT32_MAX : 0x80000000u);
-}
-
-// The root's scratch column is borrowed from the second partition bank.
-// Skips any 11-bit radix pass where a single bin contains all rows.
-template <class Load>
-inline void sort_feature_values_packed(int rows, Entry* column, Entry* scratch,
-                                       const Index* labels, LabelPacking packing, Load load) {
-    if (rows <= 0) return;
-    auto value_at = [&](int i) {
-        const float v = load(i);
-        if (!std::isfinite(v)) throw InputError("training features must be finite");
-        return v;
-    };
-    const bool packed = packing.enabled && labels != nullptr;
-    if (rows < 1024) {
-        if (packed) {
-            const unsigned shift = packing.shift;
-            for (int i = 0; i < rows; ++i) {
-                const float v = value_at(i);
-                column[i] = {v, static_cast<Index>((std::uint32_t(labels[i]) << shift) | std::uint32_t(i))};
-            }
-        } else {
-            for (int i = 0; i < rows; ++i) column[i] = {value_at(i), i};
-        }
-        std::sort(column, column + rows, [](Entry a, Entry b) { return a.value < b.value; });
-        return;
     }
-
-    // Three stable radix passes. Fuse the digit histograms and finite check
-    // into the strided input load. Flipping a positive sign bit and inverting
-    // all bits of a negative float puts finite IEEE values in numerical order.
-    constexpr int bins = 1 << 11;
-    std::array<std::array<int, bins>, 3> counts{};
-    if (packed) {
-        const unsigned shift = packing.shift;
-        for (int i = 0; i < rows; ++i) {
-            const float value = value_at(i);
-            const auto k = float_radix_key(value);
-            ++counts[0][k & (bins - 1)];
-            ++counts[1][(k >> 11) & (bins - 1)];
-            ++counts[2][k >> 22];
-            scratch[i] = {value, static_cast<Index>((std::uint32_t(labels[i]) << shift) | std::uint32_t(i))};
-        }
-    } else {
-        for (int i = 0; i < rows; ++i) {
-            const float value = value_at(i);
-            const auto k = float_radix_key(value);
-            ++counts[0][k & (bins - 1)];
-            ++counts[1][(k >> 11) & (bins - 1)];
-            ++counts[2][k >> 22];
-            scratch[i] = {value, i};
-        }
-    }
-
-    const std::uint32_t k0 = float_radix_key(scratch[0].value);
-    unsigned active[3];
-    int n_active = 0;
-    for (unsigned pass = 0; pass < 3; ++pass) {
-        const std::uint32_t d0 = (k0 >> (pass * 11u)) & std::uint32_t(bins - 1);
-        if (counts[pass][d0] != rows) active[n_active++] = pass;
-    }
-    if (n_active == 0) {
-        std::memcpy(column, scratch, std::size_t(rows) * sizeof(Entry));
-        return;
-    }
-
-    Entry *in = scratch, *out = column;
-    for (int ai = 0; ai < n_active; ++ai) {
-        const unsigned pass = active[ai];
-        auto& hist = counts[pass];
-        const int nbins = (pass == 2u) ? (1 << 10) : bins;
-        int prefix = 0;
-        for (int b = 0; b < nbins; ++b) {
-            const int frequency = hist[b];
-            hist[b] = prefix;
-            prefix += frequency;
-        }
-        const unsigned shift = pass * 11u;
-        for (int i = 0; i < rows; ++i) {
-            const Entry e = in[i];
-            const auto digit = (float_radix_key(e.value) >> shift) & std::uint32_t(bins - 1);
-            out[hist[digit]++] = e;
-        }
-        std::swap(in, out);
-    }
-    if (in != column)
-        std::memcpy(column, in, std::size_t(rows) * sizeof(Entry));
-}
-
-template <class Load>
-inline void sort_feature_values(int rows, Entry* column, Entry* scratch, Load load) {
-    sort_feature_values_packed(rows, column, scratch, nullptr, LabelPacking{}, load);
-}
-
-inline void sort_feature(const float* x, int stride, int rows, Entry* column, Entry* scratch) {
-    sort_feature_values(rows, column, scratch, [&](int row) { return x[std::size_t(row) * stride]; });
+    parallel_for(m, workers, double(n * m) * 10., [&](std::size_t c) {
+        Entry* column = columns + c * n;
+        const float* values = x + feature(c);
+        const auto sort = [&](auto value_of) {
+            radix_sort(rows, column, scratch + c * n, [=, shift = packing.shift](int row) {
+                const float value = value_of(row);
+                if (!std::isfinite(value)) throw InputError("training features must be finite");
+                const std::uint32_t label = packed ? std::uint32_t(labels[row]) << shift : 0u;
+                return Entry{value, static_cast<Index>(label | std::uint32_t(row))};
+            });
+        };
+        if (transpose) sort([=](int row) { return column[row].value; });
+        else sort([=](int row) { return values[std::size_t(row) * d]; });
+        done(int(feature(c)), column);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,9 +1007,6 @@ class BinaryColumns {
 public:
     static bool is_binary_bits(std::uint32_t bits) noexcept {
         return (bits & 0x7fffffffu) == 0u || bits == 0x3f800000u;
-    }
-    static bool is_binary_float(float v) noexcept {
-        return std::isfinite(v) && is_binary_bits(mlx_radius::float_bits(v));
     }
 
     int rows = 0;
@@ -1245,14 +1022,6 @@ public:
 
     bool empty() const noexcept { return n_bin == 0; }
     bool is_binary(int feat) const noexcept { return n_bin > 0 && feat_to_bin[feat] >= 0; }
-
-    unsigned get_bit(int row, int bin_idx) const noexcept {
-        if (words_per_row == 1)
-            return unsigned((words[std::size_t(row)] >> unsigned(bin_idx)) & 1ull);
-        return unsigned((words[std::size_t(row) * std::size_t(words_per_row) +
-                               std::size_t(bin_idx >> 6)] >>
-                         unsigned(bin_idx & 63)) & 1ull);
-    }
 
     void reset(int n_rows, int n_features) {
         rows = n_rows;
@@ -1305,7 +1074,7 @@ public:
         // Single optimistic parallel pass: verify every row and pack into words.
         constexpr int block_rows = 1024;
         const int n_blocks = (n_rows + block_rows - 1) / block_rows;
-        parallel_for(std::size_t(n_blocks), workers, double(std::size_t(n_rows) * std::size_t(m)) * 2.,
+        parallel_for(std::size_t(n_blocks), workers, double(std::size_t(n_rows) * std::size_t(m)) * 5.,
             [&](std::size_t block) {
                 const int begin = int(block) * block_rows;
                 const int end = std::min(begin + block_rows, n_rows);
@@ -1477,7 +1246,7 @@ public:
         if (size >= 16384 && workers > 1 && cells <= 65536) {
             const int chunks = std::min(workers, std::max(1, size / 8192));
             std::vector<Index> local(std::size_t(chunks) * cells, 0);
-            parallel_for(std::size_t(chunks), workers, double(size) * (4. + 2. * words_per_row),
+            parallel_for(std::size_t(chunks), workers, double(size) * (12. + 6. * words_per_row),
                 [&](std::size_t ci) {
                     const int begin = int(std::int64_t(ci) * size / chunks);
                     const int end = int(std::int64_t(ci + 1) * size / chunks);
@@ -1557,7 +1326,7 @@ public:
     void route_and_partition_ids(const Index* __restrict ids_in, int size, int bin_idx,
                                  std::uint32_t row_mask, unsigned char* __restrict goes_left,
                                  Index* __restrict ids_out_left, Index* __restrict ids_out_right,
-                                 bool write_ids, int workers) const {
+                                 int workers) const {
         const std::uint64_t* __restrict wptr = words.data();
         const int wi = bin_idx >> 6;
         const unsigned bit = unsigned(bin_idx & 63);
@@ -1567,31 +1336,10 @@ public:
             return unsigned(((w >> bit) & 1ull) ^ 1ull);
         };
 
-        if (!write_ids) {
-            if (!goes_left) return;
-            if (size >= 32768 && workers > 1) {
-                const int chunks = std::min(workers, std::max(1, size / 8192));
-                parallel_for(std::size_t(chunks), workers, double(size) * 2., [&](std::size_t ci) {
-                    const int begin = int(std::int64_t(ci) * size / chunks);
-                    const int end = int(std::int64_t(ci + 1) * size / chunks);
-                    for (int i = begin; i < end; ++i) {
-                        const std::uint32_t row = std::uint32_t(ids_in[i]) & row_mask;
-                        goes_left[row] = static_cast<unsigned char>(is_left_row(row));
-                    }
-                });
-            } else {
-                for (int i = 0; i < size; ++i) {
-                    const std::uint32_t row = std::uint32_t(ids_in[i]) & row_mask;
-                    goes_left[row] = static_cast<unsigned char>(is_left_row(row));
-                }
-            }
-            return;
-        }
-
         if (size >= 32768 && workers > 1) {
             const int chunks = std::min(workers, std::max(1, size / 8192));
             std::vector<int> lcounts(std::size_t(chunks), 0);
-            parallel_for(std::size_t(chunks), workers, double(size) * 3., [&](std::size_t ci) {
+            parallel_for(std::size_t(chunks), workers, double(size) * .5, [&](std::size_t ci) {
                 const int begin = int(std::int64_t(ci) * size / chunks);
                 const int end = int(std::int64_t(ci + 1) * size / chunks);
                 int c = 0;
@@ -1621,7 +1369,7 @@ public:
                 lp += lcounts[ci];
                 rp += (end - begin) - lcounts[ci];
             }
-            parallel_for(std::size_t(chunks), workers, double(size) * 3., [&](std::size_t ci) {
+            parallel_for(std::size_t(chunks), workers, double(size) * 1., [&](std::size_t ci) {
                 const int begin = int(std::int64_t(ci) * size / chunks);
                 const int end = int(std::int64_t(ci + 1) * size / chunks);
                 constexpr int cap = 256;
@@ -1751,37 +1499,24 @@ inline int select_feature(const std::vector<Split>& candidates, int& known,
     return best;
 }
 
-// Accelerators may provide shared storage and produce split candidates for large
-// nodes. The same builder keeps the seeded DFS, stopping rules and node layout.
+// A node whose best split was found ahead of the seeded depth-first walk.
 struct PlannedNode {
     Task task;
     int children = -1;  // Index of the left child; its sibling follows immediately.
     double threshold = 0.;
 };
 
-class TrainingBackend {
-public:
-    virtual ~TrainingBackend() = default;
-    virtual bool supports_packed_labels() const { return false; }
-    virtual void prepare_root(Task& task, Entry*& sorted, Entry*& scratch) = 0;
-    virtual void plan_descendants(Task&, std::deque<PlannedNode>&, int, int, double) = 0;
-    virtual bool handles_children(int size, int active) const = 0;
-    virtual void partition_and_score(Task& left, Task& right, Entry* target, int known,
-                                     const std::vector<int>& order, const unsigned char* goes_left) = 0;
-};
-
 class Builder {
 public:
     Builder(const float* x, const Index* y, int rows, int features, int classes,
             int max_depth, int min_split, int min_leaf, unsigned seed, double min_decrease,
-            TrainingBackend* backend = nullptr)
+            float tolerance = feature_tolerance)
         : x(x), labels(y, y + rows), rows(rows), features(features), classes(classes), max_depth(max_depth),
-          min_split(min_split), min_leaf(min_leaf), seed(seed), min_decrease(min_decrease),
-          order(features), constants(features), backend(backend),
-          workers(std::max(1u, std::thread::hardware_concurrency())) {
+          min_split(min_split), min_leaf(min_leaf), seed(seed), min_decrease(min_decrease), tolerance(tolerance),
+          order(features), constants(features),
+          workers(mlx_radius::hardware_threads) {
         std::iota(order.begin(), order.end(), 0);
-        if (!backend || backend->supports_packed_labels())
-            packing = make_label_packing(rows, classes);
+        packing = make_label_packing(rows, classes);
     }
 
     void run() {
@@ -1792,7 +1527,7 @@ public:
             if (k < 0 || k >= classes) throw InputError("invalid class index");
             ++root.total[std::size_t(k)];
         }
-        root.prepare(features, max_depth, min_split, min_leaf);
+        root.prepare(features, max_depth, min_split);
         if (root.candidates.empty()) {
             constexpr std::size_t block = 65536;
             parallel_for((entries + block - 1) / block, workers, double(entries) * 1.5,
@@ -1811,12 +1546,7 @@ public:
         first_bank = nullptr;
         second_bank = nullptr;
         col_stride = features;
-        if (backend) {
-            goes_left.resize(std::size_t(rows));
-            backend->prepare_root(root, first_bank, second_bank);
-        } else {
-            prepare_root_cpu(root);
-        }
+        prepare_root_cpu(root);
 
         std::deque<PlannedNode> plan;
         std::size_t live_plan_nodes = 0;
@@ -1827,10 +1557,7 @@ public:
         const std::size_t max_live_plan = std::max<std::size_t>(3, plan_budget / std::max<std::size_t>(1, per_plan_node));
 
         std::vector<Task> stack;
-        if (backend) {
-            backend->plan_descendants(root, plan, max_depth, min_split, min_decrease);
-            stack.push_back(std::move(root));
-        } else if (entries >= 16384 && max_live_plan >= 3 &&
+        if (entries >= 16384 && max_live_plan >= 3 &&
                    unique_best_feature(root.candidates) >= 0) {
             root.plan_index = 0;
             plan.push_back({std::move(root)});
@@ -1872,7 +1599,7 @@ public:
                     child.parent = node;
                     child.known_constants = known;
                     stack.push_back(std::move(child));
-                    if (!backend && live_plan_nodes > 0) --live_plan_nodes;
+                    if (live_plan_nodes > 0) --live_plan_nodes;
                 }
                 continue;
             }
@@ -1902,8 +1629,8 @@ public:
                 Task l{t.begin, left, t.depth + 1, known, node, true, chosen->left_total};
                 Task r{t.begin + left, right, t.depth + 1, known, node, false, std::move(t.total)};
                 for (int k = 0; k < classes; ++k) r.total[std::size_t(k)] -= l.total[std::size_t(k)];
-                l.prepare(features, max_depth, min_split, min_leaf);
-                r.prepare(features, max_depth, min_split, min_leaf);
+                l.prepare(features, max_depth, min_split);
+                r.prepare(features, max_depth, min_split);
                 stack.push_back(std::move(r));
                 stack.push_back(std::move(l));
                 continue;
@@ -1912,7 +1639,7 @@ public:
             // Small-subtree local row renumbering (L1D-resident <= 4 KB goes_left).
             // Larger tied nodes (size >= 256) split first so mini-BFS can parallelize
             // their untied descendants across cores instead of running serially.
-            if (!backend && bin_cols.empty() && rows > 4096 && t.size < 256 &&
+            if (bin_cols.empty() && rows > 4096 && t.size < 256 &&
                 !is_last_active_level(t, max_depth, min_split, min_leaf)) {
                 finish_small_subtree(t, node, f, known, split);
                 continue;
@@ -1924,7 +1651,7 @@ public:
 
             // Mini-BFS tie re-entry: when pure CPU DFS resolves a tied node with
             // size >= 128, batch its untied descendants across cores.
-            if (!backend && t.size >= 128 && plan.size() + 4 < 2000000u &&
+            if (t.size >= 128 && plan.size() + 4 < 2000000u &&
                 live_plan_nodes + 4 <= max_live_plan) {
                 const bool l_ok = !l.candidates.empty() && l.saved_id < 0 && l.size >= 16 &&
                                   unique_best_feature(l.candidates) >= 0;
@@ -2100,68 +1827,10 @@ private:
             b.resize(cont_entries);
             first_bank = a.data();
             second_bank = b.data();
-            if (n_bin == 0) {
-                if (features >= 32 && cont_entries >= (std::size_t(1) << 22)) {
-                    transpose_blocked(x, rows, features, first_bank, workers);
-                    parallel_for(std::size_t(features), workers, double(cont_entries) * 25.,
-                        [&](std::size_t f) {
-                            Entry* column = first_bank + f * std::size_t(rows);
-                            sort_feature_values_packed(rows, column, second_bank + f * std::size_t(rows),
-                                                       labels.data(), packing,
-                                                       [&](int row) { return column[row].value; });
-                            score_feature(root, int(f), column, labels.data());
-                        });
-                } else {
-                    parallel_for(std::size_t(features), workers, double(cont_entries) * 25.,
-                        [&](std::size_t f) {
-                            Entry* column = first_bank + f * std::size_t(rows);
-                            sort_feature_values_packed(rows, column, second_bank + f * std::size_t(rows),
-                                                       labels.data(), packing,
-                                                       [&](int row) {
-                                                           return x[std::size_t(row) * std::size_t(features) + f];
-                                                       });
-                            score_feature(root, int(f), column, labels.data());
-                        });
-                }
-            } else {
-                const int* c2f = bin_cols.cont_to_feat.data();
-                if (n_cont >= 32 && cont_entries >= (std::size_t(1) << 22)) {
-                    constexpr std::size_t block_rows = 512;
-                    const std::size_t n = std::size_t(rows);
-                    const std::size_t d = std::size_t(features);
-                    parallel_for((n + block_rows - 1) / block_rows, workers, double(cont_entries) * 8.,
-                        [&](std::size_t block) {
-                            const std::size_t begin = block * block_rows;
-                            const std::size_t end = std::min(begin + block_rows, n);
-                            for (int c = 0; c < n_cont; ++c) {
-                                const std::size_t orig_f = std::size_t(c2f[c]);
-                                Entry* column = first_bank + std::size_t(c) * n;
-                                for (std::size_t row = begin; row < end; ++row)
-                                    column[row].value = x[row * d + orig_f];
-                            }
-                        });
-                    parallel_for(std::size_t(n_cont), workers, double(cont_entries) * 25.,
-                        [&](std::size_t c) {
-                            Entry* column = first_bank + c * std::size_t(rows);
-                            sort_feature_values_packed(rows, column, second_bank + c * std::size_t(rows),
-                                                       labels.data(), packing,
-                                                       [&](int row) { return column[row].value; });
-                            score_feature(root, c2f[c], column, labels.data());
-                        });
-                } else {
-                    parallel_for(std::size_t(n_cont), workers, double(cont_entries) * 25.,
-                        [&](std::size_t c) {
-                            const std::size_t orig_f = std::size_t(c2f[c]);
-                            Entry* column = first_bank + c * std::size_t(rows);
-                            sort_feature_values_packed(rows, column, second_bank + c * std::size_t(rows),
-                                                       labels.data(), packing,
-                                                       [&](int row) {
-                                                           return x[std::size_t(row) * std::size_t(features) + orig_f];
-                                                       });
-                            score_feature(root, int(orig_f), column, labels.data());
-                        });
-                }
-            }
+            presort_columns(x, rows, features, n_bin ? bin_cols.cont_to_feat.data() : nullptr, n_cont, first_bank,
+                            second_bank, labels.data(), packing, workers, [&](int f, const Entry* column) {
+                                score_feature(root, f, column, labels.data());
+                            });
         }
 
         if (n_bin > 0) {
@@ -2169,7 +1838,7 @@ private:
             row_ids[1].resize(std::size_t(rows));
             Index* ids0 = row_ids[0].data();
             constexpr int block = 16384;
-            parallel_for(std::size_t((rows + block - 1) / block), workers, double(rows) * 1.5,
+            parallel_for(std::size_t((rows + block - 1) / block), workers, double(rows) * .2,
                 [&](std::size_t bi) {
                     const int begin = int(bi) * block;
                     const int end = std::min(begin + block, rows);
@@ -2210,18 +1879,16 @@ private:
         } else if (packing.enabled) {
             if (classes == 2) {
                 task.candidates[std::size_t(feature)] = packed_binary_best_threshold_bounded(
-                    entries, task.size, task.total.data(), min_leaf, packing.shift, bound_io);
+                    entries, task.size, task.total.data(), min_leaf, packing.shift, bound_io, tolerance);
             } else {
                 task.candidates[std::size_t(feature)] = packed_best_threshold_bounded(
                     entries, task.size, classes, task.total.data(), task.squares, min_leaf,
-                    packing.shift, bound_io);
+                    packing.shift, bound_io, tolerance);
             }
-        } else if (classes == 2) {
-            task.candidates[std::size_t(feature)] = binary_best_threshold_bounded(
-                entries, task.size, y_ptr, task.total.data(), min_leaf, bound_io);
         } else {
             task.candidates[std::size_t(feature)] = divfree_best_threshold_bounded(
-                entries, task.size, y_ptr, classes, task.total.data(), task.squares, min_leaf, bound_io);
+                entries, task.size, y_ptr, classes, task.total.data(), task.squares, min_leaf, bound_io,
+                tolerance);
         }
     }
 
@@ -2300,10 +1967,10 @@ private:
             MultiStreamScorer<MaxK, Packed> ls, rs;
             if (l_stream)
                 ls.init(l.size, classes, l.total.data(), l.squares, min_leaf, packing.shift, y_ptr,
-                        l_nw->left_counts.data() + std::size_t(feature) * std::size_t(classes));
+                        l_nw->left_counts.data() + std::size_t(feature) * std::size_t(classes), tolerance);
             if (r_stream)
                 rs.init(r.size, classes, r.total.data(), r.squares, min_leaf, packing.shift, y_ptr,
-                        r_nw->left_counts.data() + std::size_t(feature) * std::size_t(classes));
+                        r_nw->left_counts.data() + std::size_t(feature) * std::size_t(classes), tolerance);
             run_stream(ls, rs);
             if (l_stream) {
                 ls.finish();
@@ -2318,51 +1985,32 @@ private:
         };
 
         if (classes == 2) {
-            if (packing.enabled) {
-                BinaryStreamScorer<true> ls, rs;
-                if (l_stream) ls.init(l.size, l.total.data(), min_leaf, packing.shift, y_ptr);
-                if (r_stream) rs.init(r.size, r.total.data(), min_leaf, packing.shift, y_ptr);
-                run_stream(ls, rs);
-                if (l_stream) {
-                    ls.finish();
-                    l.candidates[std::size_t(feature)] = ls.best;
-                    l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
-                    l_nw->left0[std::size_t(feature)] = ls.best_left0;
-                }
-                if (r_stream) {
-                    rs.finish();
-                    r.candidates[std::size_t(feature)] = rs.best;
-                    r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
-                    r_nw->left0[std::size_t(feature)] = rs.best_left0;
-                }
-            } else {
-                BinaryStreamScorer<false> ls, rs;
-                if (l_stream) ls.init(l.size, l.total.data(), min_leaf, 0u, y_ptr);
-                if (r_stream) rs.init(r.size, r.total.data(), min_leaf, 0u, y_ptr);
-                run_stream(ls, rs);
-                if (l_stream) {
-                    ls.finish();
-                    l.candidates[std::size_t(feature)] = ls.best;
-                    l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
-                    l_nw->left0[std::size_t(feature)] = ls.best_left0;
-                }
-                if (r_stream) {
-                    rs.finish();
-                    r.candidates[std::size_t(feature)] = rs.best;
-                    r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
-                    r_nw->left0[std::size_t(feature)] = rs.best_left0;
-                }
+            BinaryStreamScorer ls, rs;
+            if (l_stream) ls.init(l.size, l.total.data(), min_leaf, packing.shift, tolerance);
+            if (r_stream) rs.init(r.size, r.total.data(), min_leaf, packing.shift, tolerance);
+            run_stream(ls, rs);
+            if (l_stream) {
+                ls.finish();
+                l.candidates[std::size_t(feature)] = ls.best;
+                l_nw->thresh[std::size_t(feature)] = ls.best_thresh;
+                l_nw->left0[std::size_t(feature)] = ls.best_left0;
             }
-        } else if (packing.enabled) {
-            if (classes <= 4) dispatch_multi(std::integral_constant<int, 4>{}, std::true_type{});
-            else if (classes <= 8) dispatch_multi(std::integral_constant<int, 8>{}, std::true_type{});
-            else if (classes <= 16) dispatch_multi(std::integral_constant<int, 16>{}, std::true_type{});
-            else dispatch_multi(std::integral_constant<int, 0>{}, std::true_type{});
+            if (r_stream) {
+                rs.finish();
+                r.candidates[std::size_t(feature)] = rs.best;
+                r_nw->thresh[std::size_t(feature)] = rs.best_thresh;
+                r_nw->left0[std::size_t(feature)] = rs.best_left0;
+            }
+        } else if (!packing.enabled) {
+            dispatch_multi(std::integral_constant<int, 0>{}, std::false_type{});
+        } else if (classes <= 4) {
+            dispatch_multi(std::integral_constant<int, 4>{}, std::true_type{});
+        } else if (classes <= 8) {
+            dispatch_multi(std::integral_constant<int, 8>{}, std::true_type{});
+        } else if (classes <= 16) {
+            dispatch_multi(std::integral_constant<int, 16>{}, std::true_type{});
         } else {
-            if (classes <= 4) dispatch_multi(std::integral_constant<int, 4>{}, std::false_type{});
-            else if (classes <= 8) dispatch_multi(std::integral_constant<int, 8>{}, std::false_type{});
-            else if (classes <= 16) dispatch_multi(std::integral_constant<int, 16>{}, std::false_type{});
-            else dispatch_multi(std::integral_constant<int, 0>{}, std::false_type{});
+            dispatch_multi(std::integral_constant<int, 0>{}, std::true_type{});
         }
     }
 
@@ -2412,7 +2060,7 @@ private:
         }
     }
 
-    // Parallel wave BFS over untied nodes on pure CPU (backend == nullptr).
+    // Parallel wave BFS over untied nodes on the CPU.
     void plan_cpu_wave(std::vector<int>& wave, std::deque<PlannedNode>& plan,
                        std::size_t& live_plan_nodes, std::size_t max_live_plan) {
         struct WaveJob {
@@ -2534,8 +2182,8 @@ private:
                 Task& l = plan[std::size_t(j.left_id)].task;
                 Task& r = plan[std::size_t(j.right_id)].task;
                 if (j.win_is_bin) {
-                    l.prepare(features, max_depth, min_split, min_leaf);
-                    r.prepare(features, max_depth, min_split, min_leaf);
+                    l.prepare(features, max_depth, min_split);
+                    r.prepare(features, max_depth, min_split);
                     j.active_l = !l.candidates.empty();
                     j.active_r = !r.candidates.empty();
                     if (j.active_l || j.active_r) {
@@ -2543,18 +2191,18 @@ private:
                         bin_cols.route_and_partition_ids(
                             ids_in_bank + j.parent_begin, j.parent_size, b, packing.row_mask,
                             route_ptr, ids_out_bank + j.parent_begin,
-                            ids_out_bank + j.parent_begin + j.cut, true, j_workers);
+                            ids_out_bank + j.parent_begin + j.cut, j_workers);
                     }
                 } else {
                     const int cslot = (n_bin > 0) ? bin_cols.feat_to_cont[std::size_t(j.feat)] : j.feat;
                     const Entry* col = src_bank + std::size_t(j.parent_begin) * std::size_t(col_stride) +
                                        std::size_t(cslot) * std::size_t(j.parent_size);
                     route_children_packed(col, labels.data(), packing, route_ptr, l, r,
-                                          features, max_depth, min_split, min_leaf, j_workers);
+                                          features, max_depth, min_split, j_workers);
                     j.active_l = !l.candidates.empty();
                     j.active_r = !r.candidates.empty();
                     if (n_bin > 0 && (j.active_l || j.active_r)) {
-                        partition_ids_parallel(ids_in_bank + j.parent_begin, j.parent_size, j.cut,
+                        partition_ids_parallel(ids_in_bank + j.parent_begin, j.parent_size,
                                                route_ptr, packing.row_mask,
                                                ids_out_bank + j.parent_begin,
                                                ids_out_bank + j.parent_begin + j.cut, j_workers);
@@ -2578,7 +2226,10 @@ private:
                     }
                 }
                 if (!small_jobs.empty()) {
-                    parallel_for(small_jobs.size(), workers, double(total_route_rows) * 4.,
+                    // One thread needs about 1.2 ns per row; several share the cache lines of the flags and need four
+                    // times as long together.
+                    const double route_ns = total_route_rows < 32768 ? 0. : double(total_route_rows) * 5.;
+                    parallel_for(small_jobs.size(), workers, route_ns,
                         [&](std::size_t idx) { route_one(jobs[std::size_t(small_jobs[idx])], 1); });
                 }
             }
@@ -2672,7 +2323,7 @@ private:
                         shared_bounds[std::size_t(ji) * 2u + 1u].store(neg_one_bits, std::memory_order_relaxed);
                     }
                 }
-                parallel_for(batches.size(), workers, double(total_cont_entries) * 5.,
+                parallel_for(batches.size(), workers, double(total_cont_entries) * 2.5,
                     [&](std::size_t bi) {
                         const auto& bt = batches[bi];
                         for (int si = bt.slice_begin; si < bt.slice_end; ++si) {
@@ -2753,7 +2404,7 @@ private:
                     }
                     if (!btasks.empty()) {
                         parallel_for(btasks.size(), workers,
-                            double(total_small_rows) * (4. + 2. * wpr),
+                            double(total_small_rows) * (20. + 10. * wpr),
                             [&](std::size_t bi) {
                                 const auto& bt = btasks[bi];
                                 auto& j = jobs[std::size_t(bt.job_idx)];
@@ -2816,7 +2467,7 @@ private:
         }
     }
 
-    // Standard DFS node split (supports Metal backend, binary columns, and no-write leaf level).
+    // Standard DFS node split (binary columns and no-write leaf level).
     void split_node_dfs(Task& t, int node, int f, int known, Task& l, Task& r) {
         const int n_bin = bin_cols.n_bin;
         const int n_cont = bin_cols.n_cont;
@@ -2824,8 +2475,8 @@ private:
                               std::size_t(t.begin) * std::size_t(col_stride);
         Entry* target = ((t.depth & 1) ? first_bank : second_bank) +
                         std::size_t(t.begin) * std::size_t(col_stride);
-        const bool win_is_bin = (!backend && bin_cols.is_binary(f));
-        unsigned char* route_ptr = (backend || n_cont > 0) ? goes_left.data() : nullptr;
+        const bool win_is_bin = bin_cols.is_binary(f);
+        unsigned char* route_ptr = n_cont > 0 ? goes_left.data() : nullptr;
         nodes[std::size_t(node)].feature = f;
 
         if (win_is_bin) {
@@ -2839,24 +2490,24 @@ private:
                 r.total[std::size_t(k)] = rv;
                 l.total[std::size_t(k)] = pv - rv;
             }
-            l.prepare(features, max_depth, min_split, min_leaf);
-            r.prepare(features, max_depth, min_split, min_leaf);
+            l.prepare(features, max_depth, min_split);
+            r.prepare(features, max_depth, min_split);
             if (!l.candidates.empty() || !r.candidates.empty()) {
                 bin_cols.route_and_partition_ids(
                     row_ids[t.depth & 1].data() + t.begin, t.size, b, packing.row_mask, route_ptr,
                     row_ids[(t.depth + 1) & 1].data() + t.begin,
-                    row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, true, workers);
+                    row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, workers);
             }
         } else {
-            const int cslot = (!backend && n_bin > 0) ? bin_cols.feat_to_cont[std::size_t(f)] : f;
+            const int cslot = n_bin > 0 ? bin_cols.feat_to_cont[std::size_t(f)] : f;
             const Entry* chosen = source + std::size_t(cslot) * std::size_t(t.size);
             nodes[std::size_t(node)].threshold =
                 (double(chosen[l.size - 1].value) + double(chosen[l.size].value)) * .5;
             route_children_packed(chosen, labels.data(), packing, route_ptr, l, r,
-                                  features, max_depth, min_split, min_leaf, workers);
-            if (!backend && n_bin > 0 && (!l.candidates.empty() || !r.candidates.empty())) {
+                                  features, max_depth, min_split, workers);
+            if (n_bin > 0 && (!l.candidates.empty() || !r.candidates.empty())) {
                 partition_ids_parallel(
-                    row_ids[t.depth & 1].data() + t.begin, t.size, l.size, route_ptr, packing.row_mask,
+                    row_ids[t.depth & 1].data() + t.begin, t.size, route_ptr, packing.row_mask,
                     row_ids[(t.depth + 1) & 1].data() + t.begin,
                     row_ids[(t.depth + 1) & 1].data() + t.begin + l.size, workers);
             }
@@ -2868,34 +2519,27 @@ private:
         }
 
         // Propagate already-known constants so mini-BFS never reads unpartitioned columns.
-        if (!backend) {
-            for (int i = 0; i < known; ++i) {
-                const int cf = order[std::size_t(i)];
-                if (!l.candidates.empty()) l.candidates[std::size_t(cf)].cut = -1;
-                if (!r.candidates.empty()) r.candidates[std::size_t(cf)].cut = -1;
-            }
+        for (int i = 0; i < known; ++i) {
+            const int cf = order[std::size_t(i)];
+            if (!l.candidates.empty()) l.candidates[std::size_t(cf)].cut = -1;
+            if (!r.candidates.empty()) r.candidates[std::size_t(cf)].cut = -1;
         }
 
         const int active = features - known;
-        if (backend && backend->handles_children(t.size, active)) {
-            backend->partition_and_score(l, r, target, known, order, goes_left.data());
-            return;
-        }
-
         NoWriteScratch l_nw, r_nw;
-        if (!backend && n_cont > 0 && allow_nowrite_for_classes(2)) {
+        if (n_cont > 0 && allow_nowrite_for_classes(2)) {
             if (l.size >= 64 && is_last_active_level(l, max_depth, min_split, min_leaf)) init_nowrite(l_nw);
             if (r.size >= 64 && is_last_active_level(r, max_depth, min_split, min_leaf)) init_nowrite(r_nw);
         }
 
         const Index* y_ptr = labels.data();
-        if (backend || n_bin == 0) {
+        if (n_bin == 0) {
             constexpr int entries_per_chunk = 8192;
             const auto work = std::int64_t(t.size) * active;
             const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
             NoWriteScratch* lnw = l_nw.enabled ? &l_nw : nullptr;
             NoWriteScratch* rnw = r_nw.enabled ? &r_nw : nullptr;
-            parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+            parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                 const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                 const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
                 double l_bound = -1., r_bound = -1.;
@@ -2925,7 +2569,7 @@ private:
                     const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, ac));
                     NoWriteScratch* lnw = l_nw.enabled ? &l_nw : nullptr;
                     NoWriteScratch* rnw = r_nw.enabled ? &r_nw : nullptr;
-                    parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                    parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                         const int begin = int(chunk * std::size_t(ac) / std::size_t(chunks));
                         const int end = int((chunk + 1) * std::size_t(ac) / std::size_t(chunks));
                         double l_bound = -1., r_bound = -1.;
@@ -2956,7 +2600,7 @@ private:
         }
     }
 
-    // Finish a DFS subtree of size <= 4096 (backend == nullptr && n_bin == 0) by
+    // Finish a DFS subtree of fewer than 256 rows (without binary columns) by
     // renumbering Entry.row to local 0..size-1 fused into the first split, so
     // goes_left is a 4 KB L1D-resident stack array for the entire subtree.
     void finish_small_subtree(Task& root_sub, int root_node, int root_feat, int root_known,
@@ -3042,8 +2686,8 @@ private:
                 for (int k = 0; k < classes; ++k) l0.total[std::size_t(k)] -= r0.total[std::size_t(k)];
             }
         }
-        l0.prepare(features, max_depth, min_split, min_leaf);
-        r0.prepare(features, max_depth, min_split, min_leaf);
+        l0.prepare(features, max_depth, min_split);
+        r0.prepare(features, max_depth, min_split);
 
         if (!l0.candidates.empty() || !r0.candidates.empty()) {
             const int active = features - root_known;
@@ -3052,7 +2696,7 @@ private:
             constexpr int entries_per_chunk = 8192;
             const auto work = std::int64_t(sz) * active;
             const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
-            parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+            parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                 const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                 const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
                 constexpr int cap = 256;
@@ -3136,8 +2780,8 @@ private:
                 Task l{t.begin, lsz, t.depth + 1, known, node, true, cs->left_total};
                 Task r{t.begin + lsz, rsz, t.depth + 1, known, node, false, std::move(t.total)};
                 for (int k = 0; k < classes; ++k) r.total[std::size_t(k)] -= l.total[std::size_t(k)];
-                l.prepare(features, max_depth, min_split, min_leaf);
-                r.prepare(features, max_depth, min_split, min_leaf);
+                l.prepare(features, max_depth, min_split);
+                r.prepare(features, max_depth, min_split);
                 sub_stack.push_back(std::move(r));
                 sub_stack.push_back(std::move(l));
                 continue;
@@ -3154,7 +2798,7 @@ private:
             Task l{t.begin, lsz, t.depth + 1, known, node, true, std::vector<Index>(std::size_t(classes))};
             Task r{t.begin + lsz, rsz, t.depth + 1, known, node, false, std::move(t.total)};
             route_children_packed(chosen, local_y, packing, local_goes_left, l, r,
-                                  features, max_depth, min_split, min_leaf, 1);
+                                  features, max_depth, min_split, 1);
 
             if (!l.candidates.empty() || !r.candidates.empty()) {
                 const int active = features - known;
@@ -3168,7 +2812,7 @@ private:
                 constexpr int entries_per_chunk = 8192;
                 const auto work = std::int64_t(t.size) * active;
                 const int chunks = int(std::clamp<std::int64_t>(work / entries_per_chunk, 1, active));
-                parallel_for(std::size_t(chunks), workers, double(work) * 5., [&](std::size_t chunk) {
+                parallel_for(std::size_t(chunks), workers, double(work) * 2.5, [&](std::size_t chunk) {
                     const int begin = int(chunk * std::size_t(active) / std::size_t(chunks));
                     const int end = int((chunk + 1) * std::size_t(active) / std::size_t(chunks));
                     double l_bound = -1., r_bound = -1.;
@@ -3190,8 +2834,8 @@ private:
         }
     }
 
-    static bool is_constant(const Entry* data, int size) noexcept {
-        return data[size - 1].value <= data[0].value + feature_tolerance;
+    bool is_constant(const Entry* data, int size) const noexcept {
+        return data[size - 1].value <= data[0].value + tolerance;
     }
 
     const float* x;
@@ -3199,8 +2843,8 @@ private:
     int rows, features, classes, max_depth, min_split, min_leaf;
     unsigned seed;
     double min_decrease;
+    float tolerance;
     std::vector<int> order, constants;
-    TrainingBackend* backend;
     LabelPacking packing;
     BinaryColumns bin_cols;
     int col_stride = 0;

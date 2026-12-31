@@ -122,18 +122,3 @@ def test_wide_brute_prefix_screen_still_checks_the_suffix(need_distance):
     expected = oracle(X, Q, 1.0)
     np.testing.assert_array_equal(expected.indices, [1, 2, 512])
     assert_same_csr(result, expected, distances=need_distance)
-
-
-def test_thread_policy():
-    from mlxlearn._common.config import tuning_context
-
-    cores = rc.cpu_count()
-    assert rc.resolve_threads(None) == cores
-    assert rc.resolve_threads(-1) == cores
-    assert rc.resolve_threads(1) == 1
-    assert rc.resolve_threads(4) == 4
-    assert rc.resolve_threads(-2) == max(1, cores - 1)
-    assert rc.resolve_threads(-10_000) == 1
-    with tuning_context(radius_threads=3):
-        assert rc.resolve_threads(None) == 3
-        assert rc.resolve_threads(8) == 3

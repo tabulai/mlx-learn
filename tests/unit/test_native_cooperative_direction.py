@@ -17,7 +17,7 @@ def test_native_and_device_generators_select_matching_direction_widths():
     from mlxlearn_device._native import source_for
 
     for d, width in ((1024, 32), (2049, 256), (4096, 256)):
-        args = (257, d, d + 1, 10, 8, 3, 8, 8, 4, False)
+        args = (d, d + 1, 10, 8, 8, 8, 4, False)
         source = native_command._source(*args)
         assert source == source_for(*args)
         assert f"#define DIRECTION_THREADS {width}\n" in source
@@ -29,29 +29,26 @@ def test_native_and_device_generators_select_matching_direction_widths():
 def test_device_generator_accepts_explicit_compatible_direction_width(width, weighted):
     from mlxlearn_device._native import source_for
 
-    args = (257, 4096, 4097, 10, 8, 3, 8, 8, 4, weighted, width)
+    args = (4096, 4097, 10, 8, 8, 8, 4, weighted, width)
     source = source_for(*args)
     assert source == native_command._source(*args)
     assert f"#define DIRECTION_THREADS {width}\n" in source
 
 
-@pytest.mark.parametrize("supports_cooperative,width", [(False, 32), (True, 256)])
-def test_wide_host_launch_matches_optional_extension_capability(monkeypatch, supports_cooperative, width):
+@pytest.mark.parametrize("d, width", [(2047, 32), (4096, 256)])
+def test_host_launch_uses_the_direction_width_of_the_feature_count(monkeypatch, d, width):
     sources = []
 
     def run(source, capsules, n, d, p, history, blocks, groups, max_iter, *args):
         sources.append(source)
         return np.zeros(p, np.float32).tobytes(), 2, 1, 16, 0., 0.
 
-    extension = SimpleNamespace(run=run)
-    if supports_cooperative:
-        extension.run_cg = object()
-    monkeypatch.setattr(native_command, "_metal_loop", extension)
+    monkeypatch.setattr(native_command, "_metal_loop", SimpleNamespace(run=run))
     monkeypatch.setattr(native_command, "_supports_metal_dlpack", lambda: True)
     with use_device("cpu"):
-        X = mx.ones((5, 4096), mx.float32)
+        X = mx.ones((5, d), mx.float32)
         y = mx.array([0., 1., 0., 1., 0.], mx.float32)
-        parts = mx.zeros((2, 1, 4097), mx.float32)
+        parts = mx.zeros((2, 1, d + 1), mx.float32)
         result = native_command.run_native_loop(
             X, y, None, 5., .1, True, LBFGSConfig(max_iter=10),
             lambda theta: (.5, mx.zeros_like(theta)), initial_parts=parts,
@@ -83,8 +80,8 @@ def _run_direction(w, g, oldw, oldg, hs, hy, hc, *, count, head):
         np.array(1e-10, np.float32), np.array(1., np.float32), np.zeros(d, np.float32),
     ]
     output = native_logistic._direction(
-        inputs=[mx.array(a) for a in arrays],
-        template=[("P", p), ("D", d), ("M", 10), ("WEIGHTED", 0), ("THREADS", width)],
+        inputs=[*(mx.array(a) for a in arrays), mx.array(p, mx.uint32), mx.array(d, mx.uint32)],
+        template=[("PV", (p + width - 1) // width), ("M", 10), ("WEIGHTED", 0), ("THREADS", width)],
         grid=(width, 1, 1), threadgroup=(width, 1, 1),
         output_shapes=[(p,), (10, p), (10, p), (10, 2), (12,)],
         output_dtypes=[mx.float32] * 5,

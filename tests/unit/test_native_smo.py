@@ -121,7 +121,7 @@ def test_rejects_invalid_config(argument, value):
         native.solve(*args)
 
 
-@pytest.mark.parametrize("argument,value", [(0, 0.0), (0, np.nan), (1, -1.0), (1, np.inf), (2, np.nan), (4, np.inf)])
+@pytest.mark.parametrize("argument,value", [(0, 0.0), (0, np.nan), (1, -1.0), (1, np.nan), (2, np.nan), (4, np.inf)])
 def test_rejects_invalid_numeric_inputs_before_writing(argument, value):
     args = raw_args()
     args[3].fill(123.0)

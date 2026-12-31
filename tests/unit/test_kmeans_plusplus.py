@@ -88,6 +88,23 @@ def test_screen_carries_the_seeding_on_ordinary_data(metal, plusplus):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["normal", "blobs"])
+def test_blocks_of_the_reference_are_repeated_for_possible_winners_only(metal, plusplus, monkeypatch, kind):
+    # Close rows of one feature: many distances depend on the reference's last bits.
+    x = dataset(kind, 20000, 1)
+    _, expected = kmeans_plusplus(x, 24, random_state=0)
+    counts = []
+    for limit in (plusplus._CONTEST_CHUNKS, 1 << 30):
+        monkeypatch.setattr(plusplus, "_CONTEST_CHUNKS", limit)
+        profile = {}
+        indices, _ = seed_indices(metal, plusplus, x, 24, 0, profile)
+        np.testing.assert_array_equal(indices, expected)
+        assert profile["certified"]
+        counts.append(profile["reference_chunks"])
+    assert 0 < 2 * counts[0] < counts[1]
+
+
+@pytest.mark.gpu
 def test_noise_only_potential_falls_back_to_the_reference_routine(metal, plusplus):
     # More centers than distinct rows: once every row coincides with a center
     # the reference samples its own float64 round-off, which cannot be certified.
@@ -113,18 +130,6 @@ def test_default_gate_uses_the_screen_for_large_inputs_only(metal):
     indices, _ = seed_indices(metal, _plusplus, large, 512, 5, profile)
     np.testing.assert_array_equal(indices, kmeans_plusplus(large, 512, random_state=5)[1])
     assert profile["certified"]
-
-
-@pytest.mark.gpu
-def test_release_without_safe_math_mode_keeps_the_reference_routine(metal, plusplus, monkeypatch):
-    from mlxlearn._kernels import kmeans_plusplus as kernels
-
-    monkeypatch.setattr(kernels, "_safe_math", lambda: False)
-    x = dataset("blobs", 900, 12)
-    profile = {}
-    indices, _ = seed_indices(metal, plusplus, x, 20, 4, profile)
-    np.testing.assert_array_equal(indices, kmeans_plusplus(x, 20, random_state=4)[1])
-    assert profile == {}
 
 
 @pytest.mark.parametrize("kind", ["blobs", "offset"])
@@ -189,10 +194,9 @@ def check_screen(reference, low, high, trials, table, mask, touched):
     opened = ((mask[None, :] >> np.arange(trials, dtype=np.uint32)[:, None]) & 1).astype(bool)
     floor, limit = np.broadcast_to(low, opened.shape), np.broadcast_to(high, opened.shape)
     np.testing.assert_array_equal(touched.astype(bool), mask != 0)
-    np.testing.assert_array_equal(table[0][~opened], floor[~opened])
-    np.testing.assert_array_equal(table[1][~opened], limit[~opened])
-    # Soundness: a proved pair's reference distance does not go below the limit.
-    assert np.all(reference[~opened] >= limit[~opened])
+    # Soundness: a pair kept from the host holds exactly what the reference would store.
+    np.testing.assert_array_equal(table[0][~opened], np.minimum(floor, reference)[~opened])
+    np.testing.assert_array_equal(table[1][~opened], np.minimum(limit, reference)[~opened])
     # Usefulness: pairs well above the limit are proved.
     assert np.all(~opened[reference > 1.01 * limit + 1e-6])
     # Open pairs bracket the row's new closest distance, tightly.
@@ -204,7 +208,8 @@ def check_screen(reference, low, high, trials, table, mask, touched):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("n,d,trials", [(64, 4, 2), (1000, 7, 5), (333, 33, 8), (4099, 16, 11)])
+@pytest.mark.parametrize("n,d,trials", [(64, 4, 2), (1000, 7, 5), (333, 33, 8), (4099, 16, 11), (1000, 127, 4),
+                                        (9, 128, 3), (333, 131, 8), (2000, 1002, 5)])
 def test_screen_only_proves_pairs_the_reference_leaves_unchanged(metal, n, d, trials):
     from mlxlearn._kernels.kmeans_plusplus import candidate_ids, candidate_screen
 

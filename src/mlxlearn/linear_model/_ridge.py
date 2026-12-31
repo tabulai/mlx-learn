@@ -5,18 +5,67 @@ from __future__ import annotations
 import numpy as np
 from sklearn.linear_model import Ridge as _StockRidge
 
-from .._common.base import BackendMixin, mlx_guard
+from .._common.base import mlx_guard
 from .._common.config import get_config, get_tuning
-from .._common.validation import require_dense, validate_data
-from .._kernels.ridge_host import checked_dense_arrays, dense_array_layout, fused_primal_moments
-from .._solvers.ols import _check_process
+from .._common.preparation import record_array_features, record_columns
+from .._common.threads import check_process
+from .._common.validation import matrix_shape, plain_values, require_dense, validate_data
+from .._kernels.ridge_host import (
+    checked_dense_arrays,
+    dense_array_layout,
+    fused_primal_moments,
+    prepare_fit,
+    row_major,
+)
+from .._solvers.ridge_small import try_small_ridge
 from ..exceptions import UnsupportedParameterError
-from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
+from ._prediction import LinearPredictor
+from ._regression import _checked_small_arrays, _sample_weight_as_stock, _targets_as_stock
 
 __all__ = ["Ridge"]
 
 
-class Ridge(BackendMixin, _StockRidge):
+def _rows_pay(rows, columns, *, one_target, weighted, center):
+    """Whether a fit on the CPU gains from having column-ordered data converted to rows.
+
+    Two kernels need rows: the solver for small tables, and the one that forms the
+    moments in a single pass, which saves more if the data have to be centered or
+    weighted. Below 32,768 values the conversion is a serial one.
+    """
+    if rows <= 2048 and columns <= min(32, rows) and one_target and not weighted:
+        return True
+    if rows * columns < 32_768:
+        return False
+    if center or weighted:
+        return rows >= (5 if columns <= 256 else 8) * columns
+    return rows >= 80 * columns
+
+
+def _prepare_single_gpu(X, x_center, alpha, fit_intercept, *, native):
+    """Screen one target before solver imports. None leaves screening to the solver."""
+    limits = np.finfo(np.float32)
+    if not limits.tiny <= alpha <= limits.max:
+        return False
+    n, d = X.shape
+    side = min(n, d)
+    if not (native and 256 <= side <= 16_384 and side % 4 == 0
+            and X.size < 2**32 and X.flags.c_contiguous and X.flags.aligned):
+        return None
+    if d <= n:
+        if fit_intercept and x_center is None:
+            return None
+        from .._solvers._centering import _units_differ
+
+        x, offset = x_center[:2] if x_center is not None else (X, None)
+        if _units_differ(x, offset, float(alpha)):
+            return False
+    # Overlap native device creation with loading the solver. If the native
+    # kernels aren't installed, the solver checks MLX availability on demand.
+    prepare_fit()
+    return True
+
+
+class Ridge(LinearPredictor, _StockRidge):
     """Dense L2-regularized linear regression on CPU and Apple GPUs.
 
     Accepts one penalty or a penalty per target, sample weights and an
@@ -48,7 +97,7 @@ class Ridge(BackendMixin, _StockRidge):
 
     def fit(self, X, y, sample_weight=None):
         """Fit the model, including validation and centering of the training data."""
-        _check_process("Ridge")
+        check_process("Ridge")
         self._clear_backend()
         self.__dict__.pop("ridge_method_", None)
         # For the ordinary constructor the only varying parameter is a finite
@@ -61,7 +110,7 @@ class Ridge(BackendMixin, _StockRidge):
                     and self.positive is False and self.random_state is None)
         if not ordinary:
             self._validate_params()
-        shape = _safe_shape(X)
+        shape = matrix_shape(X)
         tuning = get_tuning()
         small = (shape is None or min(shape) < tuning.ridge_min_dimension
                  or shape[0] * shape[1] < tuning.ridge_min_work)
@@ -73,7 +122,7 @@ class Ridge(BackendMixin, _StockRidge):
                 and sample_weight is None and get_config().device == "auto"):
             rows, features = shape
             short, long = sorted(shape)
-            target_shape = _safe_shape(y)
+            target_shape = matrix_shape(y)
             many_targets = target_shape is not None and target_shape[1] > 8
             stock_crossover = (rows * features <= 8_388_608
                                or long < 2 * short or (many_targets and short <= 2_048))
@@ -84,18 +133,13 @@ class Ridge(BackendMixin, _StockRidge):
             from .._kernels.ridge_shift_host import compact_shifts
 
             small = compact_shifts(shape, self.alpha)
-        native_probe = None
-        if (not small and not stock_crossover and get_config().device == "auto"
-                and self.solver == "auto" and isinstance(X, np.ndarray)
-                and X.flags.c_contiguous and X.dtype in (np.float32, np.float64)
-                and isinstance(y, np.ndarray) and y.size == len(X)
-                and 256 <= min(shape) <= 16_384 and min(shape) % 4 == 0 and X.size < 2**32):
-            from .._kernels.ridge_aot import prepare_fit
-
-            native_probe = prepare_fit
+        # The solver can try native Metal and check MLX availability on demand.
+        # Wait for the validated penalties and centered feature scales before
+        # starting either runtime. Keep the existing large-design preprocessing.
+        defer_device = get_config().device == "auto" and not tuning.force_backend
         backend = self._select_backend(
             "fit", capability_check=lambda: self._check_capability(X),
-            prefer_cpu=small, native_gpu=native_probe, shape=shape, below_crossover=stock_crossover,
+            prefer_cpu=small, native_gpu=lambda: defer_device, shape=shape, below_crossover=stock_crossover,
             crossover_detail="compact or shared-penalty dense Ridge fit",
         )
         if backend == "sklearn":
@@ -103,6 +147,12 @@ class Ridge(BackendMixin, _StockRidge):
             self._set_backend("sklearn")
             return self
 
+        source, values, y = X, plain_values(X), plain_values(y)
+        if backend == "mlx" or (shape is not None and _rows_pay(
+                *shape, one_target=getattr(y, "size", shape[0]) == shape[0],
+                weighted=sample_weight is not None, center=self.fit_intercept)):
+            values = row_major(values)
+        X = values
         x_center = moments = None
         if (backend == "cpu" and dense_array_layout(X, y) and X.shape[1] <= 256
                 and (sample_weight is not None or y.size != len(X)
@@ -114,21 +164,22 @@ class Ridge(BackendMixin, _StockRidge):
             moments = fused_primal_moments(X, y, sample_weight, self.fit_intercept)
         if (backend == "mlx" and self.fit_intercept and sample_weight is None
                 and dense_array_layout(X, y) and np.isfinite(y).all()):
-            from .._solvers.ridge import checked_center
+            from .._solvers._centering import checked_center
 
             x_center = checked_center(X)
         if (moments is not None or x_center is not None or _checked_small_arrays(X, y)
                 or checked_dense_arrays(X, y)):
-            # Plain ndarrays carry no feature names. Reset metadata on every
-            # successful refit, including after training on a named DataFrame.
-            self.n_features_in_ = X.shape[1]
-            self.__dict__.pop("feature_names_in_", None)
+            record_array_features(self, X)
             checked_y = y
         else:
             X, checked_y = validate_data(
                 self, X, y, dtype=[np.float64, np.float32], y_numeric=True, multi_output=True,
             )
-        y = checked_y if checked_y.dtype == X.dtype else _targets_as_stock(checked_y, X.dtype)
+        record_columns(self, source, values)
+        if type(y) is not np.ndarray or checked_y is not y or y.dtype != X.dtype:
+            # Validation passes sparse targets through and turns None in an object
+            # target into NaN. Stock's cast rejects both.
+            y = _targets_as_stock(checked_y, X.dtype)
         weights = sample_weight if moments is not None else None
         if sample_weight is not None and moments is None:
             weights = _sample_weight_as_stock(sample_weight, X)
@@ -143,45 +194,40 @@ class Ridge(BackendMixin, _StockRidge):
             raise ValueError(
                 f"Number of targets and number of penalties do not correspond: {penalties.size} != {n_targets}"
             )
-        if not np.isfinite(penalties).all() or np.any(penalties < 0):
+        if not ((penalties >= 0) & (penalties < np.inf)).all():
             raise ValueError("Ridge penalties must be finite and non-negative.")
 
         with mlx_guard("Ridge", "fit"):
             result = None
-            if moments is None and backend == "cpu" and weights is None and n_targets == 1:
-                from .._solvers.ridge_small import try_small_ridge
+            if moments is not None:
+                from .._solvers.ridge_direct import try_moments
 
+                result = try_moments(moments, penalties, X.dtype, self.fit_intercept, self.solver == "auto", weights)
+            elif backend == "cpu" and weights is None and n_targets == 1:
                 result = try_small_ridge(X, y, penalties, fit_intercept=self.fit_intercept)
             if result is None:
+                gpu_eligible = None
+                if backend == "mlx" and defer_device and n_targets == 1:
+                    gpu_eligible = _prepare_single_gpu(
+                        X, x_center, penalties[0], self.fit_intercept,
+                        native=self.solver == "auto" and weights is None,
+                    )
                 from .._solvers.ridge import solve_ridge
 
                 result = solve_ridge(
                     X, y, alpha=penalties, fit_intercept=self.fit_intercept, sample_weight=weights,
-                    backend=backend, allow_iterative=self.solver == "auto", x_center=x_center, moments=moments,
-                    deferred_device=native_probe is not None and not tuning.force_backend,
+                    backend=backend, allow_iterative=self.solver == "auto", x_center=x_center,
+                    moments_rejected=moments is not None,
+                    deferred_device=defer_device, gpu_eligible=gpu_eligible,
+                    force_gpu=get_config().device == "gpu",
                 )
         self.coef_ = result.coef[0] if n_targets == 1 else result.coef
         self.intercept_ = (result.intercept[0] if y.ndim == 1 else result.intercept) if self.fit_intercept else 0.0
         self.n_iter_ = None
         self.ridge_method_ = result.method
         self.solver_ = {"metal-cg": "cg", "metal-block-cg": "cg", "metal-nystrom-cg": "cg",
-                        "metal-gram": "cholesky", "mixed-cholesky": "cholesky"}.get(result.method, result.method)
+                        "metal-gram": "cholesky", "mixed-cholesky": "cholesky",
+                        "shared-cholesky": "cholesky", "tridiagonal": "cholesky"}.get(result.method, result.method)
         self._set_backend(result.backend)
         self._backend_event("fit", result.backend, reason=result.method, shape=X.shape)
         return self
-
-    def predict(self, X):
-        """Predict from the materialized host coefficients."""
-        _check_process("Ridge")
-        backend = getattr(self, "_execution_backend_", None)
-        if backend is not None and get_config().diagnostics:
-            self._note_inference("predict", shape=_safe_shape(X))
-        # A small dense query otherwise spends more time in sklearn's general
-        # input adapter than in the dot product. Let it handle names, invalid
-        # values, feature mismatches, sparse matrices and externally fitted state.
-        if (backend in ("mlx", "cpu") and type(X) is np.ndarray and X.ndim == 2
-                and 0 < X.size <= 65_536 and X.shape[1] == self.n_features_in_
-                and X.dtype in (np.float32, np.float64) and not hasattr(self, "feature_names_in_")
-                and np.isfinite(X).all()):
-            return X @ self.coef_.T + self.intercept_
-        return super().predict(X)

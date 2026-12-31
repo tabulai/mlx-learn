@@ -9,6 +9,7 @@ from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 
 from .._common.validation import check_is_fitted
 from ._base import MLXNeighborsMixin, MLXRadiusMixin
+from ._stock import stock_query
 
 __all__ = ["RadiusNeighborsClassifier", "RadiusNeighborsRegressor"]
 
@@ -97,10 +98,7 @@ class RadiusNeighborsClassifier(MLXRadiusMixin, MLXNeighborsMixin, ClassifierMix
         if self._fit_neighbors(X, y, target="classification") == "sklearn":
             return self._fit_sklearn(X, y)
 
-        y = self._y_checked_
-        self.classes_, encoded = np.unique(y, return_inverse=True)
-        self._y = encoded.astype(np.intp, copy=False)
-        del self._y_checked_
+        self.classes_, self._y = self.__dict__.pop("_y_checked_")
         self.outputs_2d_ = False
         self.outlier_label_ = _resolve_outlier_label(
             self.outlier_label, self.classes_, self._y
@@ -162,21 +160,13 @@ class RadiusNeighborsClassifier(MLXRadiusMixin, MLXNeighborsMixin, ClassifierMix
 
     def _radius_proba(self, X, operation):
         """Vote over every neighbor; ``(proba, None)`` or ``(None, (stock_model, query))``."""
-        weights = self.weights
-        if weights not in (None, "uniform", "distance") and not callable(weights):
-            raise ValueError(
-                f"weights not recognized: should be 'uniform' or 'distance', got {weights!r}"
-            )
-        if callable(weights) and not self._mlxlearn_allow_fallback:
-            raise ValueError(
-                "A callable weights function is not implemented on the MLX path; "
-                "use weights='uniform' or 'distance', or run under patch_sklearn()."
-            )
-        weighted = weights == "distance"
+        if not (self._mlxlearn_allow_fallback and callable(self.weights)):
+            self._check_weights()
+        weighted = self.weights == "distance"
         parts, stock = self._radius_parts(X, None, need_distance=weighted, sort_results=False,
-                                          operation=operation, raw=True)
+                                          operation=operation, raw=True, ordered=weighted)
         if stock is not None:
-            return None, (self._radius_stock(operation, stock), self._stock_query(X, stock))
+            return None, (self._radius_stock(operation, stock), stock_query(X))
         from .._kernels.radius_reduce import votes_of_parts
 
         n_classes = len(self.classes_)
@@ -315,22 +305,14 @@ class RadiusNeighborsRegressor(MLXRadiusMixin, MLXNeighborsMixin, RegressorMixin
             self._set_query_backend("sklearn")
             return self._sklearn_delegate().predict(X)
 
-        weights = self.weights
-        if weights not in (None, "uniform", "distance") and not callable(weights):
-            raise ValueError(
-                f"weights not recognized: should be 'uniform' or 'distance', got {weights!r}"
-            )
-        if callable(weights) and not self._mlxlearn_allow_fallback:
-            raise ValueError(
-                "A callable weights function is not implemented on the MLX path; "
-                "use weights='uniform' or 'distance', or run under patch_sklearn()."
-            )
-        weighted = weights == "distance"
+        if not (self._mlxlearn_allow_fallback and callable(self.weights)):
+            self._check_weights()
+        weighted = self.weights == "distance"
         parts, stock = self._radius_parts(X, None, need_distance=weighted, sort_results=False,
                                           operation="predict", raw=True)
         if stock is not None:
-            return self._radius_stock("predict", stock).predict(self._stock_query(X, stock))
-        from .._kernels.radius_reduce import mean_of_parts
+            return self._radius_stock("predict", stock).predict(stock_query(X))
+        from .._kernels.radius_reduce import inverse_weighted, mean_of_parts
 
         y_pred, counts = mean_of_parts(parts, self._y, weighted=weighted)
         if np.any(counts == 0):
@@ -338,9 +320,12 @@ class RadiusNeighborsRegressor(MLXRadiusMixin, MLXNeighborsMixin, RegressorMixin
                 "One or more samples have no neighbors within specified radius; predicting NaN.",
                 stacklevel=2,
             )
-        # Like scikit-learn: float32 targets give float32 predictions, and a
-        # column-vector target gives column-vector predictions.
-        y_pred = y_pred.astype(self.__dict__.get("_y_out_dtype_", np.float64), copy=False)
+        # Like scikit-learn: float32 targets give float32 predictions, except
+        # that inverse-distance weights make them float64, and a column-vector
+        # target gives column-vector predictions.
+        dtype = self.__dict__.get("_y_out_dtype_", np.float64)
+        if dtype != np.float64 and not (weighted and inverse_weighted(parts)):
+            y_pred = y_pred.astype(dtype, copy=False)
         if self.__dict__.get("_y_2d_", False):
             y_pred = y_pred.reshape(-1, 1)
         return y_pred

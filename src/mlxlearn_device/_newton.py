@@ -9,13 +9,15 @@ compensated original-coordinate gradient before reporting convergence.
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
 
 import mlx.core as mx
 
+from mlxlearn_common._mlx import default_device
+
 from ._compensated import score_original
 from ._duality import logistic_duality_gap
+from ._mlx_release import compiled, supports_metal_dlpack
 from ._native_cg import solve_cg
 
 
@@ -33,12 +35,11 @@ def use_newton_for_curvature(parts, n, d, denominator, l2):
     """
     from ._native_cg import _MIN_RESOLVED_REGULARIZATION, _workspace_supported, metal_loop
 
-    version = getattr(mx, "__version__", None)
     if (parts is None or n < 4096 or not 512 <= d <= 4096
         or not math.isfinite(l2) or l2 < _MIN_RESOLVED_REGULARIZATION
         or not _workspace_supported(n, d)
-        or not isinstance(version, str) or re.fullmatch(r"0\.3[23]\.(?:0|[1-9]\d{0,2})", version) is None
-        or metal_loop is None or not hasattr(metal_loop, "run_cg")):
+        or not supports_metal_dlpack()
+        or metal_loop is None):
         return False
     diagonal = mx.sum(parts[1, :, :d], axis=0) / denominator + l2
     extremes = mx.stack((mx.min(diagonal), mx.max(diagonal)))
@@ -63,11 +64,10 @@ class NewtonResult:
     relative_gap: float
     tail_bound: float
     hvp_count: int
-    used_gradient_fallback: bool
 
 
-@mx.compile
-def _evaluate_fallback(X, y, sw, theta, denom, reg):
+@compiled
+def _evaluate(X, y, sw, theta, denom, reg):
     d = X.shape[1]
     raw = X @ theta[:d] + theta[d]
     active = sw > 0
@@ -81,7 +81,7 @@ def _evaluate_fallback(X, y, sw, theta, denom, reg):
     return loss, gradient, curvature, logits
 
 
-@mx.compile
+@compiled
 def _represented_difference(X, y, sw, old, new, old_logits, denom, reg):
     """Loss change of the represented parameter step without total subtraction."""
     step = new - old
@@ -140,23 +140,20 @@ def minimize_newton(
         not isinstance(initial, mx.array) or initial.shape != (d + 1,) or initial.dtype != mx.float32
     ):
         raise ValueError("initial must be a matching float32 parameter vector")
-    with mx.stream(mx.gpu):
+    with default_device("gpu"):
         centered = mx.contiguous(centered)
         sw = mx.contiguous(sample_weight)
         y = mx.contiguous(y)
         reg = mx.concatenate((mx.full((d,), l2, mx.float32), mx.zeros((1,), mx.float32)))
         denom = mx.array(denominator, mx.float32)
         theta = mx.zeros((d + 1,), mx.float32) if initial is None else mx.contiguous(initial)
-        gradient_fallback = True
         iterations = evaluations = products = 0
         relative_gap = objective_value = norm_value = tail_value = float("inf")
         reason, converged = "max_iter", False
 
         def evaluate(value):
             nonlocal evaluations
-            # Use MLX's supported primitives; a custom gradient specialization
-            # needs its own pipeline capability checks before being enabled.
-            result = _evaluate_fallback(centered, y, sw, value, denom, reg)
+            result = _evaluate(centered, y, sw, value, denom, reg)
             mx.eval(*result)
             evaluations += 1
             return result
@@ -235,5 +232,4 @@ def minimize_newton(
             mx.eval(objective, norm, tail)
             objective_value, norm_value, tail_value = float(objective), float(norm), float(tail)
         return NewtonResult(theta, iterations, evaluations, converged, reason,
-                            objective_value, norm_value, relative_gap, tail_value,
-                            products, gradient_fallback)
+                            objective_value, norm_value, relative_gap, tail_value, products)

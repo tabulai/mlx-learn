@@ -1,6 +1,6 @@
 """Route exactness: every radius route against the exact oracle.
 
-The contract (docs/radius-certificate.md) is checked on every generator in
+The contract of ``_kernels/radius_contract.py`` is checked on every generator in
 ``tests/_radius_oracle.py``, for each route forced through
 ``tuning_context(radius_route=...)``:
 
@@ -415,6 +415,13 @@ def _csr_neighbors(result):
     return ind, dist
 
 
+def _integer_sums_are_exact(train, queries):
+    """Whether every squared distance is an integer that float64 sums exactly."""
+    largest = max(np.abs(train).max(initial=0), np.abs(queries).max(initial=0))
+    return (all(np.array_equal(rows, np.rint(rows)) for rows in (train, queries))
+            and train.shape[1] * (2.0 * float(largest)) ** 2 < 2.0**53)
+
+
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
 def test_host_engines_match_the_oracle(case):
     radius_host = pytest.importorskip("mlxlearn._kernels.radius_host")
@@ -430,7 +437,7 @@ def test_host_engines_match_the_oracle(case):
     distances = {}
     for self_query in (False, True):
         queries = X32 if self_query else Q32
-        thr = rc.thresholds(X32.shape[1], R2, integer_exact=rc.integer_exact(X32, queries))
+        thr = rc.thresholds(X32.shape[1], R2, integer_exact=_integer_sums_are_exact(X32, queries))
         exp = expected(case, self_query=self_query)
         for engine in ("tree", "brute"):
             if engine == "tree":

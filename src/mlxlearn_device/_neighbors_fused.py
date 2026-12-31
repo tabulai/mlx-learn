@@ -19,6 +19,7 @@ from numbers import Integral
 
 import mlx.core as mx
 
+from ._mlx_release import compiled, metal_kernel
 from ._neighbors_precision import PRECISION_HEADER
 
 __all__ = ["fused_neighbors", "select_topk", "refine_neighbors"]
@@ -265,7 +266,7 @@ _REFINE = """
 
 @lru_cache(maxsize=1)
 def _scan_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_direct_neighbors_scan",
         input_names=["train", "queries", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -276,7 +277,7 @@ def _scan_kernel():
 
 @lru_cache(maxsize=1)
 def _merge_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_direct_neighbors_merge",
         input_names=["partial_distances", "partial_indices", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -286,7 +287,7 @@ def _merge_kernel():
 
 @lru_cache(maxsize=1)
 def _precise_merge_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_precise_neighbors_merge",
         input_names=["partial_distances", "partial_indices", "train", "queries", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -297,7 +298,7 @@ def _precise_merge_kernel():
 
 @lru_cache(maxsize=1)
 def _value_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_neighbor_value_select",
         input_names=["values", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -310,7 +311,7 @@ def _value_kernel():
 def _filtered_value_kernel():
     if _FILTERED_VALUE_SCAN == _VALUE_SCAN:  # pragma: no cover - source drift guard
         raise RuntimeError("filtered selection scan no longer matches the value scan source")
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_neighbor_filtered_value_select",
         input_names=["values", "threshold", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -321,7 +322,7 @@ def _filtered_value_kernel():
 
 @lru_cache(maxsize=1)
 def _chunk_minima_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_neighbor_chunk_minima",
         input_names=["values", "shape"],
         output_names=["out_minima"],
@@ -331,7 +332,7 @@ def _chunk_minima_kernel():
 
 @lru_cache(maxsize=1)
 def _refine_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_neighbor_direct_refine",
         input_names=["train", "queries", "indices", "shape"],
         output_names=["out_distances"],
@@ -613,7 +614,7 @@ inline bool precise_cached_precedes(float distance, int index,
 
 @lru_cache(maxsize=1)
 def _wide_refine_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_wide_precise_refine",
         input_names=["train", "queries", "indices", "shape"],
         output_names=["out_distances", "out_tails"],
@@ -655,7 +656,7 @@ if (rank < k) {
 
 @lru_cache(maxsize=1)
 def _candidate_order_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_precise_candidate_order",
         input_names=["train", "queries", "indices", "values", "tails", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -663,7 +664,7 @@ def _candidate_order_kernel():
     )
 
 
-@mx.compile
+@compiled
 def _sort_cached_candidates(values, indices, tails, n):
     keys = (values.view(mx.uint32).astype(mx.uint64) << 32) | indices.astype(mx.uint64)
     keys = mx.where((indices >= 0) & (indices < n), keys, ~mx.array(0, mx.uint64))
@@ -681,11 +682,14 @@ const int query = int(thread_position_in_grid.x / 32);
 if (query >= shape[1]) return;
 const int n = shape[0], width = shape[2], k = shape[3];
 const size_t base = size_t(query) * width;
-bool ordered = true;
+bool ordered = true, sorted = true;
 for (int column = int(lane); column + 1 < width; column += 32) {
     const size_t at = base + column;
     ordered = ordered && !precise_cached_precedes<D>(values[at + 1], indices[at + 1],
         values[at], indices[at], train, queries, query, n, tails[at + 1], tails[at]);
+    // Rounded distances never decrease, and missing references come last.
+    sorted = sorted && (indices[at + 1] < 0 || indices[at + 1] >= n
+        || (indices[at] >= 0 && indices[at] < n && values[at] <= values[at + 1]));
 }
 if (metal::simd_all(ordered)) {
     for (int column = int(lane); column < k; column += 32) {
@@ -696,13 +700,46 @@ if (metal::simd_all(ordered)) {
     }
     return;
 }
+if (metal::simd_all(sorted)) {
+    // Only entries whose distance intervals overlap can be out of order, so a
+    // reference moves within that window; comparing all pairs is quadratic.
+    for (int column = int(lane); column < width; column += 32) {
+        const size_t item = base + column;
+        const int reference = indices[item];
+        if (reference < 0 || reference >= n) {
+            if (column < k) {
+                out_distances[size_t(query) * k + column] = INFINITY;
+                out_indices[size_t(query) * k + column] = 2147483647;
+            }
+            continue;
+        }
+        const float distance = values[item];
+        const float low = precise_distance_lower<D>(distance);
+        const float high = precise_distance_upper<D>(distance);
+        int other = column - 1, rank = 0;
+        for (; other >= 0 && !(precise_distance_upper<D>(values[base + other]) < low); --other)
+            rank += int(precise_cached_precedes<D>(values[base + other], indices[base + other],
+                distance, reference, train, queries, query, n, tails[base + other], tails[item]));
+        rank += other + 1;  // everything before the window precedes this reference
+        for (other = column + 1; other < width && indices[base + other] >= 0
+                 && indices[base + other] < n
+                 && !(high < precise_distance_lower<D>(values[base + other])); ++other)
+            rank += int(precise_cached_precedes<D>(values[base + other], indices[base + other],
+                distance, reference, train, queries, query, n, tails[base + other], tails[item]));
+        if (rank < k) {
+            out_distances[size_t(query) * k + rank] = distance;
+            out_indices[size_t(query) * k + rank] = reference;
+        }
+    }
+    return;
+}
 for (int column = int(lane); column < width; column += 32) {
     const size_t item = base + column;
 """ + _CANDIDATE_ORDER[_CANDIDATE_ORDER.index("const int reference = indices[item];"):].replace(
         "if (reference < 0 || reference >= shape[0]) return;",
         "if (reference < 0 || reference >= shape[0]) continue;",
     ) + "\n}"
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_verify_sorted_candidates",
         input_names=["train", "queries", "indices", "values", "tails", "shape"],
         output_names=["out_distances", "out_indices"], source=source,
@@ -712,7 +749,7 @@ for (int column = int(lane); column < width; column += 32) {
 
 @lru_cache(maxsize=1)
 def _candidate_simd_kernel():
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_precise_candidate_simd",
         input_names=["train", "queries", "indices", "values", "shape"],
         output_names=["out_distances", "out_indices"],
@@ -760,7 +797,9 @@ def precise_select_candidates(train, queries, indices, k, values=None):
     small = indices.shape[1] <= 32 and not wide
     sorted_list = indices.shape[1] > 32
     if sorted_list:
-        values, indices, tails = _sort_cached_candidates(values, indices, tails, train.shape[0])
+        values, indices, tails = _sort_cached_candidates(
+            values, indices, tails, mx.array(train.shape[0], mx.int32),
+        )
     kernel = (_candidate_simd_kernel() if small else
               _sorted_candidate_kernel() if sorted_list else _candidate_order_kernel())
     threads = queries.shape[0] * 32 if small or sorted_list else indices.size
@@ -802,7 +841,7 @@ def _certified_kernel():
     }
     const int part = int(task % uint(parts));""",
     )
-    return mx.fast.metal_kernel(
+    return metal_kernel(
         name="mlxlearn_certified_general_finish_0",
         input_names=["train", "queries", "candidate_distances", "candidate_indices", "certified", "shape"],
         output_names=["out_distances", "out_indices"], source=source,

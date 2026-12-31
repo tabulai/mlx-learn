@@ -59,6 +59,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlxlearn_device._binary32 import matmul
+from mlxlearn_device._mlx_release import compiled
 
 from .._common.arrays import NUMPY_FLOAT
 from .._common.device import use_device
@@ -204,7 +205,7 @@ def _total(parts, penalty, sw_sum: float) -> float:
     return value if penalty is None else value + float(penalty)
 
 
-@mx.compile
+@compiled
 def _binary_arrays(theta, X, y, sw, sw_sum, l2, fit_intercept, penalized, direction):
     """Array-only loss, gradient and slope, with fusible regions compiled by MLX."""
     n_features = X.shape[1]
@@ -238,7 +239,7 @@ def _binary_arrays(theta, X, y, sw, sw_sum, l2, fit_intercept, penalized, direct
     return parts, penalty, grad, slope
 
 
-@mx.compile
+@compiled
 def _multinomial_arrays(
     theta, X, y_index, y_onehot, sw, sw_sum, l2, fit_intercept, penalized, direction
 ):
@@ -302,23 +303,23 @@ def _binary_objective(mx, X, y, sw, sw_sum, l2, fit_intercept, n_features):
     )
 
 
-@mx.compile
-def _native_binary_arrays(theta, X, y, sw, denominator, l2, fit_intercept):
+@compiled
+def _native_binary_arrays(theta, X, y, sw, denominator, l2, fit_intercept, penalized):
     from .native_logistic import direct_arrays
 
     loss, penalty, gradient = direct_arrays(
-        theta, X, y, sw, denominator, l2, fit_intercept
+        theta, X, y, sw, denominator, l2, fit_intercept, penalized
     )
     return _blocked_sum(mx, loss), penalty, gradient
 
 
 def _native_binary_objective(X, y, sw, sw_sum, l2, fit_intercept):
     """Direct native evaluation, independent of the optimizer's cached logits."""
-    denominator = mx.array(sw_sum, dtype=X.dtype)
+    denominator, scale = mx.array(sw_sum, dtype=X.dtype), mx.array(l2, dtype=X.dtype)
 
     def fun(theta):
         parts, penalty, gradient = _native_binary_arrays(
-            theta, X, y, sw, denominator, l2, fit_intercept
+            theta, X, y, sw, denominator, scale, fit_intercept, l2 > 0
         )
         mx.eval(parts, penalty, gradient)
         return _total(parts, penalty, sw_sum), gradient
@@ -326,7 +327,7 @@ def _native_binary_objective(X, y, sw, sw_sum, l2, fit_intercept):
     return fun
 
 
-@mx.compile
+@compiled
 def _bias_statistics(linear, bias, y, sw):
     """Block sums for an intercept-only Newton update at fixed coefficients."""
     raw = linear + bias
@@ -368,7 +369,7 @@ def _small_log1p(value):
     return mx.where((value >= -0.7) & (value <= 2.0), approximation, mx.log1p(value))
 
 
-@mx.compile
+@compiled
 def _bias_loss_difference(linear, old_bias, new_bias, y, sw):
     """Stable loss change for the represented intercept update."""
     old_raw = linear + old_bias
@@ -474,7 +475,7 @@ def _blocked_rows_sum(mx, values):
     return mx.sum(mx.reshape(values, (_SUM_BLOCKS, chunk, n_classes)), axis=1)
 
 
-@mx.compile
+@compiled
 def _multinomial_bias_statistics(linear, bias, y_onehot, sw):
     raw = linear + bias
     shifted = raw - mx.max(raw, axis=1, keepdims=True)
@@ -490,7 +491,7 @@ def _multinomial_bias_statistics(linear, bias, y_onehot, sw):
     return _blocked_rows_sum(mx, residual), hessian
 
 
-@mx.compile
+@compiled
 def _multinomial_bias_loss_difference(linear, old_bias, new_bias, y_index, sw):
     raw = linear + old_bias
     shifted = raw - mx.max(raw, axis=1, keepdims=True)
@@ -592,13 +593,18 @@ def _needs_float64_certificate(state, center, tol, original_X, represented_X, co
     """
     if center is None:
         return False
+    n_samples = represented_X.shape[0]
     scale = float(np.max(np.abs(center)))
     margin = 8.0 * float(np.finfo(np.float32).eps) * (1.0 + scale)
     if tol == 0.0 or not math.isfinite(state.grad_max_abs) or state.grad_max_abs + margin >= tol:
         return True
+    if not isinstance(original_X, np.ndarray):
+        if hasattr(original_X, "iloc"):  # converting a sample of a DataFrame is enough
+            rows = np.linspace(0, len(original_X) - 1, min(128, len(original_X)), dtype=np.int64)
+            original_X, represented_X = original_X.iloc[rows], represented_X[rows]
+        original_X = np.asarray(original_X)
     if (
-        isinstance(original_X, np.ndarray)
-        and np.issubdtype(original_X.dtype, np.floating)
+        np.issubdtype(original_X.dtype, np.floating)
         and original_X.dtype.itemsize > np.dtype(np.float32).itemsize
         and original_X.shape == represented_X.shape
         and original_X.size
@@ -612,7 +618,12 @@ def _needs_float64_certificate(state, center, tol, original_X, represented_X, co
             - represented_X[rows, cols].astype(np.float64)
         ))
         coefficient_scale = float(np.max(np.sum(np.abs(coef), axis=1)))
-        if not math.isfinite(float(difference)) or difference * (1.0 + coefficient_scale) >= tol * 0.25:
+        # The feature gradient multiplies residual errors by the uncentered
+        # values, so an offset amplifies what the rounding did to the residuals;
+        # independent row errors average out as 1 / sqrt(n).
+        amplification = 1.0 + scale / math.sqrt(n_samples)
+        error = difference * (1.0 + coefficient_scale) * amplification
+        if not math.isfinite(float(error)) or error >= tol * 0.25:
             return True
     return False
 
@@ -899,7 +910,7 @@ def solve_logistic(
         else:
             codes = y_host.astype(np.int32)
             y_index = mx.array(codes.reshape(-1, 1), dtype=mx.int32)
-            y_onehot = mx.array(np.eye(n_classes, dtype=NUMPY_FLOAT)[codes], dtype=mx.float32)
+            y_onehot = (y_index == mx.arange(n_classes, dtype=mx.int32)).astype(mx.float32)
             fun = _multinomial_objective(
                 mx,
                 Xm,
@@ -1059,12 +1070,22 @@ def solve_logistic(
                 bias = bias - coefficients @ center_host
             return coefficients, bias
 
+        def certificate(coefficients, bias):
+            return _original_float64_certificate(
+                original_X, y_host, sample_weight, sw_sum, l2, coefficients, bias, n_classes
+            )
+
         coef, intercept = exported_parameters(state)
         original_X = X if certification_X is None else certification_X
-        if _needs_float64_certificate(state, center_host, effective_config.tol, original_X, X_host, coef):
-            objective, norm = _original_float64_certificate(
-                original_X, y_host, sample_weight, sw_sum, l2, coef, intercept, n_classes
-            )
+        # A native fit that ran out of budget cannot be promoted below. It is
+        # scored again only where rounding could have changed the reported
+        # gradient by more than a tenth, as it does with large offsets.
+        checked, bound = state, effective_config.tol
+        if (native and not state.converged and math.isfinite(state.grad_max_abs)
+                and (used_newton or state.n_iter >= config.max_iter)):
+            checked, bound = replace(state, grad_max_abs=0.0), 0.1 * state.grad_max_abs
+        if _needs_float64_certificate(checked, center_host, bound, original_X, X_host, coef):
+            objective, norm = certificate(coef, intercept)
             n_fev = state.n_fev + 1
             finite = math.isfinite(objective) and math.isfinite(norm)
             optimizer_failed = state.stop_reason == "non-finite-objective"
@@ -1087,9 +1108,8 @@ def solve_logistic(
                 n_fev = candidate.n_fev
                 if candidate.n_iter > state.n_iter:
                     candidate_coef, candidate_intercept = exported_parameters(candidate)
-                    candidate_objective, candidate_norm = _original_float64_certificate(
-                        original_X, y_host, sample_weight, sw_sum, l2,
-                        candidate_coef, candidate_intercept, n_classes,
+                    candidate_objective, candidate_norm = certificate(
+                        candidate_coef, candidate_intercept
                     )
                     n_fev += 1
                     if (

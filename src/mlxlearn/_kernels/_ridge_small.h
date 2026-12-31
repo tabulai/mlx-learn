@@ -23,20 +23,21 @@ bool solve_small(const T* x, const T* y, int n, int d, double alpha,
     }
 
     double gram[maximum_width*maximum_width];
-    cblas_dsyrk(CblasRowMajor, CblasLower, CblasTrans, width, n, 1.,
-                panel, stride, 0., gram, width);
+    gram_product(CblasRowMajor, width, n, panel, stride, false, gram, width);
     // Extreme exponents need the general solver: squaring a tiny target
     // or feature can underflow even when its fitted coefficient is ordinary.
     for (int j=0; j<width; ++j) {
         const double diag = gram[j*width+j];
         if (!(diag >= 1e-280 && diag <= 1e280)) return false;
     }
-    double norm = 0.;
+    // Measure the condition with every diagonal entry scaled to one. The
+    // rounding of Cholesky does not depend on the units of the features.
+    double units[maximum_width], norm = 0.;
+    for (int i=0; i<d; ++i) units[i] = 1./std::sqrt(gram[i*width+i] += alpha);
     for (int i=0; i<d; ++i) {
-        gram[i*width+i] += alpha;
         double sum = 0.;
-        for (int j=0; j<d; ++j) sum += std::abs(gram[std::max(i,j)*width+std::min(i,j)]);
-        norm = std::max(norm, sum);
+        for (int j=0; j<d; ++j) sum += std::abs(gram[std::max(i,j)*width+std::min(i,j)])*units[j];
+        norm = std::max(norm, sum*units[i]);
     }
     // Cholesky with a conservative upper bound on the condition number.
     // For L L' = G, the triangular recurrence bounds each absolute row sum
@@ -50,11 +51,11 @@ bool solve_small(const T* x, const T* y, int n, int d, double alpha,
             if (j == i) {
                 if (!(value > 0.)) return false;
                 gram[i*width+i] = std::sqrt(value);
-                inverse_rows[i] = inverse_row / gram[i*width+i];
+                inverse_rows[i] = inverse_row / (gram[i*width+i]*units[i]);
                 bound = std::max(bound, inverse_rows[i]);
             } else {
                 gram[i*width+j] = value / gram[j*width+j];
-                inverse_row += std::abs(gram[i*width+j]) * inverse_rows[j];
+                inverse_row += std::abs(gram[i*width+j])*units[i] * inverse_rows[j];
             }
         }
     }

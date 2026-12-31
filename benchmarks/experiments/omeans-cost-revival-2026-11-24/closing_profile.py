@@ -25,7 +25,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "emeans-cost-reviva
 import assess  # noqa: E402
 from benchmarks.e_means.omeans_compare import settle  # noqa: E402
 
-import mlxlearn.cluster._o_means as module  # noqa: E402
 from mlxlearn._kernels.e_means import gather_bf16  # noqa: E402
 from mlxlearn._kernels.o_means import UNCOUNTED, histogram, reroute_stats  # noqa: E402
 from mlxlearn.cluster import OMeans  # noqa: E402
@@ -41,7 +40,7 @@ def following(labels, since, splits, k):
     return int((np.array(since) < last[np.array(labels)]).sum())
 
 
-def timed_closing(self, data, order, log, centers, batches, search, padded):
+def timed_closing(self, prepared, order, log, batches, centers, search):
     mx.eval(centers, log.moved_at, log.moves, order)
     mx.synchronize()
     clock = [time.perf_counter()]
@@ -51,7 +50,7 @@ def timed_closing(self, data, order, log, centers, batches, search, padded):
         clock.append(time.perf_counter())
         measured[name] = clock[-1] - clock[-2]
 
-    bf16, k = self.precision == "bfloat16", int(self.n_clusters)
+    data, bf16, k = prepared.data, self.precision == "bfloat16", int(self.n_clusters)
     labels, stale, since, splits = log.finish()
     counted = current = labels
     positions = np.flatnonzero(np.asarray(stale))
@@ -62,17 +61,11 @@ def timed_closing(self, data, order, log, centers, batches, search, padded):
     clock[-1] = time.perf_counter()
     if positions.size:
         batch_size = self.recipe_["batch_size"]
-        chunks = (module._search_chunks(positions.size, batch_size) if padded else
-                  [(min(batch_size, positions.size - start),) * 2
-                   for start in range(0, positions.size, batch_size)])
-        found, start = [], 0
-        for taken, size in chunks:
-            rows = order[mx.array(np.resize(positions[start:start + taken], size).astype(np.int32))]
-            batch = data[rows].astype(mx.bfloat16) if bf16 and not padded else (
-                gather_bf16(data, rows) if bf16 else data[rows])
-            found.append(search(batch)[:taken])
+        found = []
+        for start in range(0, positions.size, batch_size):
+            rows = order[mx.array(positions[start:start + batch_size].astype(np.int32))]
+            found.append(search(gather_bf16(data, rows) if bf16 else data[rows]))
             mx.eval(found[-1])
-            start += taken
         found = (found[0] if len(found) == 1 else mx.concatenate(found)).astype(mx.uint32)
         rank = mx.cumsum(stale.astype(mx.int32)) - 1
         current = mx.where(stale, found[mx.maximum(rank, 0)], labels)
@@ -81,7 +74,8 @@ def timed_closing(self, data, order, log, centers, batches, search, padded):
     lap(PARTS[1])
     weights = None if batches is None else mx.array(np.repeat(
         np.array([weight for weight, _ in batches], np.float32), [rows for _, rows in batches]))
-    moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights, half=bf16)
+    moved, routed = reroute_stats(data, order, counted, current, since, splits, centers, weights,
+                                  half=bf16, reach=prepared.reach)
     mx.eval(moved, routed)
     lap(PARTS[2])
     measured["left"] = int(mx.sum(routed != current).item())

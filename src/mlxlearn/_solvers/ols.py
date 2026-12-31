@@ -66,15 +66,14 @@ same process can reach this one.
 from __future__ import annotations
 
 import math
-import os
-import sys
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 from scipy import linalg
 from scipy.linalg import blas, lapack
+
+from .._common.threads import check_process, host_threads, parallel_map, performance_cores
+from .._kernels.ridge_host import row_major
 
 __all__ = [
     "OLSConfig",
@@ -137,15 +136,8 @@ _SQUARE_RATIO = 1.7
 #: Refinement steps before giving up on a Gram-based solve.
 _MAX_STEPS = 12
 
-#: The tiled QR only pays once a design is this tall.
-_QR_MIN_ROWS = 2048
-
 #: Below this many elements a fit runs single-threaded.
 _PARALLEL_MIN_ELEMENTS = 1 << 18
-
-_POOL: ThreadPoolExecutor | None = None
-_POOL_LOCK = threading.Lock()
-_FORKED_MACOS_CHILD = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +237,7 @@ def solve_ols(
     -------
     OLSSolution
     """
-    _check_process()
+    check_process("LinearRegression")
     X = np.asarray(X)
     if X.dtype not in (np.float64, np.float32, np.float16):
         X = np.asarray(X, dtype=np.float64)
@@ -300,9 +292,14 @@ def solve_ols(
         if single_feature:
             out = _solve_one_feature(X, prep)
         elif n_samples >= n_features:
-            out, moments = _streamed_tall(X, prep, rcond, eps, use_metal) if sw is None else (None, None)
+            # The certified paths centre and weight elementwise, which rounds the
+            # same in either layout, and run fastest on rows unless the table is
+            # small. The offsets above and the exact fallback below keep the
+            # caller's layout.
+            design = row_major(X) if X.size >= 131_072 else X
+            out, moments = _streamed_tall(design, prep, rcond, eps, use_metal) if sw is None else (None, None)
             if out is None:
-                out = _solve_tall(X, prep, sw, rcond, eps, threads, moments=moments)
+                out = _solve_tall(design, prep, rcond, eps, threads, moments=moments)
         else:
             out = _solve_wide(X, prep, sw, rcond, eps, threads)
         if out is None:
@@ -395,6 +392,9 @@ def _stock_lstsq_quiet(X, y, sw, fit_intercept, rcond, threads, prep) -> OLSSolu
         # float16 deprecation (removal is planned for SciPy 1.20).
         Xs = Xs.astype(np.float32, order=order)
         ys = ys.astype(np.float32)
+    elif Xs.dtype.char == "g" and Xs.itemsize == 8:
+        # SciPy drops longdouble too, which is binary64 on Apple silicon.
+        Xs, ys = Xs.view(np.float64), ys.view(np.float64)
     # check_finite as stock: centring can overflow, and stock then raises.
     coef, _, rank, singular = linalg.lstsq(Xs, ys, cond=rcond, overwrite_a=tall)
     method = "lstsq"
@@ -408,6 +408,8 @@ def _stock_lstsq_quiet(X, y, sw, fit_intercept, rcond, threads, prep) -> OLSSolu
         Xs = _stock_design(X, x_off, root, threads, order)
         if Xs.dtype == np.float16:
             Xs = Xs.astype(np.float32, order=order)
+        elif Xs.dtype.char == "g" and Xs.itemsize == 8:
+            Xs = Xs.view(np.float64)
         coef, _, rank, singular = linalg.lstsq(Xs, ys, cond=_gelss_cond(rcond, Xs.dtype), overwrite_a=tall,
                                                lapack_driver="gelss")
         method = "gelss"
@@ -615,153 +617,22 @@ def _rounding_band(eps, n, d, smax, frob):
 # ---------------------------------------------------------------------------- threads
 
 
-def _sysctl(name: str) -> str | None:
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None)
-        size = ctypes.c_size_t(0)
-        if libc.sysctlbyname(name.encode(), None, ctypes.byref(size), None, 0) != 0 or not size.value:
-            return None
-        buf = ctypes.create_string_buffer(size.value)
-        if libc.sysctlbyname(name.encode(), buf, ctypes.byref(size), None, 0) != 0:
-            return None
-        raw = buf.raw[: size.value]
-        if name.endswith(".name"):
-            return raw.rstrip(b"\0").decode(errors="ignore")
-        return str(int.from_bytes(raw, "little"))
-    except (OSError, AttributeError, ValueError, TypeError):  # not macOS, or no such key
-        return None
-
-
-def _performance_cores() -> int:
-    """Cores that are not efficiency cores (Apple's perflevels), else ``os.cpu_count()``."""
-    total = 0
-    for level in range(4):
-        count = _sysctl(f"hw.perflevel{level}.physicalcpu")
-        if count is None:
-            break
-        name = (_sysctl(f"hw.perflevel{level}.name") or "").lower()
-        if level > 0 and "efficiency" in name:
-            continue
-        total += int(count)
-    return total or (os.cpu_count() or 1)
-
-
-_HOST_THREADS = max(1, min(32, _performance_cores()))
-
-
-def _thread_budget() -> int:
-    """Performance cores, capped by ``OMP_NUM_THREADS``/``VECLIB_MAXIMUM_THREADS`` when set.
-
-    joblib's loky workers set ``OMP_NUM_THREADS`` to their share of the
-    machine, so nested parallelism (e.g. cross-validation with ``n_jobs``) does
-    not oversubscribe the cores.
-    """
-    budget = _HOST_THREADS
-    for key in ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-        raw = os.environ.get(key, "")
-        try:
-            cap = int(raw.split(",")[0]) if raw else 0
-        except ValueError:
-            cap = 0
-        if cap > 0:
-            budget = min(budget, cap)
-    return max(1, budget)
-
-
 def _thread_count(elements: int, requested: int) -> int:
     if requested:
         return int(requested)
     if elements < _PARALLEL_MIN_ELEMENTS:
         return 1
-    return int(max(1, min(_thread_budget(), elements // (_PARALLEL_MIN_ELEMENTS // 2))))
-
-
-def _pool() -> ThreadPoolExecutor:
-    """One process-wide pool, created lazily and never resized or replaced.
-
-    Replacing it while another fit holds a reference would make that fit's
-    next submission fail; a fit's own budget bounds its concurrency instead.
-    """
-    global _POOL
-    with _POOL_LOCK:
-        if _POOL is None:
-            _POOL = ThreadPoolExecutor(max_workers=max(4, _HOST_THREADS), thread_name_prefix="mlxlearn-ols")
-        return _POOL
-
-
-def _forget_pool_after_fork() -> None:
-    # A forked child inherits the executor object but none of its threads;
-    # it also inherits the native BLAS runtime that macOS cannot reinitialize.
-    global _POOL, _POOL_LOCK, _FORKED_MACOS_CHILD
-    _FORKED_MACOS_CHILD = sys.platform == "darwin"
-    _POOL, _POOL_LOCK = None, threading.Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_pool_after_fork)
-
-
-def _check_process(estimator: str = "LinearRegression") -> None:
-    if _FORKED_MACOS_CHILD:
-        raise RuntimeError(
-            f"{estimator} inherited the macOS numerical runtime after fork. "
-            "Use multiprocessing's 'spawn' start method for this operation."
-        )
-
-
-def _quiet(fn):
-    """Run ``fn`` under ``np.errstate(all="ignore")`` (errstate is thread-local)."""
-
-    def run(item):
-        with np.errstate(all="ignore"):
-            return fn(item)
-
-    return run
+    return int(max(1, min(host_threads(), elements // (_PARALLEL_MIN_ELEMENTS // 2))))
 
 
 def _map(fn, items: list, threads: int) -> list:
-    """``[fn(item) for item in items]`` on at most ``threads`` pool workers, in order."""
-    if threads <= 1 or len(items) <= 1:
-        return [fn(item) for item in items]
-    run = _quiet(fn)
-    # With more work items than the budget each worker takes a fixed stripe, so
-    # concurrency honours the budget; results keep their order either way.
-    width = min(threads, len(items))
-    units = [list(range(i, len(items), width)) for i in range(width)]
+    """``[fn(item) for item in items]`` on at most ``threads`` threads, in order."""
 
-    def work(unit):
-        return [run(items[i]) for i in unit]
+    def run(k):
+        with np.errstate(all="ignore"):  # a thread does not inherit it
+            return fn(items[k])
 
-    pool = _pool()
-    futures = []
-    for j, unit in enumerate(units):
-        try:
-            futures.append(pool.submit(work, unit))
-        except RuntimeError:
-            # The interpreter is shutting down (no new futures): run the units
-            # not yet submitted here, and still collect the submitted ones, so
-            # no item runs twice.
-            futures.extend(_Ready(work(rest)) for rest in units[j:])
-            break
-    out = [None] * len(items)
-    for unit, future in zip(units, futures, strict=True):
-        for i, value in zip(unit, future.result(), strict=True):
-            out[i] = value
-    return out
-
-
-class _Ready:
-    """A finished stand-in for a future."""
-
-    __slots__ = ("value",)
-
-    def __init__(self, value):
-        self.value = value
-
-    def result(self):
-        return self.value
+    return parallel_map(run, len(items), threads)
 
 
 def _chunk_rows(columns: int) -> int:
@@ -775,7 +646,7 @@ def _chunk_rows(columns: int) -> int:
     return int(min(16384, max(256, _CHUNK_BYTES // (8 * columns))))
 
 
-def _groups(n_rows: int, rows: int, threads: int) -> tuple[list[list[tuple[int, int]]], int]:
+def _groups(n_rows: int, rows: int) -> tuple[list[list[tuple[int, int]]], int]:
     """Fixed row chunks, split into contiguous groups.
 
     The grouping depends on the machine (its performance cores), never on the
@@ -783,7 +654,7 @@ def _groups(n_rows: int, rows: int, threads: int) -> tuple[list[list[tuple[int, 
     bit-identical for every budget on one machine.
     """
     bounds = [(a, min(n_rows, a + rows)) for a in range(0, n_rows, rows)]
-    parts = max(1, min(_HOST_THREADS, len(bounds)))
+    parts = max(1, min(performance_cores(), len(bounds)))
     edges = np.linspace(0, len(bounds), parts + 1).astype(int)
     return [bounds[edges[i]:edges[i + 1]] for i in range(parts) if edges[i + 1] > edges[i]], len(bounds)
 
@@ -922,7 +793,7 @@ def _prepare_tall(X, prep, threads, *, moments=None):
     k = prep.k
     c = d + k
     rows = _chunk_rows(c)
-    groups, n_chunks = _groups(n, rows, threads)
+    groups, n_chunks = _groups(n, rows)
     # Accelerate's GEMM/GEMV take a slow path below 8 columns (a 16384 x 5 Gram
     # costs 110 us, padded to 8 columns 18 us): narrow designs live in a
     # zero-padded store, and A is its leading columns.
@@ -1044,7 +915,7 @@ def _tiled_r(A: np.ndarray, threads: int) -> np.ndarray:
     """Upper-triangular S with S^T S = A^T A, by an orthogonal reduction of A's rows."""
     n, c = A.shape
     tile = _tile_rows(c)
-    parts = int(max(1, min(_HOST_THREADS, n // tile)))
+    parts = int(max(1, min(performance_cores(), n // tile)))
     if parts <= 1:
         return _qr_range(A, 0, n, tile)
     edges = np.linspace(0, n, parts + 1).astype(int)
@@ -1234,8 +1105,7 @@ def _refine(residual, gradient, apply, b, smax, kappa, dim, steps_cap=_MAX_STEPS
 
 def _exact_metal_moments(X, prep):
     """Use the precompiled product when every FP32 Gram sum is exact."""
-    from .._kernels.ridge_gram import precompiled_gram_layout, precompiled_primal_gram
-    from .._kernels.ridge_host import on_lattice
+    from .._kernels.ridge_host import on_lattice, precompiled_gram_layout
 
     if not precompiled_gram_layout(X, prep.y):
         return None
@@ -1261,6 +1131,8 @@ def _exact_metal_moments(X, prep):
             return None
     if not on_lattice(X, step, bound):
         return None
+    from .._kernels.ridge_gram import precompiled_primal_gram
+
     gram, rhs = precompiled_primal_gram(X, prep.y, y_offset=prep.y_off64)
     if gram is None:
         return None
@@ -1339,7 +1211,7 @@ def _streamed_tall(X, prep, rcond, eps, use_metal):
     return (coef, d, np.sqrt(lam[::-1]), method), None
 
 
-def _solve_tall(X, prep, sw, rcond, eps, threads, *, moments=None):
+def _solve_tall(X, prep, rcond, eps, threads, *, moments=None):
     n, d = X.shape
     A, M, depth, top = _prepare_tall(X, prep, threads, moments=moments)
     # The centred design is stock's own (same offsets, same rounding), so the
@@ -1469,7 +1341,7 @@ def _scaled_cholqr(G, C, depth, rcond, band_of, n, target_max):
     return solution
 
 
-def _gram_tall(A, M, d, rcond, threads, depth, band_of, top=None):
+def _gram_tall(A, M, d, rcond, threads, depth, band_of, top):
     G = np.ascontiguousarray(M[:d, :d])
     C = np.ascontiguousarray(M[:d, d:])
     tr = float(np.trace(G))
@@ -1477,8 +1349,6 @@ def _gram_tall(A, M, d, rcond, threads, depth, band_of, top=None):
         return None
     if not tr > 1e-250:
         return _STOCK  # a constant (or vanishing) design: stock's arithmetic decides
-    if top is None:
-        top = np.max(np.abs(A[:, d:]), axis=0)
     if _targets_out_of_range(A[:, d:], tr, top):
         return _STOCK
     fraction = _ritz_fraction(A.shape[0], d)
@@ -1543,7 +1413,7 @@ def _fused_refinement_pass(A: np.ndarray, d: int, threads: int):
     """
     n, c = A.shape
     k = c - d
-    groups, _ = _groups(n, _chunk_rows(c), threads)
+    groups, _ = _groups(n, _chunk_rows(c))
     # Below 8 columns Accelerate's GEMV is several times slower: the gradient
     # then reads the whole (zero-padded) row block and keeps its first d entries.
     base = A.base if A.base is not None and A.base.ndim == 2 and A.base.shape[0] == n else A

@@ -70,7 +70,7 @@ def test_roundoff_and_boundaries_fall_back_to_exhaustive_assignment(offset, delt
     assert not np.asarray(certain).any()
 
 
-@pytest.mark.parametrize("uncertain_count,rows", [(1, 128), (139, 160)])
+@pytest.mark.parametrize("uncertain_count,rows", [(1, 128), (139, 139)])
 def test_pruned_tile_scatter_preserves_full_results_with_tied_uncertain_rows(
     uncertain_count, rows, monkeypatch,
 ):
@@ -137,7 +137,7 @@ def test_final_pruned_assignment_scores_restored_coordinates(monkeypatch):
     np.testing.assert_array_equal(np.asarray(residual).view(np.uint32), np.asarray(direct).view(np.uint32))
 
 
-def test_mixed_reuse_matches_dense_assignment_on_a_bounded_set_of_batch_sizes(monkeypatch):
+def test_mixed_reuse_matches_dense_assignment(monkeypatch):
     if not _streaming_fp32_device():
         pytest.skip("label reuse is calibrated for the M4 Max streaming kernel")
     rng = np.random.default_rng(2217)
@@ -167,9 +167,9 @@ def test_mixed_reuse_matches_dense_assignment_on_a_bounded_set_of_batch_sizes(mo
     )
     assert len(calls) == n // tile
     assert 0 < saved < n
-    # Tiles differ in their uncertain count. Their batches are padded to a few sizes.
-    assert all(128 <= rows < tile and rows == _k_means._compacted_rows(rows) for rows in calls)
-    assert n - saved < sum(calls) < 1.25 * (n - saved)
+    # Only the uncertain rows of each tile are searched.
+    assert all(128 <= rows < tile for rows in calls)
+    assert sum(calls) == n - saved
     np.testing.assert_array_equal(np.asarray(labels), np.asarray(expected))
     np.testing.assert_array_equal(np.asarray(residual).view(np.uint32),
                                   np.asarray(expected_residual).view(np.uint32))

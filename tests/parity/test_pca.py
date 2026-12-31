@@ -440,6 +440,7 @@ def test_pca_randomized_fast_decay_keeps_float32_accuracy(
     )
 
 
+@pytest.mark.usefixtures("pca_gpu_inference")
 def test_pca_float64_gpu_path_narrows_once_without_scanning(monkeypatch):
     """A finite float64 input reaches the GPU through one cast and no range scan."""
     import mlxlearn.decomposition._pca as pca_module
@@ -465,6 +466,7 @@ def test_pca_float64_gpu_path_narrows_once_without_scanning(monkeypatch):
     np.testing.assert_allclose(Z, sk.transform(X), rtol=2e-4, atol=2e-4)
 
 
+@pytest.mark.usefixtures("pca_gpu_inference")
 @pytest.mark.parametrize("bad", [np.nan, np.inf])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_pca_nonfinite_input_matches_sklearn_error(bad, dtype):
@@ -485,6 +487,7 @@ def test_pca_nonfinite_input_matches_sklearn_error(bad, dtype):
     assert str(mlx_error.value).split("\n")[0] == str(sk_error.value).split("\n")[0]
 
 
+@pytest.mark.usefixtures("pca_gpu_inference")
 def test_pca_float32_overflow_on_gpu_path_layer1_vs_layer2():
     """Overflow found by the narrowing cast is still a capability error, at any size."""
     X = _make_well_conditioned(4096, 64, seed=97)

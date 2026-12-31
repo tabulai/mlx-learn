@@ -513,5 +513,8 @@ PyMODINIT_FUNC PyInit__tree_metal_query() {
     output_type.tp_as_buffer = &buffer_api;
     output_type.tp_flags = Py_TPFLAGS_DEFAULT;
     if (PyType_Ready(&output_type) < 0) return nullptr;
-    return PyModule_Create(&module);
+    PyObject* created = PyModule_Create(&module);
+    // The version that the load_extension call in Python expects.
+    if (created && PyModule_AddIntConstant(created, "INTERFACE", 2) < 0) Py_CLEAR(created);
+    return created;
 }

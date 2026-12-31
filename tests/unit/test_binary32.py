@@ -188,6 +188,34 @@ def test_helpers_evaluate_mlx_expression_where_matmul_keeps_binary32(
 
 @pytest.mark.gpu
 @requires_metal
+@pytest.mark.parametrize("rows", [2, 63, 64, 70, 128, 130])
+@pytest.mark.parametrize("alpha,beta", [(1.0, 1.0), (-1.0, 1.0), (0.5, -2.0)])
+def test_addmm_never_lets_mlx_read_past_the_added_matrix(monkeypatch, rows, alpha, beta):
+    """MLX's GEMM reads an added matrix up to the end of its last 64-row tile."""
+    added = []
+    original = mx.addmm
+
+    def recorded(c, *args, **kwargs):
+        added.append(c.shape)
+        return original(c, *args, **kwargs)
+
+    monkeypatch.setattr(binary32, "matmul_may_round_float32", lambda: False)
+    monkeypatch.setattr(binary32.mx, "addmm", recorded)
+    a, b = (mx.array(x) for x in _operands(rows, 65, 33, False, False, 3))
+    rng = np.random.default_rng(4)
+    for shape in ((rows, 65), (rows, 1), (1, 65), (65,)):
+        added.clear()
+        c = mx.array(rng.normal(size=shape).astype(np.float32))
+        out = np.array(binary32.addmm(c, a, b, alpha=alpha, beta=beta))
+        safe = rows % 64 == 0 or shape[0] != rows
+        assert added == ([shape] if safe else [])
+        np.testing.assert_allclose(
+            out, alpha * (np.array(a, np.float64) @ np.array(b, np.float64)) + beta * np.array(c),
+            rtol=0, atol=2e-5 * max(1.0, float(np.abs(out).max())))
+
+
+@pytest.mark.gpu
+@requires_metal
 def test_helpers_take_the_kernel_only_for_float32_gpu_gemm(monkeypatch):
     calls = _count_kernel_calls(monkeypatch, True)
     a = mx.array(np.random.default_rng(0).normal(size=(40, 30)).astype(np.float32))

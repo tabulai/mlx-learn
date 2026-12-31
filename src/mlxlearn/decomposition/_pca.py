@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import numpy as np
 from sklearn.decomposition import PCA as _SkPCA
 
-from .._common.arrays import to_mlx
-from .._common.base import BackendMixin, mlx_guard
+from .._common.arrays import apply_row
+from .._common.base import BackendMixin, mlx_guard, quiet_products
 from .._common.config import get_tuning
 from .._common.device import use_device
 from .._common.diagnostics import record_event
-from .._common.preparation import cast_float32_checked
+from .._common.preparation import cast_float32_checked, record_columns
 from .._common.rng import resolve_seed
 from .._common.validation import (
     check_array,
     check_float32_range,
     check_is_fitted,
+    is_plain_query,
     is_sparse,
+    matrix_shape,
+    plain_product,
+    plain_values,
+    proven_float32_finite,
+    reaches_product,
     require_dense,
     validate_data,
 )
@@ -26,43 +33,33 @@ from .._solvers.pca import (
     PCAConfig,
     choose_svd_solver,
     pca_inverse_transform,
+    pca_inverse_transform_uses_gpu,
     pca_score_samples,
+    pca_score_uses_gpu,
     pca_transform,
     pca_transform_uses_gpu,
     solve_pca,
+    whitening_scale,
 )
 from ..exceptions import CapabilityError
 
-__all__ = ["MLXPCA", "PCA"]
-
-_FLOAT32_MAX_SQUARED = float(np.finfo(np.float32).max) ** 2
+__all__ = ["PCA"]
 
 
-def _finite_and_in_float32_range(X: np.ndarray) -> bool:
-    """Prove with one BLAS pass that ``X`` is finite and fits float32, when possible.
+@contextmanager
+def _solver_scope(estimator: str, operation: str, use_gpu: bool):
+    """Guard MLX work and run it on the GPU; leave host work to NumPy and SciPy.
 
-    The sum of squares bounds the largest magnitude from above, so a finite sum
-    below ``float32.max ** 2`` settles both questions at once, and NaN or infinity
-    poison it. ``False`` means undecided, not invalid: values whose squares
-    overflow the dtype land here too, and the exact checks must then decide.
+    The host routes call no MLX operation. Entering a CPU stream there would redirect
+    the operations of every other thread, because MLX has one default device per
+    process, and reporting SciPy's errors as MLX failures would mislead.
     """
-    if not (X.flags.c_contiguous or X.flags.f_contiguous):
-        return False
-    flat = X.ravel(order="K")
-    # NumPy 2.2 with Accelerate raises spurious floating-point flags from dot.
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        total = float(np.dot(flat, flat))
-    return total < _FLOAT32_MAX_SQUARED
-
-
-def _safe_shape(X: Any) -> tuple[int, ...] | None:
-    shape = getattr(X, "shape", None)
-    if isinstance(shape, tuple) and len(shape) == 2:
-        try:
-            return int(shape[0]), int(shape[1])
-        except (TypeError, ValueError):
-            return None
-    return None
+    if use_gpu:
+        with mlx_guard(estimator, operation), use_device("gpu"):
+            yield
+    else:
+        with quiet_products():
+            yield
 
 
 def _validate_pca_n_components(
@@ -103,11 +100,6 @@ def _validate_pca_n_components(
                 f"min(n_samples, n_features)={min(n_samples, n_features)!r} with "
                 f"svd_solver='{fit_svd_solver}'"
             )
-        if isinstance(resolved, (float, np.floating)):
-            raise ValueError(
-                f"n_components={resolved!r} must be of type int "
-                f"when greater than or equal to 1, was of type={type(resolved)!r}"
-            )
         if fit_svd_solver == "arpack" and resolved == min(n_samples, n_features):
             raise ValueError(
                 f"n_components={resolved!r} must be strictly less than "
@@ -117,8 +109,40 @@ def _validate_pca_n_components(
     return resolved
 
 
-class MLXPCA(BackendMixin):
-    """Metal GPU and Unified-Memory Accelerate mixin for :class:`sklearn.decomposition.PCA`."""
+class PCA(BackendMixin, _SkPCA):
+    """Principal Component Analysis (PCA) accelerated on Apple Silicon with MLX.
+
+    A drop-in replacement for :class:`sklearn.decomposition.PCA` that accelerates
+    dense data centering, covariance/Gram matrix formation, randomized subspace
+    iteration, projection, reconstruction, and sample log-likelihood evaluation on
+    the Metal GPU and Apple Accelerate unified memory.
+
+    Parameters
+    ----------
+    n_components : int, float or 'mle', default=None
+        Number of components to keep.
+    copy : bool, default=True
+        If False, data passed to fit are overwritten when using ``"full"``,
+        ``"arpack"``, or ``"randomized"`` solvers.
+    whiten : bool, default=False
+        When True, the ``components_`` vectors are multiplied by the square root of
+        ``n_samples`` and divided by the singular values to ensure uncorrelated
+        outputs with unit component-wise variances.
+    svd_solver : {'auto', 'full', 'covariance_eigh', 'arpack', 'randomized'}, default='auto'
+        Solver to use.
+    tol : float, default=0.0
+        Tolerance for singular values computed by ``svd_solver == 'arpack'``.
+    iterated_power : int or 'auto', default='auto'
+        Number of iterations for the power method computed by
+        ``svd_solver == 'randomized'``.
+    n_oversamples : int, default=10
+        Additional number of random vectors to sample the range of ``X`` for
+        ``svd_solver == 'randomized'``.
+    power_iteration_normalizer : {'auto', 'QR', 'LU', 'none'}, default='auto'
+        Whether the power iteration normalizer uses QR, LU, or no normalization.
+    random_state : int, RandomState instance or None, default=None
+        Used when ``svd_solver`` == 'arpack' or 'randomized'.
+    """
 
     def _narrow_input(
         self, X_checked: np.ndarray, *, use_gpu: bool, need_finite: bool
@@ -148,18 +172,15 @@ class MLXPCA(BackendMixin):
             X_f32, proven = cast_float32_checked(X_checked)
         else:
             X_f32 = None
-            proven = (narrow and not need_finite) or _finite_and_in_float32_range(X_checked)
+            proven = (narrow and not need_finite) or proven_float32_finite(X_checked)
         if not proven:
             check_float32_range(X_checked, name="X")
-            check_array(
-                X_checked,
-                dtype=[np.float64, np.float32],
-                ensure_2d=True,
-                ensure_all_finite=True,
-                input_name="X",
-                estimator=self,
-            )
+            self._reject_nonfinite(X_checked)
         return X_f32
+
+    def _reject_nonfinite(self, X_checked: np.ndarray) -> None:
+        """Raise scikit-learn's own error if ``X_checked`` holds NaN or infinity."""
+        check_array(X_checked, dtype=[np.float64, np.float32], input_name="X", estimator=self)
 
     def _fit_sklearn(self, X: Any, y: Any, return_transformed: bool) -> np.ndarray | None:
         """Hand the whole fit to stock scikit-learn and record that it did the work."""
@@ -226,31 +247,19 @@ class MLXPCA(BackendMixin):
             "at every size"
         )
 
-    def _get_device_state(self) -> tuple[Any, Any]:
-        """Return cached ``(device_mean, device_components)`` on GPU, rebuilding lazily after unpickling."""
-        state = getattr(self, "_mlx_state_", None)
-        if isinstance(state, dict):
-            return state.get("mean"), state.get("components")
-        if getattr(self, "_execution_backend_", None) == "mlx" and hasattr(self, "mean_"):
-            dev_mean = to_mlx(self.mean_.astype(np.float32, copy=False), device="gpu")
-            dev_comp = (
-                to_mlx(self.components_.astype(np.float32, copy=False), device="gpu")
-                if self.components_.shape[0] > 0
-                else None
-            )
-            self._mlx_state_ = {"mean": dev_mean, "components": dev_comp}
-            return dev_mean, dev_comp
-        return None, None
+    def _fitted_backend(self, operation: str = "predict"):
+        """Backend of the fit, or the host when only the public attributes are there.
 
-    def __getstate__(self) -> dict[str, Any]:
-        state = super().__getstate__() if hasattr(super(), "__getstate__") else self.__dict__.copy()
-        if isinstance(state, dict):
-            state = state.copy()
-            state.pop("_mlx_state_", None)
-        return state
+        Every quantity inference needs is a public NumPy attribute. A model whose
+        ``components_`` and ``mean_`` were assigned by hand, or were left by an
+        earlier fit when a refit failed, works in scikit-learn and works here.
+        """
+        if getattr(self, "_execution_backend_", None) is None:
+            check_is_fitted(self, ["mean_", "components_"])
+            return "sklearn" if self._mlxlearn_allow_fallback else "cpu"
+        return super()._fitted_backend(operation)
 
     def _fit_impl(self, X: Any, y: Any = None, *, return_transformed: bool = False) -> np.ndarray | None:
-        self._validate_params()
         self._clear_backend()
 
         # Check sparse capability before validate_data so Layer 2 can fall back cleanly
@@ -262,7 +271,7 @@ class MLXPCA(BackendMixin):
         # The crossover needs only the shape. When the input already has one, decide
         # before validating, so a fit that scikit-learn will serve is handed over
         # untouched.
-        shape = _safe_shape(X)
+        shape = matrix_shape(X)
         below, detail = False, ""
         if shape is not None and min(shape) > 0:
             below, detail = self._below_crossover(
@@ -277,19 +286,22 @@ class MLXPCA(BackendMixin):
         )
         if backend == "sklearn":
             return self._fit_sklearn(X, y, return_transformed)
+        self._validate_params()
 
         # Validate array shape and convert to float64 / float32 without forcing an
         # upfront host finiteness pass when the GPU 1-pass kernel will validate it.
+        values = plain_values(X)
         X_checked = validate_data(
             self,
-            X,
+            values,
             dtype=[np.float64, np.float32],
             accept_sparse=False,
             ensure_2d=True,
             copy=False,
-            force_writeable=True,
+            force_writeable=not self.copy,
             ensure_all_finite=False,
         )
+        record_columns(self, X, values)
 
         n_samples, n_features = X_checked.shape
         fit_svd_solver = choose_svd_solver(
@@ -322,7 +334,7 @@ class MLXPCA(BackendMixin):
             self._handle_capability_error(exc, "fit", shape=X_checked.shape)
             return self._fit_sklearn(X, y, return_transformed)
 
-        seed = resolve_seed(self.random_state)
+        seed = resolve_seed(self.random_state) if fit_svd_solver in ("randomized", "arpack") else 0
         config = PCAConfig(
             n_components=resolved_n_components,
             whiten=bool(self.whiten),
@@ -335,8 +347,7 @@ class MLXPCA(BackendMixin):
             prefer_gpu=(backend == "mlx"),
         )
 
-        device_target = "gpu" if backend == "mlx" else "cpu"
-        with mlx_guard(type(self).__name__, "fit"), use_device(device_target):
+        with _solver_scope(type(self).__name__, "fit", backend == "mlx"):
             try:
                 solution = solve_pca(
                     X_checked,
@@ -345,16 +356,7 @@ class MLXPCA(BackendMixin):
                     X_f32=X_f32,
                 )
             except ValueError:
-                # Re-run standard sklearn validation so NaN vs Inf error messages match
-                # scikit-learn's exact check_array contract.
-                check_array(
-                    X_checked,
-                    dtype=[np.float64, np.float32],
-                    ensure_2d=True,
-                    ensure_all_finite=True,
-                    input_name="X",
-                    estimator=self,
-                )
+                self._reject_nonfinite(X_checked)
                 raise
 
         # Honor copy=False in-place centering contract when X was passed as a writeable
@@ -379,15 +381,10 @@ class MLXPCA(BackendMixin):
         if backend == "mlx" and not solution.used_gpu:
             backend = "cpu"
             record_event(type(self).__name__, "fit", backend, reason="host-solve", shape=X_checked.shape)
-        if backend == "mlx" and solution.device_mean is not None:
-            self._mlx_state_ = {
-                "mean": solution.device_mean,
-                "components": solution.device_components,
-            }
         self._set_backend(backend)
         return solution.transformed
 
-    def fit(self, X: Any, y: Any = None) -> MLXPCA:
+    def fit(self, X: Any, y: Any = None) -> PCA:
         """Fit the PCA model with ``X``."""
         self._fit_impl(X, y, return_transformed=False)
         return self
@@ -400,15 +397,25 @@ class MLXPCA(BackendMixin):
     def transform(self, X: Any) -> np.ndarray:
         """Apply dimensionality reduction to ``X``."""
         check_is_fitted(self)
-        backend = self._note_inference("transform", shape=_safe_shape(X))
-        if backend == "sklearn":
+        backend = self._note_inference("transform", shape=matrix_shape(X))
+        if backend == "sklearn" or (self._mlxlearn_allow_fallback and is_sparse(X)):
+            # scikit-learn's own expression, without its input validation.
+            with quiet_products():
+                scores = plain_product(self, X, self.components_)
+                if scores is not None:
+                    shift = np.reshape(self.mean_, (1, -1)) @ self.components_.T
+                    scores = apply_row(np.subtract, scores, shift[0].astype(scores.dtype, copy=False))
+                    if self.whiten:
+                        scale = whitening_scale(self.explained_variance_).astype(scores.dtype, copy=False)
+                        scores = apply_row(np.divide, scores, scale)
+                    return scores
             raw_transform = getattr(_SkPCA.transform, "__wrapped__", _SkPCA.transform)
             return raw_transform(self, X)
 
         if is_sparse(X):
             require_dense(X, estimator=type(self).__name__, operation="transform")
 
-        X_checked = validate_data(
+        X_checked = X if is_plain_query(self, X) else validate_data(
             self,
             X,
             dtype=[np.float64, np.float32],
@@ -419,10 +426,11 @@ class MLXPCA(BackendMixin):
         use_gpu = backend == "mlx" and pca_transform_uses_gpu(
             X_checked, self.mean_, self.explained_variance_
         )
-        X_f32 = self._narrow_input(X_checked, use_gpu=use_gpu, need_finite=True)
-        dev_mean, dev_comp = self._get_device_state() if use_gpu else (None, None)
-        device_target = "gpu" if use_gpu else "cpu"
-        with mlx_guard(type(self).__name__, "transform"), use_device(device_target):
+        # Checking the scores is cheaper than checking X.
+        check_scores = use_gpu or (X_checked.dtype == np.float32 and reaches_product(self.components_))
+        X_f32 = self._narrow_input(X_checked, use_gpu=use_gpu, need_finite=not check_scores)
+        errors = np.errstate(over="ignore", invalid="ignore") if check_scores else nullcontext()
+        with _solver_scope(type(self).__name__, "transform", use_gpu), errors:
             out = pca_transform(
                 X_checked,
                 self.mean_,
@@ -430,25 +438,16 @@ class MLXPCA(BackendMixin):
                 self.explained_variance_,
                 whiten=bool(self.whiten),
                 prefer_gpu=use_gpu,
-                device_mean=dev_mean,
-                device_components=dev_comp,
                 X_f32=X_f32,
             )
-        if use_gpu and not bool(np.isfinite(out).all()):
-            check_array(
-                X_checked,
-                dtype=[np.float64, np.float32],
-                ensure_2d=True,
-                ensure_all_finite=True,
-                input_name="X",
-                estimator=self,
-            )
+        if check_scores and not bool(np.isfinite(out).all()):
+            self._reject_nonfinite(X_checked)
         return out
 
     def inverse_transform(self, X: Any) -> np.ndarray:
         """Transform data back to its original feature space."""
         check_is_fitted(self)
-        backend = self._note_inference("inverse_transform", shape=_safe_shape(X))
+        backend = self._note_inference("inverse_transform", shape=matrix_shape(X))
         if backend == "sklearn":
             return _SkPCA.inverse_transform(self, X)
 
@@ -461,27 +460,24 @@ class MLXPCA(BackendMixin):
             dtype=[np.float64, np.float32],
             accept_sparse=False,
         )
+        use_gpu = backend == "mlx" and pca_inverse_transform_uses_gpu(X_checked, self.components_)
         # check_array above already established finiteness.
-        X_f32 = self._narrow_input(X_checked, use_gpu=backend == "mlx", need_finite=False)
-        dev_mean, dev_comp = self._get_device_state()
-        device_target = "gpu" if backend == "mlx" else "cpu"
-        with mlx_guard(type(self).__name__, "inverse_transform"), use_device(device_target):
+        X_f32 = self._narrow_input(X_checked, use_gpu=use_gpu, need_finite=False)
+        with _solver_scope(type(self).__name__, "inverse_transform", use_gpu):
             return pca_inverse_transform(
                 X_checked,
                 self.mean_,
                 self.components_,
                 self.explained_variance_,
                 whiten=bool(self.whiten),
-                prefer_gpu=(backend == "mlx"),
-                device_mean=dev_mean,
-                device_components=dev_comp,
+                prefer_gpu=use_gpu,
                 X_f32=X_f32,
             )
 
     def score_samples(self, X: Any) -> np.ndarray:
         """Return the log-likelihood of each sample under the probabilistic PCA model."""
         check_is_fitted(self)
-        backend = self._note_inference("score_samples", shape=_safe_shape(X))
+        backend = self._note_inference("score_samples", shape=matrix_shape(X))
         if backend == "sklearn":
             return _SkPCA.score_samples(self, X)
 
@@ -489,12 +485,7 @@ class MLXPCA(BackendMixin):
             require_dense(X, estimator=type(self).__name__, operation="score_samples")
 
         nv = float(self.noise_variance_)
-        use_woodbury = (
-            not self.whiten
-            and nv > 0.0
-            and self.n_components_ > 0
-            and bool(np.all(self.explained_variance_ > nv))
-        )
+        use_woodbury = not self.whiten and nv > 0.0 and self.n_components_ > 0
         X_checked = validate_data(
             self,
             X,
@@ -506,12 +497,14 @@ class MLXPCA(BackendMixin):
         # When noise is small, subtracting two terms scaled by its inverse
         # amplifies rounding in the projections and in the fitted components.
         use_residual = use_woodbury and nv <= 1e-3 * float(self.explained_variance_.max())
-        use_gpu = backend == "mlx" and use_woodbury and not use_residual and X_checked.size >= 65_536
+        use_gpu = (
+            backend == "mlx" and use_woodbury and not use_residual
+            and pca_score_uses_gpu(X_checked, self.components_)
+        )
         X_f32 = self._narrow_input(X_checked, use_gpu=use_gpu, need_finite=True)
         if not use_woodbury:
             return _SkPCA.score_samples(self, X_checked)
-        device_target = "gpu" if use_gpu else "cpu"
-        with mlx_guard(type(self).__name__, "score_samples"), use_device(device_target):
+        with _solver_scope(type(self).__name__, "score_samples", use_gpu):
             out = pca_score_samples(
                 X_checked,
                 self.mean_,
@@ -523,52 +516,9 @@ class MLXPCA(BackendMixin):
                 X_f32=X_f32,
             )
         if use_gpu and not bool(np.isfinite(out).all()):
-            check_array(
-                X_checked,
-                dtype=[np.float64, np.float32],
-                ensure_2d=True,
-                ensure_all_finite=True,
-                input_name="X",
-                estimator=self,
-            )
+            self._reject_nonfinite(X_checked)
         return out
 
     def score(self, X: Any, y: Any = None) -> float:
         """Return the average log-likelihood of all samples."""
         return float(np.mean(self.score_samples(X)))
-
-
-class PCA(MLXPCA, _SkPCA):
-    """Principal Component Analysis (PCA) accelerated on Apple Silicon with MLX.
-
-    A drop-in replacement for :class:`sklearn.decomposition.PCA` that accelerates
-    dense data centering, covariance/Gram matrix formation, randomized subspace
-    iteration, projection, reconstruction, and sample log-likelihood evaluation on
-    the Metal GPU and Apple Accelerate unified memory.
-
-    Parameters
-    ----------
-    n_components : int, float or 'mle', default=None
-        Number of components to keep.
-    copy : bool, default=True
-        If False, data passed to fit are overwritten when using ``"full"``,
-        ``"arpack"``, or ``"randomized"`` solvers.
-    whiten : bool, default=False
-        When True, the ``components_`` vectors are multiplied by the square root of
-        ``n_samples`` and divided by the singular values to ensure uncorrelated
-        outputs with unit component-wise variances.
-    svd_solver : {'auto', 'full', 'covariance_eigh', 'arpack', 'randomized'}, default='auto'
-        Solver to use.
-    tol : float, default=0.0
-        Tolerance for singular values computed by ``svd_solver == 'arpack'``.
-    iterated_power : int or 'auto', default='auto'
-        Number of iterations for the power method computed by
-        ``svd_solver == 'randomized'``.
-    n_oversamples : int, default=10
-        Additional number of random vectors to sample the range of ``X`` for
-        ``svd_solver == 'randomized'``.
-    power_iteration_normalizer : {'auto', 'QR', 'LU', 'none'}, default='auto'
-        Whether the power iteration normalizer uses QR, LU, or no normalization.
-    random_state : int, RandomState instance or None, default=None
-        Used when ``svd_solver`` == 'arpack' or 'randomized'.
-    """

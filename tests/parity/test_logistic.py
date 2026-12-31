@@ -13,9 +13,12 @@ Tolerances come from ``docs/fp32_policy.md`` §3.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from sklearn.datasets import make_classification
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression as SkLogisticRegression
 
 from mlxlearn._common.config import tuning_context
@@ -114,6 +117,18 @@ def test_parity_with_sample_weight():
     _assert_parity(mlx, ref, X, y, C=1.0, sample_weight=sample_weight)
 
 
+@pytest.mark.parametrize("backend", ["cpu", "mlx"])
+@pytest.mark.parametrize("scale", [1e-39, 1e36])
+def test_weights_outside_the_range_of_float32_only_scale_the_penalty(scale, backend):
+    X, y = _data()
+    weights = np.where(y == 1, 10.0, 1.0)
+    with tuning_context(force_backend=backend):
+        plain = LogisticRegression(C=0.5).fit(X, y, sample_weight=weights)
+        scaled = LogisticRegression(C=0.5 / scale).fit(X, y, sample_weight=weights * scale)
+    np.testing.assert_allclose(scaled.coef_, plain.coef_, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(scaled.intercept_, plain.intercept_, rtol=1e-4, atol=1e-5)
+
+
 def test_class_weight_equals_the_equivalent_sample_weight():
     """The two paths must produce the same model, because they are the same model."""
     X, y = _data()
@@ -194,6 +209,26 @@ def test_constant_feature_offset_does_not_destroy_the_fit(offset):
     assert j_mlx <= j_ref * (1 + OBJECTIVE_RTOL), (
         f"mlxlearn's objective is worse at offset {offset}: {j_mlx:.10f} vs {j_ref:.10f}"
     )
+
+
+@pytest.mark.parametrize("backend", ["mlx", "cpu"])
+def test_a_fit_on_offset_data_reports_convergence_only_with_the_exact_gradient(backend):
+    """The feature gradient multiplies float32 errors of the residuals by the offset."""
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        for offset in (1e3, 1e4, 1e5):
+            Z = rng.normal(size=(400, 5))
+            y = (Z[:, 0] + rng.normal(size=400) > 0).astype(int)
+            X = Z + offset
+            for tol in (0.1, 0.01):
+                with warnings.catch_warnings(record=True) as caught, tuning_context(force_backend=backend):
+                    warnings.simplefilter("always")
+                    model = LogisticRegression(C=100.0, tol=tol, max_iter=1000).fit(X, y)
+                if any(issubclass(w.category, ConvergenceWarning) for w in caught):
+                    continue
+                residual = 1 / (1 + np.exp(-(X @ model.coef_[0] + model.intercept_[0]))) - y
+                gradient = np.append(X.T @ residual / 400 + model.coef_[0] / 4e4, residual.mean())
+                assert np.abs(gradient).max() <= 1.001 * tol, (seed, offset, tol)
 
 
 def test_centering_is_exact_not_approximate():

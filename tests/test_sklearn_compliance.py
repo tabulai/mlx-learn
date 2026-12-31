@@ -17,7 +17,7 @@ Two kinds of exemption, kept strictly apart:
 ``EXPECTED_XFAILS``
     Checks mlxlearn fails that scikit-learn passes. Each entry names a rule from
     ``docs/fp32_policy.md`` §4 and is asserted to do so, so an xfail cannot be
-    added quietly to turn a red test green. **It is currently empty.**
+    added quietly to turn a red test green.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import pytest
 from sklearn import __version__ as sklearn_version
 from sklearn.utils.estimator_checks import check_estimator
 
+from mlxlearn.cluster import EMeans, KMeans, OMeans
 from mlxlearn.decomposition import PCA
 from mlxlearn.ensemble import (
     ExtraTreesClassifier,
@@ -33,7 +34,7 @@ from mlxlearn.ensemble import (
     RandomForestClassifier,
     RandomForestRegressor,
 )
-from mlxlearn.linear_model import LinearRegression, LogisticRegression, Ridge
+from mlxlearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
 from mlxlearn.neighbors import (
     KNeighborsClassifier,
     KNeighborsRegressor,
@@ -43,7 +44,7 @@ from mlxlearn.neighbors import (
 )
 from mlxlearn.patching import _estimators as patched
 from mlxlearn.svm import SVC
-from mlxlearn.tree import DecisionTreeClassifier
+from mlxlearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 #: Checks scikit-learn declares as expected failures for these estimators, copied
 #: from ``sklearn.utils._test_common.instance_generator``. Both are the same
@@ -83,7 +84,19 @@ if tuple(int(part) for part in sklearn_version.split(".")[:2]) >= (1, 9):
 #:   A -- the check asserts float64-level exactness
 #:   B -- the check asserts float32 input yields float32 fitted attributes
 #:   C -- the check asserts random_state=None varies, which deterministic=True denies
-EXPECTED_XFAILS: dict[tuple[str, str], str] = {}
+#:   D -- the check passes a parameter the estimator documents as unsupported
+EXPECTED_XFAILS: dict[tuple[str, str], str] = {
+    ("KMeans", check): "D: KMeans does not take sample_weight"
+    for check in (
+        "check_sample_weights_not_an_array",
+        "check_sample_weights_list",
+        "check_sample_weights_pandas_series",
+        "check_sample_weights_shape",
+        "check_sample_weights_not_overwritten",
+        "check_all_zero_sample_weights_error",
+        "check_sample_weight_equivalence_on_dense_data",
+    )
+}
 
 LAYER1 = [
     NearestNeighbors,
@@ -94,13 +107,19 @@ LAYER1 = [
     LinearRegression,
     LogisticRegression,
     Ridge,
+    Lasso,
+    ElasticNet,
     PCA,
     SVC,
     DecisionTreeClassifier,
+    DecisionTreeRegressor,
     RandomForestClassifier,
     ExtraTreesClassifier,
     RandomForestRegressor,
     ExtraTreesRegressor,
+    KMeans,
+    EMeans,
+    OMeans,
 ]
 LAYER2 = [
     patched.NearestNeighbors,
@@ -111,6 +130,8 @@ LAYER2 = [
     patched.LinearRegression,
     patched.LogisticRegression,
     patched.Ridge,
+    patched.Lasso,
+    patched.ElasticNet,
     patched.PCA,
     patched.SVC,
 ]
@@ -198,7 +219,7 @@ def test_xfail_list_is_what_it_claims_to_be():
     updating docs/fp32_policy.md §4. Both need attention.
     """
     for (estimator_name, check_name), justification in EXPECTED_XFAILS.items():
-        assert justification.startswith(("A:", "B:", "C:")), (
+        assert justification.startswith(("A:", "B:", "C:", "D:")), (
             f"xfail for {estimator_name}.{check_name} does not name a rule from "
             f"docs/fp32_policy.md §4: {justification!r}"
         )

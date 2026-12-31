@@ -288,6 +288,26 @@ def test_every_split_is_the_best_up_to_rounding(kind, outputs):
         assert chosen >= best - 1e-9 * abs(best), (node, chosen, best)
 
 
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("columns", [255, 257, 700])
+def test_wide_extra_trees(columns, missing):
+    """Beyond 256 features the searches keep their row and column buffers on the heap."""
+    ours, reference = [], []
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(700, columns)).astype(np.float32)
+        y = X[:, 0] + X[:, columns // 2] * X[:, -1] + 0.3 * rng.normal(size=len(X))
+        if missing:
+            X[rng.random(X.shape) < 0.05] = np.nan
+        params = {"n_estimators": 10, "random_state": seed}
+        model, _ = _fast_fit(ExtraTreesRegressor, X[:300], y[:300], **params)
+        _assert_node_means(model, X[:300], y[:300])
+        ours.append(np.mean((model.predict(X[300:]) - y[300:]) ** 2))
+        stock = SkExtraTreesRegressor(**params).fit(X[:300], y[:300])
+        reference.append(np.mean((stock.predict(X[300:]) - y[300:]) ** 2))
+    assert np.mean(ours) < 1.05 * np.mean(reference)
+
+
 @pytest.mark.parametrize("estimator", [RandomForestRegressor, ExtraTreesRegressor])
 def test_order_free_fits_are_deterministic(estimator):
     X, y, _, _ = _data("tied", 14, n=600, n_query=0)

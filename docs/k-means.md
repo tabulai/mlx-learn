@@ -42,7 +42,7 @@ and `transform(X)` returns Euclidean distances to every center.
 | `algorithm` | `"lloyd"` | Only Lloyd's algorithm is supported. |
 | `copy_x` | `True` | Accepted for API compatibility; this implementation preserves the caller's input for either setting. |
 | `assignment_batch_size` | `None` | Optional row limit for nearest-centroid assignment tiles. |
-| `statistics_batch_size` | `65536` | Row chunk size for accumulating centroid statistics. |
+| `statistics_batch_size` | `65536` | Row chunk size for accumulating centroid statistics. With few features or clusters the search needs no scratch memory, and chunks are larger unless `assignment_batch_size` is set. |
 | `verbose` | `False` | Print training progress. |
 
 Explicit initial centers select one initialization. Requesting more than one
@@ -64,9 +64,11 @@ when inputs have another floating-point dtype. Sparse data, non-`None`
 KMeans are unsupported.
 Fractional epoch budgets belong to [EMeans](e-means.md), not this estimator.
 
-The API follows scikit-learn conventions but does not promise identical
-centroids, random initialization, tie-breaking, or inertia bits. GPU reductions
-and floating-point ordering differ. K-means++ starting centers are those of
+A fixed `random_state` repeats a fit bit for bit on the same machine: the
+centroid sums are exact fixed-point totals, which do not depend on the order in
+which GPU threads finish. The API follows scikit-learn conventions but does not
+promise its centroids, random initialization, tie-breaking, or inertia bits.
+K-means++ starting centers are those of
 scikit-learn's `kmeans_plusplus` helper on the float32 input; scikit-learn's
 own `KMeans` seeds from mean-centered data and can start elsewhere. To compare
 implementations from exactly the same starting centers, pass the same explicit
@@ -107,10 +109,12 @@ step now works as follows.
    distances bound the true ones from below, and reads full rows only for the
    pairs the images cannot settle. On data without a few dominant directions
    the images settle little, and the kernel that reads every row takes over.
-2. For the remaining pairs the kernel returns a float32 bracket of the
-   distance. Potentials summed over both bracket ends rule out candidates that
-   cannot win, and the host evaluates the other candidates' open pairs in
-   float64.
+2. For the remaining pairs the kernel evaluates the distance with pairs of
+   float32 numbers, about twice float32 precision, and returns a bracket of the
+   helper's float32 value. The two ends are the same number for almost every
+   pair, unless the data lie far from the origin.
+   Potentials summed over both bracket ends rule out candidates that cannot
+   win, and the host evaluates the other candidates' open pairs in float64.
 3. Sampling, candidate potentials and the choice among candidates use the
    helper's NumPy expressions on the resulting values.
 
@@ -126,9 +130,7 @@ initial random state. This happens when more centers are requested than there
 are distinct rows, where the helper samples its own round-off.
 
 Small problems call the helper directly: it is as fast as a GPU round trip
-below about `trials * n_samples * (n_features + 48) = 2**22`. So do MLX
-releases that cannot compile kernels in Metal's safe math mode, which the
-error bounds assume.
+below about `trials * n_samples * (n_features + 48) = 2**22`.
 
 Besides the input, seeding holds two `trials x n_samples` float32 tables
 (lower and upper bounds), float64 row norms, and for inputs with at least 256

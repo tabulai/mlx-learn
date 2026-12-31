@@ -133,7 +133,7 @@ def test_explicit_gpu_still_resolves_and_raises_if_unavailable(monkeypatch):
 
 
 def test_large_gaussian_fit_keeps_gpu_selection_and_only_one_private_conversion(monkeypatch):
-    from mlxlearn._common import base
+    from mlxlearn._common import base, preparation
     from mlxlearn.neighbors import _base
 
     X = np.random.default_rng(92).normal(size=(50000, 32))
@@ -151,7 +151,7 @@ def test_large_gaussian_fit_keeps_gpu_selection_and_only_one_private_conversion(
         builds.append((values, kwargs))
         return SimpleNamespace(X=values)
 
-    monkeypatch.setattr(_base, "cast_float32_checked", convert)
+    monkeypatch.setattr(preparation, "cast_float32_checked", convert)
     monkeypatch.setattr(base, "resolve_device", select)
     monkeypatch.setattr(_base, "build_index", build)
     model = NearestNeighbors().fit(X)

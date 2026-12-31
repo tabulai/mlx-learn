@@ -363,9 +363,9 @@ template <bool Configurable>
 PyObject* query_impl(PyObject* args) {
     PyObject *train_object, *query_object, *distance_object, *index_object;
     Py_ssize_t k, offset;
-    int exclude_self;
-    if (!PyArg_ParseTuple(args, "OOnpnOO:query", &train_object, &query_object, &k,
-                          &exclude_self, &offset, &distance_object, &index_object)) return nullptr;
+    int exclude_self, train_flags = -1;
+    if (!PyArg_ParseTuple(args, "OOnpnOO|i:query", &train_object, &query_object, &k,
+                          &exclude_self, &offset, &distance_object, &index_object, &train_flags)) return nullptr;
     Buffer train, queries, distances, indices;
     if (!get_buffer(train_object, train, false, "train", 'f', 4, alignof(float)) ||
         !get_buffer(query_object, queries, false, "queries", 'f', 4, alignof(float)) ||
@@ -391,8 +391,14 @@ PyObject* query_impl(PyObject* args) {
     auto* out_indices = static_cast<std::int64_t*>(indices.view.buf);
     bool subnormal = false;
     bool screen = features <= 64;
-    if (!finite_buffer(x, n * features, subnormal, screen) ||
-        !finite_buffer(q, m * features, subnormal, screen)) {
+    bool train_finite = true;
+    if (train_flags >= 0) {
+        subnormal |= (train_flags & 1) != 0;
+        screen &= (train_flags & 2) != 0;
+    } else {
+        train_finite = finite_buffer(x, n * features, subnormal, screen);
+    }
+    if (!train_finite || !finite_buffer(q, m * features, subnormal, screen)) {
         PyErr_SetString(PyExc_ValueError, "training and query coordinates must be finite");
         return nullptr;
     }
@@ -412,6 +418,20 @@ PyObject* query_impl(PyObject* args) {
         return PyErr_NoMemory();
     }
     Py_RETURN_NONE;
+}
+
+PyObject* training_flags(PyObject*, PyObject* args) {
+    PyObject* train_object;
+    if (!PyArg_ParseTuple(args, "O:training_flags", &train_object)) return nullptr;
+    Buffer train;
+    if (!get_buffer(train_object, train, false, "train", 'f', 4, alignof(float))) return nullptr;
+    bool subnormal = false, screen = true;
+    if (!finite_buffer(static_cast<const float*>(train.view.buf),
+                       train.view.shape[0] * train.view.shape[1], subnormal, screen)) {
+        PyErr_SetString(PyExc_ValueError, "training and query coordinates must be finite");
+        return nullptr;
+    }
+    return PyLong_FromLong((subnormal ? 1 : 0) | (screen ? 2 : 0));
 }
 
 PyObject* query(PyObject*, PyObject* args) { return query_impl<false>(args); }
@@ -816,6 +836,7 @@ PyObject* feature_ranges(PyObject*, PyObject* args) {
 }
 
 PyMethodDef methods[] = {
+    {"training_flags", training_flags, METH_VARARGS, "Finite-range flags of an owned training matrix."},
     {"query", query, METH_VARARGS,
      "query(train, queries, k, exclude_self, offset, distances_or_none, indices) -> None"},
     {"query_concentrated", query_concentrated, METH_VARARGS,
@@ -837,9 +858,7 @@ PyModuleDef module = {
 
 PyMODINIT_FUNC PyInit__neighbors_cpu_native() {
     PyObject* result = PyModule_Create(&module);
-    if (result && PyModule_AddStringConstant(result, "BUILD_VERSION", "1") < 0) {
-        Py_DECREF(result);
-        return nullptr;
-    }
+    // The version that the load_extension call in Python expects.
+    if (result && PyModule_AddIntConstant(result, "INTERFACE", 2) < 0) Py_CLEAR(result);
     return result;
 }

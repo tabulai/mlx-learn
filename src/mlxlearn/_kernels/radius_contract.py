@@ -36,9 +36,7 @@ __all__ = [
     "Thresholds",
     "classify_f64",
     "exact_le",
-    "integer_exact",
     "resolve_band",
-    "row_flags",
     "thresholds",
     "validate_radius",
 ]
@@ -48,11 +46,6 @@ _U64 = 2.0**-53
 #: guard bit (see docs/knn-compact-certificate.md).
 _U32 = 2.0**-23
 _FLT_MAX = float(np.finfo(np.float32).max)
-#: Rows with a coordinate outside {0} U [2**-60, 2**56] are never sent to a
-#: float32 Gram screen; their products can underflow or their norms overflow.
-FP32_SAFE_MIN = 2.0**-60
-FP32_SAFE_MAX = 2.0**56
-FLAG_FP32_SAFE = 1
 
 
 def _down(value: float) -> float:
@@ -215,36 +208,3 @@ def resolve_band(train: np.ndarray, queries: np.ndarray, rows: np.ndarray,
             total += delta * delta
         keep[i] = total <= bound
     return keep
-
-
-# ----------------------------------------------------------------------------------
-# data statistics
-# ----------------------------------------------------------------------------------
-
-
-def row_flags(A: np.ndarray, block_rows: int = 1 << 16) -> np.ndarray:
-    """Per-row range flags; bit 0 set when every coordinate is 0 or in [2**-60, 2**56]."""
-    A = np.asarray(A, dtype=np.float32)
-    flags = np.zeros(A.shape[0], dtype=np.uint8)
-    low_bits = np.uint32(np.float32(FP32_SAFE_MIN).view(np.uint32))
-    high_bits = np.uint32(np.float32(FP32_SAFE_MAX).view(np.uint32))
-    for start in range(0, A.shape[0], block_rows):
-        block = A[start:start + block_rows].view(np.uint32) & np.uint32(0x7FFFFFFF)
-        ok = (block == 0) | ((block >= low_bits) & (block <= high_bits))
-        flags[start:start + block_rows] = np.all(ok, axis=1).astype(np.uint8) * FLAG_FP32_SAFE
-    return flags
-
-
-def integer_exact(train: np.ndarray, queries: np.ndarray | None = None) -> bool:
-    """True when every coordinate is integral and float64 sums of squared
-    differences are exact: ``d * (2 * max|v|)**2 < 2**53``."""
-    arrays = [np.asarray(train)] + ([] if queries is None else [np.asarray(queries)])
-    largest = 0.0
-    for array in arrays:
-        if array.size == 0:
-            continue
-        if not np.all(np.isfinite(array)) or not np.array_equal(array, np.round(array)):
-            return False
-        largest = max(largest, float(np.max(np.abs(array))))
-    d = arrays[0].shape[1] if arrays[0].ndim == 2 else 1
-    return d * (2.0 * largest) ** 2 < 2.0**53

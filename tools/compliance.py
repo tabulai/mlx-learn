@@ -152,17 +152,22 @@ REQUIRED_PACKAGES = (
     "src/mlxlearn/_common/__init__.py",
     "src/mlxlearn/_kernels/__init__.py",
     "src/mlxlearn/_solvers/__init__.py",
+    "src/mlxlearn/cluster/__init__.py",
     "src/mlxlearn/decomposition/__init__.py",
+    "src/mlxlearn/ensemble/__init__.py",
     "src/mlxlearn/linear_model/__init__.py",
     "src/mlxlearn/neighbors/__init__.py",
     "src/mlxlearn/svm/__init__.py",
+    "src/mlxlearn/tree/__init__.py",
     "src/mlxlearn/patching/__init__.py",
+    "src/mlxlearn_common/__init__.py",
+    "src/mlxlearn_device/__init__.py",
 )
 
-FORBIDDEN_TRACKED_SUFFIXES = (".so", ".dylib", ".pyd", ".o", ".a")
+FORBIDDEN_TRACKED_SUFFIXES = (".so", ".metallib", ".dylib", ".pyd", ".o", ".a")
 
 TEXT_SUFFIXES = {
-    ".py", ".mm", ".md", ".toml", ".cfg", ".txt", ".yml", ".yaml", ".json", ".csv", ".log", ".ini",
+    ".py", ".mm", ".cpp", ".h", ".metal", ".md", ".toml", ".cfg", ".txt", ".yml", ".yaml", ".json", ".csv", ".log", ".ini",
 }
 
 
@@ -267,7 +272,7 @@ def check_private_imports(paths: list[Path]) -> Result:
         if path.suffix != ".py":
             continue
         rel = path.relative_to(REPO).as_posix()
-        if not rel.startswith("src/mlxlearn/"):
+        if not rel.startswith("src/"):
             continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)

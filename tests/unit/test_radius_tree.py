@@ -155,24 +155,6 @@ def test_tree_prune_and_bulk_tests_are_sound_at_the_thresholds(rng):
     assert_same_csr(_query(tree, X, Q, wide), oracle(X, Q, 4.0, integer_exact=True))
 
 
-@pytest.mark.parametrize("sort", [False, True])
-@pytest.mark.parametrize("exclude_self", [False, True])
-def test_two_pass_fill_equals_one_pass(sort, exclude_self, rng):
-    d = 3
-    X = rng.random((40_000, d), dtype=np.float32)
-    Q = X[:3000] if exclude_self else rng.random((3000, d), dtype=np.float32)
-    thr = thresholds(d, 0.03**2)
-    tree = rc.build_tree(X)
-    one = _query(tree, X, Q, thr, exclude_self=exclude_self, sort=sort)
-    for threads in (1, ALL):
-        two = rc.tree_query_csr(tree, X, Q, thr, exclude_self=exclude_self, sort=sort,
-                                threads=threads)
-        assert_same_csr(two, one)
-    two = rc.tree_query_csr(tree, X, Q, thr, exclude_self=exclude_self, need_distance=False)
-    assert two.distances is None
-    np.testing.assert_array_equal(two.indices, _query(tree, X, Q, thr, exclude_self=exclude_self).indices)
-
-
 def test_tree_queries_without_distances_return_the_same_members(rng):
     X = rng.normal(size=(20_000, 3)).astype(np.float32)
     Q = rng.normal(size=(500, 3)).astype(np.float32)
@@ -197,9 +179,8 @@ def test_dense_tree_rows_keep_indices_and_distances_paired(need_distance, rng):
     tree = rc.build_tree(X, leaf_size=5)
     expected = oracle(X, Q, thr.R2)
     assert np.min(np.diff(expected.indptr)) >= 128
-    for result in (rc.tree_query(tree, X, Q, thr, need_distance=need_distance, threads=1).to_csr(),
-                   rc.tree_query_csr(tree, X, Q, thr, need_distance=need_distance, threads=1)):
-        assert_same_csr(result, expected, distances=need_distance)
+    result = rc.tree_query(tree, X, Q, thr, need_distance=need_distance, threads=1).to_csr()
+    assert_same_csr(result, expected, distances=need_distance)
 
 
 def test_tree_pilot_counts_are_deterministic_and_consistent(rng):
@@ -288,8 +269,7 @@ def test_float32_screens_and_box_tests_do_not_change_the_output(d, rng):
 def test_dense_tree_results_stay_within_the_memory_budget(rng):
     # One-pass results hold int32 columns and float64 squared distances with
     # bounded slack (<= 16 B per pair); the CSR copy adds 16 B per pair, so a
-    # dense result and its CSR stay within 32 B per pair. Two-pass mode writes
-    # the CSR directly.
+    # dense result and its CSR stay within 32 B per pair.
     import tracemalloc
 
     X = rng.random((60_000, 3), dtype=np.float32)
@@ -301,13 +281,7 @@ def test_dense_tree_results_stay_within_the_memory_budget(rng):
     rows = len(X)
     assert result.memory_bytes() <= 16 * pairs + 24 * rows + (1 << 20)
     tracemalloc.start()
-    csr = result.to_csr()
+    result.to_csr()
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert peak <= 16 * pairs + 8 * (rows + 1) + (1 << 20)
-    tracemalloc.start()
-    two = rc.tree_query_csr(tree, X, X, thr, exclude_self=True)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert peak <= 16 * pairs + 24 * (rows + 1) + (1 << 20)
-    assert_same_csr(two, csr)

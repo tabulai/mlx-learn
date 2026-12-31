@@ -100,7 +100,7 @@ def main():
                 return result
             return measured
 
-        for label in ("assign", "batch_stats", "ema_update", "revive"):
+        for label in ("assign", "batch_totals", "ema_totals", "revive"):
             originals[label] = getattr(module, label)
             setattr(module, label, wrap(label, originals[label]))
         gc.collect()

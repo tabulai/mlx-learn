@@ -392,8 +392,9 @@ def test_probability_true_names_the_alternative():
 
 def test_callable_kernel_raises():
     X, y = _data(n_samples=300)
-    with pytest.raises(UnsupportedParameterError):
-        SVC(kernel=lambda a, b: a @ b.T).fit(X, y)
+    for samples, labels in ((X, y), ([[1, 2], [3], [4, 5, 6]], [0, 1, 1])):
+        with pytest.raises(UnsupportedParameterError):
+            SVC(kernel=lambda a, b: a @ b.T).fit(samples, labels)
 
 
 def test_sparse_input_raises_type_error():

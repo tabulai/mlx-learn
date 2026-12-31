@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import pickle
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 from sklearn.neighbors import KNeighborsClassifier as SkClassifier
 from sklearn.neighbors import KNeighborsRegressor as SkRegressor
 
+from mlxlearn import config_context
 from mlxlearn._common.config import tuning_context
 from mlxlearn.exceptions import BackendExecutionError, UnsupportedInputError
 from mlxlearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
@@ -26,7 +28,7 @@ def _data():
 @pytest.mark.parametrize("backend", ["cpu", "mlx"])
 @pytest.mark.parametrize("layout", ["c", "fortran", "strided", "readonly"])
 def test_wide_float_fit_transfers_private_cast_and_keeps_input_isolation(monkeypatch, backend, layout):
-    from mlxlearn.neighbors import _base
+    from mlxlearn._common import preparation
 
     source = np.arange(200, dtype=np.float64).reshape(25, 8).copy()
     if layout == "fortran":
@@ -36,19 +38,23 @@ def test_wide_float_fit_transfers_private_cast_and_keeps_input_isolation(monkeyp
         X.setflags(write=False)
     expected = np.array(X, dtype=np.float32, copy=True)
     converted = []
-    original_cast = _base.cast_float32_checked
+    original_cast = preparation.cast_float32_checked
 
     def observe_cast(values):
         result = original_cast(values)
         converted.append(result[0])
         return result
 
-    monkeypatch.setattr(_base, "cast_float32_checked", observe_cast)
+    monkeypatch.setattr(preparation, "cast_float32_checked", observe_cast)
     with tuning_context(force_backend=backend):
         model = NearestNeighbors(n_neighbors=1).fit(X)
-    # The newly allocated cast is the owned host training buffer, rather than
-    # an additional full-size allocation. It never aliases the user's source.
-    assert len(converted) == 1 and model._fit_X is converted[0]
+    # The newly allocated cast becomes the private training matrix without an
+    # additional full-size allocation. A GPU fit copies it into its own buffer
+    # and lets go of it. Neither aliases the user's source.
+    assert len(converted) == 1
+    assert (model._index_.training_data is converted[0]) == (backend == "cpu")
+    assert (model._index_._cpu_X is None) == (backend == "mlx")
+    assert not np.shares_memory(np.asarray(model._index_.training_data), source)
     assert not np.shares_memory(model._fit_X, source)
     source.fill(-1)
     np.testing.assert_array_equal(model._fit_X, expected)
@@ -102,10 +108,12 @@ def test_lazy_gpu_host_mirror_supports_radius_pickle_and_refit():
         model = NearestNeighbors(n_neighbors=3, radius=2.0).fit(X)
     assert model._index_._host_X is None
     restored = pickle.loads(pickle.dumps(model))
-    # The established host-only pickle fields remain present, and device state
-    # is rebuilt from them rather than serialized as an MLX buffer.
-    assert "_fit_X" in restored.__dict__
+    # The index stores the training matrix. Device state is rebuilt from it
+    # rather than serialized as an MLX buffer.
+    assert "_fit_X" not in model.__getstate__()
+    np.testing.assert_array_equal(restored._fit_X, X)
     assert restored._index_._device_index is None
+    assert not np.shares_memory(restored._fit_X, restored._index_.training_data)
     expected = SkNeighbors(n_neighbors=3, radius=2.0, algorithm="brute").fit(X)
     distances, indices = restored.radius_neighbors(Q, sort_results=True)
     ref_distances, ref_indices = expected.radius_neighbors(Q, sort_results=True)
@@ -125,11 +133,30 @@ def test_lazy_gpu_host_mirror_supports_radius_pickle_and_refit():
     np.testing.assert_array_equal(restored._fit_X, X + 10)
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mlx"])
+@pytest.mark.parametrize("device", ["auto", "gpu", "cpu"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pickles_hold_the_training_matrix_once(device, dtype):
+    X = np.random.default_rng(0).normal(size=(3000, 40)).astype(dtype)
+    original, Q = X.astype(np.float32), X[:20] + 1e-3
+    with config_context(device=device):
+        model = NearestNeighbors(n_neighbors=3).fit(X)
+    expected = model.kneighbors(Q)
+    payload = pickle.dumps(model)
+    assert len(payload) < 1.1 * original.nbytes
+    assert model._index_._host_X is None  # no extra copy stays on the live model
+    copies = [pickle.loads(payload), copy.copy(model), copy.deepcopy(model)]
+    for other in copies:
+        np.testing.assert_array_equal(other._fit_X, original)
+        other._fit_X.fill(7)  # a mirror never reaches any search
+    for other in [*copies, model, pickle.loads(pickle.dumps(copies[0]))]:
+        for actual, wanted in zip(other.kneighbors(Q), expected, strict=True):
+            np.testing.assert_array_equal(actual, wanted)
+
+
 @pytest.mark.parametrize("weights", ["uniform", "distance"])
-def test_classifier_search_and_voting_stay_on_device(monkeypatch, backend, weights):
+def test_classifier_search_and_voting_stay_on_device(monkeypatch, weights):
     X, y, Q = _data()
-    with tuning_context(force_backend=backend):
+    with tuning_context(force_backend="mlx"):
         model = KNeighborsClassifier(n_neighbors=7, weights=weights).fit(X, y)
     reference = SkClassifier(n_neighbors=7, weights=weights, algorithm="brute").fit(X, y)
     original_query = type(model._index_).query_device
@@ -153,6 +180,28 @@ def test_classifier_search_and_voting_stay_on_device(monkeypatch, backend, weigh
     assert queries == [weights == "distance", weights == "distance"]
 
 
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+def test_cpu_fits_use_the_host_index_alone(monkeypatch, weights):
+    X, y, Q = _data()
+    with config_context(device="cpu"):
+        model = KNeighborsClassifier(n_neighbors=7, weights=weights).fit(X, y)
+        regressor = KNeighborsRegressor(n_neighbors=7, weights=weights).fit(X, X[:, 0])
+    reference = SkClassifier(n_neighbors=7, weights=weights, algorithm="brute").fit(X, y)
+
+    def reject(*args, **kwargs):
+        raise AssertionError("a CPU fit reached the MLX index")
+
+    monkeypatch.setattr(type(model._index_), "_ensure_device", reject)
+    np.testing.assert_array_equal(model.predict(Q), reference.predict(Q))
+    np.testing.assert_allclose(model.predict_proba(Q), reference.predict_proba(Q), atol=1e-6)
+    np.testing.assert_array_equal(
+        model.kneighbors(Q, return_distance=False), regressor.kneighbors(Q, return_distance=False)
+    )
+    assert np.isfinite(regressor.predict(Q)).all()
+    assert model._index_._device_index is None and model._y_device_ is None
+    assert model.last_query_backend_ == "cpu"
+
+
 @pytest.mark.parametrize("backend", ["cpu", "mlx"])
 def test_self_query_reuses_owned_device_training_data(monkeypatch, backend):
     X, _, _ = _data()
@@ -161,7 +210,7 @@ def test_self_query_reuses_owned_device_training_data(monkeypatch, backend):
     original = type(model._index_).query
 
     def observe(index, Q, *args, **kwargs):
-        assert Q is index.device_index.X
+        assert Q is index.training_data
         assert kwargs["exclude_self"]
         return original(index, Q, *args, **kwargs)
 
@@ -212,9 +261,10 @@ def test_classifier_target_cache_rebuilds_after_pickle_and_refit(backend):
     np.testing.assert_array_equal(restored.predict_proba(Q), expected)
     y2 = np.full(len(y), "new label")
     old_targets = restored._y_device_
+    assert (old_targets is None) == (backend == "cpu")
     with tuning_context(force_backend=backend):
         restored.fit(X, y2)
-    assert restored._y_device_ is not old_targets
+    assert restored._y_device_ is not old_targets or backend == "cpu"
     y2[:] = "mutated"
     np.testing.assert_array_equal(restored.predict(Q), np.full(len(Q), "new label"))
 
@@ -304,13 +354,36 @@ def test_classifier_rejects_invalid_weights_changed_after_fit():
 
 
 @pytest.mark.parametrize("backend", ["cpu", "mlx"])
-def test_classifier_rejects_all_zero_distance_weights(backend):
-    # Values fit float32, but every squared separation overflows to infinity.
+def test_squared_distances_that_overflow_float32(backend):
+    # The coordinates fit float32, their squared separations do not.
     X = np.array([[1e30], [2e30]], np.float32)
+    Q = np.zeros((1, 1), np.float32)
     with tuning_context(force_backend=backend):
         model = KNeighborsClassifier(n_neighbors=2, weights="distance").fit(X, [0, 1])
-    Q = np.zeros((1, 1), np.float32)
-    with pytest.raises(ValueError, match="zero weights"):
-        model.predict(Q)
-    with pytest.raises(ValueError, match="zero weights"):
-        model.predict_proba(Q)
+        assert model.predict(Q) == 0
+        np.testing.assert_allclose(model.predict_proba(Q), [[2 / 3, 1 / 3]], rtol=1e-6)
+        np.testing.assert_allclose(model.kneighbors(Q)[0], [[1e30, 2e30]], rtol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["cpu", "mlx"])
+@pytest.mark.parametrize("classes", [3, 40])
+@pytest.mark.parametrize("scale", [1e-30, 1e-22, 1e-19, 1e-18, 1e-17, 1e-12, 1e17, 1e18, 1e19, 1e30])
+def test_distances_and_weights_at_extreme_scales(backend, classes, scale):
+    """Metal reports squared distances in float32, which end near 1e-38 and 3e38."""
+    rng = np.random.default_rng(3)
+    X, Q = ((rng.normal(size=(size, 4)) * scale).astype(np.float32) for size in (900, 70))
+    Q[:5] = X[:5]  # zero distances
+    X[5], X[6:8] = X[0], 0.0
+    y = np.arange(900) % classes
+    with tuning_context(force_backend=backend):
+        model = KNeighborsClassifier(5, weights="distance").fit(X, y)
+        regressor = KNeighborsRegressor(5, weights="distance").fit(X, y)
+    wide = X.astype(np.float64), Q.astype(np.float64)
+    reference = SkClassifier(5, weights="distance", algorithm="kd_tree").fit(wide[0], y)
+    expected = reference.kneighbors(wide[1])[0]
+    np.testing.assert_allclose(model.kneighbors(Q)[0], expected, rtol=1e-6)
+    np.testing.assert_allclose(model.predict_proba(Q), reference.predict_proba(wide[1]), atol=1e-6)
+    np.testing.assert_array_equal(model.predict(Q), reference.predict(wide[1]))
+    values = SkRegressor(5, weights="distance", algorithm="kd_tree").fit(wide[0], y).predict(wide[1])
+    np.testing.assert_allclose(regressor.predict(Q), values, rtol=1e-5)
+    assert model.last_query_backend_ == backend

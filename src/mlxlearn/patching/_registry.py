@@ -51,13 +51,15 @@ class EstimatorSpec:
         return self.attribute
 
 
-def _spec(sklearn_module: str, attribute: str, mlxlearn_module: str, mlxlearn_class: str):
+def _spec(sklearn_module: str, attribute: str, mlxlearn_module: str, mlxlearn_class: str,
+          since: str = "0.1.0"):
     return EstimatorSpec(
         name=f"{sklearn_module}.{attribute}",
         sklearn_module=sklearn_module,
         attribute=attribute,
         mlxlearn_module=mlxlearn_module,
         mlxlearn_class=mlxlearn_class,
+        since=since,
     )
 
 
@@ -75,19 +77,21 @@ ESTIMATOR_REGISTRY: tuple[EstimatorSpec, ...] = (
         "RadiusNeighborsClassifier",
         "mlxlearn.patching._estimators",
         "RadiusNeighborsClassifier",
+        since="0.1.7",
     ),
     _spec(
         "sklearn.neighbors",
         "RadiusNeighborsRegressor",
         "mlxlearn.patching._estimators",
         "RadiusNeighborsRegressor",
+        since="0.1.7",
     ),
-    _spec("sklearn.linear_model", "ElasticNet", "mlxlearn.patching._linear", "ElasticNet"),
-    _spec("sklearn.linear_model", "Lasso", "mlxlearn.patching._linear", "Lasso"),
-    _spec("sklearn.linear_model", "LinearRegression", "mlxlearn.patching._linear", "LinearRegression"),
+    _spec("sklearn.linear_model", "ElasticNet", "mlxlearn.patching._linear", "ElasticNet", since="0.1.9"),
+    _spec("sklearn.linear_model", "Lasso", "mlxlearn.patching._linear", "Lasso", since="0.1.9"),
+    _spec("sklearn.linear_model", "LinearRegression", "mlxlearn.patching._linear", "LinearRegression", since="0.1.7"),
     _spec("sklearn.linear_model", "LogisticRegression", "mlxlearn.patching._estimators", "LogisticRegression"),
-    _spec("sklearn.linear_model", "Ridge", "mlxlearn.patching._linear", "Ridge"),
-    _spec("sklearn.decomposition", "PCA", "mlxlearn.patching._estimators", "PCA"),
+    _spec("sklearn.linear_model", "Ridge", "mlxlearn.patching._linear", "Ridge", since="0.1.9"),
+    _spec("sklearn.decomposition", "PCA", "mlxlearn.patching._estimators", "PCA", since="0.1.2"),
     _spec("sklearn.svm", "SVC", "mlxlearn.patching._estimators", "SVC"),
 )
 

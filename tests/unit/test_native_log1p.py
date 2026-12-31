@@ -11,7 +11,7 @@ from mlxlearn._solvers import native_command, native_logistic
 def test_host_and_numpy_free_source_share_stable_log1p():
     from mlxlearn_device._native import source_for
 
-    args = (257, 1024, 1025, 10, 8, 3, 4, 16, 1, False)
+    args = (1024, 1025, 10, 8, 4, 16, 1, False)
     host = native_command._source(*args)
     assert host == source_for(*args)
     assert "inline float log1p_stable(float x)" in host

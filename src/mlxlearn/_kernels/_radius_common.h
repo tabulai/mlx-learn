@@ -41,6 +41,7 @@
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -56,7 +57,6 @@ constexpr int NEED_DISTANCE = 1;
 constexpr int SORT = 2;
 constexpr int INTEGER_EXACT = 4;
 constexpr int COUNT_ONLY = 8;
-constexpr int TWO_PASS = 16;
 // Test hook: the last task of the call throws, to exercise error propagation.
 constexpr int FAIL_TEST = 1 << 20;
 // Disable the float32 pre-screen and box tests (tests and A/B runs; same output).
@@ -64,8 +64,9 @@ constexpr int NO_SCREEN = 1 << 21;
 // A/B switches for the tree: float64 box tests / unscreened leaves (same output).
 constexpr int BOX64_TEST = 1 << 22;
 constexpr int LEAF_PLAIN_TEST = 1 << 23;
-constexpr int KNOWN_MODES = NEED_DISTANCE | SORT | INTEGER_EXACT | COUNT_ONLY | TWO_PASS |
-                            FAIL_TEST | NO_SCREEN | BOX64_TEST | LEAF_PLAIN_TEST;
+constexpr int UNORDERED = 1 << 24;
+constexpr int KNOWN_MODES = NEED_DISTANCE | SORT | INTEGER_EXACT | COUNT_ONLY |
+                            FAIL_TEST | NO_SCREEN | BOX64_TEST | LEAF_PLAIN_TEST | UNORDERED;
 
 // Thrown for invalid inputs detected inside parallel work; becomes ValueError.
 struct InputError : std::runtime_error {
@@ -186,11 +187,6 @@ inline bool get_index_buffer(PyObject* object, Buffer& buffer, bool writable, co
     }
     buffer.type = type;
     return true;
-}
-
-inline std::int64_t index_at(const Buffer& buffer, Py_ssize_t i) {
-    return buffer.type == DType::i64 ? buffer.data<const std::int64_t>()[i]
-                                     : std::int64_t(buffer.data<const std::int32_t>()[i]);
 }
 
 inline bool overlaps(const Buffer& a, const Buffer& b) {
@@ -448,17 +444,37 @@ inline void parallel_worker(void* context, std::size_t) {
     }
 }
 
-// Below this estimated work a call runs on the calling thread.
+// A section with less work than SERIAL_NS stays serial. Any other gets four threads, more once each has 30 us of work,
+// and more than eight once each has LONG_WORKER_NS: a short section on many threads costs more than its own time,
+// because those that then find the queue contended go to sleep and are missing in the next section. Measured on M4 Max
+// with fits and predictions of trees and forests; the results do not depend on these values.
 constexpr double SERIAL_NS = 50e3;
+constexpr double LONG_WORKER_NS = 125e3;
 
-// Run fn(task) for task in [0, n_tasks). Tasks must write disjoint data. The
-// first exception thrown by any task is rethrown after every worker stopped.
+inline double wanted_workers(double estimated_ns) noexcept {
+    return std::clamp(1. + estimated_ns / 30e3, 4., std::max(8., estimated_ns / LONG_WORKER_NS));
+}
+
+// A child forked from a process that used libdispatch crashes on its first
+// parallel call. libdispatch reports that state; such a child stays serial.
+inline bool dispatch_unusable() noexcept {
+#if defined(__APPLE__)
+    using Query = bool (*)();
+    static const auto query =
+        reinterpret_cast<Query>(dlsym(RTLD_DEFAULT, "_dispatch_is_fork_of_multithreaded_parent"));
+    return query && query();
+#else
+    return false;
+#endif
+}
+
+// Run fn(task) for task in [0, n_tasks) on `workers` threads, the calling one
+// included. Tasks must write disjoint data. The first exception thrown by any
+// task is rethrown after every worker stopped.
 template <class F>
-void parallel_for(std::size_t n_tasks, int threads, double estimated_ns, F&& fn) {
-    if (n_tasks == 0) return;
-    const std::size_t workers =
-        std::min<std::size_t>(std::size_t(threads < 1 ? 1 : threads), n_tasks);
-    if (workers <= 1 || estimated_ns < SERIAL_NS) {
+void run_tasks(std::size_t n_tasks, std::size_t workers, F&& fn) {
+    workers = std::min(workers, n_tasks);
+    if (workers <= 1 || dispatch_unusable()) {
         FpcrScope fpcr;
         for (std::size_t task = 0; task < n_tasks; ++task) fn(task);
         return;
@@ -481,11 +497,30 @@ void parallel_for(std::size_t n_tasks, int threads, double estimated_ns, F&& fn)
     if (state.error) std::rethrow_exception(state.error);
 }
 
+// The same on up to `threads` threads, as many as the estimated time of the whole section is worth.
+template <class F>
+void parallel_for(std::size_t n_tasks, int threads, double estimated_ns, F&& fn) {
+    if (n_tasks == 0) return;
+    std::size_t workers = 1;
+    if (estimated_ns >= SERIAL_NS && threads > 1) {
+        workers = std::min(std::size_t(std::min(wanted_workers(estimated_ns), double(threads))), n_tasks);
+        // With less than two tasks per thread some threads would take a second one while the others wait.
+        if (n_tasks < 2 * workers) workers = std::min(n_tasks, std::size_t(threads));
+    }
+    run_tasks(n_tasks, workers, std::forward<F>(fn));
+}
+
 inline int clamp_threads(Py_ssize_t threads) {
     if (threads < 1) return 1;
     if (threads > 1024) return 1024;
     return int(threads);
 }
+
+// Asking for the number of cores takes .2 us, so every module does it once, when it is loaded.
+inline const int hardware_threads = int(std::max(1u, std::thread::hardware_concurrency()));
+
+// Threads for a request in which 0 stands for all cores.
+inline int thread_limit(int requested) noexcept { return requested > 0 ? clamp_threads(requested) : hardware_threads; }
 
 // ---------------------------------------------------------------------------
 // uninitialized storage
@@ -529,8 +564,7 @@ struct TaskOut {
 };
 
 // Rows live in per-task buffers: row r is tasks[row_task[r]] at
-// [row_off[r], row_off[r] + row_cnt[r]). Results own all their data; the
-// keep_alive references are released in the capsule destructor.
+// [row_off[r], row_off[r] + row_cnt[r]). Results own all their data.
 struct Result {
     Py_ssize_t n_query = 0;
     Py_ssize_t n_train = 0;
@@ -541,7 +575,6 @@ struct Result {
     RawVector<std::int32_t> row_task;  // every row is written by exactly one task
     RawVector<std::int64_t> row_off;
     RawVector<std::int64_t> row_cnt;
-    std::vector<PyObject*> keep_alive;
 };
 
 constexpr const char* RESULT_CAPSULE = "mlxlearn._radius_cpu_native.Result";
@@ -553,16 +586,12 @@ inline void result_destructor(PyObject* capsule) {
         PyErr_Clear();
         return;
     }
-    for (PyObject* object : result->keep_alive) Py_XDECREF(object);
     delete result;
 }
 
 inline PyObject* wrap_result(std::unique_ptr<Result> result) {
     PyObject* capsule = PyCapsule_New(result.get(), RESULT_CAPSULE, result_destructor);
-    if (!capsule) {
-        for (PyObject* object : result->keep_alive) Py_XDECREF(object);
-        return nullptr;
-    }
+    if (!capsule) return nullptr;
     result.release();
     return capsule;
 }
@@ -593,7 +622,7 @@ inline PyObject* raise_exception(const std::exception_ptr& error) {
 // with distance = sqrt(min(d2, R2)) as returned to the caller.
 struct SortScratch {
     std::vector<double> query;  // per-task float64 copy of the current query
-    std::vector<std::uint64_t> keys;
+    std::vector<std::uint64_t> keys, swap;
     std::vector<double> values;
     std::vector<std::uint32_t> word_offsets;
     struct Item {
@@ -629,91 +658,151 @@ inline void sort_integer_row(std::int32_t* cols, double* d2, std::size_t count,
     }
 }
 
-inline void sort_row(std::int32_t* cols, double* d2, std::size_t count, bool by_distance,
-                     double R2, SortScratch& scratch, std::size_t unique_columns = 0) {
-    if (count <= 1) return;
-    if (!by_distance) {
-        bool ascending = true;
-        for (std::size_t i = 1; i < count && ascending; ++i) ascending = cols[i - 1] < cols[i];
-        if (ascending) return;
-        // Dense tree rows contain unique training indices. Enumerate their
-        // set bits in index order; a word prefix and a popcount give the
-        // sorted position of each payload without comparing or moving pairs.
-        const std::size_t word_count = (unique_columns + 63) / 64;
-        if (word_count && count >= 128 && word_count <= count) {
-            auto& words = scratch.keys;
-            words.assign(word_count, 0);
-            for (std::size_t i = 0; i < count; ++i)
-                words[cols[i] >> 6] |= std::uint64_t(1) << (cols[i] & 63);
-            if (d2) {
-                auto& offsets = scratch.word_offsets;
-                offsets.resize(word_count);
-                std::uint32_t offset = 0;
-                for (std::size_t w = 0; w < word_count; ++w) {
-                    offsets[w] = offset;
-                    offset += __builtin_popcountll(words[w]);
-                }
-                auto& values = scratch.values;
-                values.resize(count);
-                for (std::size_t i = 0; i < count; ++i) {
-                    const std::size_t w = std::size_t(cols[i]) >> 6;
-                    const auto bit = std::uint64_t(1) << (cols[i] & 63);
-                    values[offsets[w] + __builtin_popcountll(words[w] & (bit - 1))] = d2[i];
-                }
-                std::memcpy(d2, values.data(), count * sizeof(double));
-            }
-            std::size_t i = 0;
-            for (std::size_t w = 0; w < word_count; ++w)
-                for (auto mask = words[w]; mask; mask &= mask - 1)
-                    cols[i++] = std::int32_t(w * 64 + __builtin_ctzll(mask));
-            return;
+// Stable byte-wise radix sort of `keys` by their upper 32 bits, whose values
+// fit in 8 * passes bits.
+inline void radix_sort(std::vector<std::uint64_t>& keys, std::vector<std::uint64_t>& swap, int passes) {
+    swap.resize(keys.size());
+    std::uint32_t histogram[4][256];
+    std::memset(histogram, 0, sizeof(histogram[0]) * std::size_t(passes));
+    for (const std::uint64_t key : keys)
+        for (int pass = 0; pass < passes; ++pass) ++histogram[pass][(key >> (32 + 8 * pass)) & 255];
+    for (int pass = 0; pass < passes; ++pass) {
+        std::uint32_t start = 0;
+        for (std::uint32_t& entry : histogram[pass]) {
+            const std::uint32_t size = entry;
+            entry = start;
+            start += size;
         }
-        if (!d2) {
-            std::sort(cols, cols + count);
-            return;
-        }
-        if (count <= 24) {
-            for (std::size_t i = 1; i < count; ++i) {
-                const std::int32_t col = cols[i];
-                const double value = d2[i];
-                std::size_t j = i;
-                while (j && cols[j - 1] > col) {
-                    cols[j] = cols[j - 1];
-                    d2[j] = d2[j - 1];
-                    --j;
-                }
-                cols[j] = col;
-                d2[j] = value;
-            }
-            return;
-        }
-        auto& keys = scratch.keys;
-        auto& values = scratch.values;
-        keys.resize(count);
-        values.resize(count);
+        const int shift = 32 + 8 * pass;
+        for (const std::uint64_t key : keys) swap[histogram[pass][(key >> shift) & 255]++] = key;
+        keys.swap(swap);
+    }
+}
+
+inline void sort_row_by_column(std::int32_t* cols, double* d2, std::size_t count,
+                               std::size_t n_train, SortScratch& scratch, bool unique_columns) {
+    bool ascending = true;
+    for (std::size_t i = 1; i < count && ascending; ++i) ascending = cols[i - 1] < cols[i];
+    if (ascending) return;
+    // Radix passes over the bytes that a training index can fill.
+    const int passes = (39 - __builtin_clz(std::uint32_t(n_train - 1) | 1)) / 8;
+    // Dense tree rows contain unique training indices. Enumerate their
+    // set bits in index order; a word prefix and a popcount give the
+    // sorted position of each payload without comparing or moving pairs.
+    // Two radix passes cost less up to about seven indices per word, except
+    // in small training sets, where the histograms cost more than the words.
+    const std::size_t word_count = (n_train + 63) / 64;
+    const bool dense = passes <= 2 ? 7 * word_count <= count + 800 : word_count <= count;
+    if (unique_columns && count >= 128 && dense) {
+        auto& words = scratch.keys;
+        words.assign(word_count, 0);
         for (std::size_t i = 0; i < count; ++i)
-            keys[i] = (std::uint64_t(std::uint32_t(cols[i])) << 32) | std::uint64_t(i);
-        std::sort(keys.begin(), keys.end());
-        for (std::size_t i = 0; i < count; ++i) {
-            values[i] = d2[keys[i] & 0xffffffffU];
-            cols[i] = std::int32_t(keys[i] >> 32);
+            words[cols[i] >> 6] |= std::uint64_t(1) << (cols[i] & 63);
+        if (d2) {
+            auto& offsets = scratch.word_offsets;
+            offsets.resize(word_count);
+            std::uint32_t offset = 0;
+            for (std::size_t w = 0; w < word_count; ++w) {
+                offsets[w] = offset;
+                offset += __builtin_popcountll(words[w]);
+            }
+            auto& values = scratch.values;
+            values.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t w = std::size_t(cols[i]) >> 6;
+                const auto bit = std::uint64_t(1) << (cols[i] & 63);
+                values[offsets[w] + __builtin_popcountll(words[w] & (bit - 1))] = d2[i];
+            }
+            std::memcpy(d2, values.data(), count * sizeof(double));
         }
-        std::memcpy(d2, values.data(), count * sizeof(double));
+        std::size_t i = 0;
+        for (std::size_t w = 0; w < word_count; ++w)
+            for (auto mask = words[w]; mask; mask &= mask - 1)
+                cols[i++] = std::int32_t(w * 64 + __builtin_ctzll(mask));
         return;
     }
+    const bool radix = count >= std::size_t(16) << passes;  // else comparisons are cheaper
+    if (!d2 && !radix) {
+        std::sort(cols, cols + count);
+        return;
+    }
+    if (count <= 24) {
+        for (std::size_t i = 1; i < count; ++i) {
+            const std::int32_t col = cols[i];
+            const double value = d2[i];
+            std::size_t j = i;
+            while (j && cols[j - 1] > col) {
+                cols[j] = cols[j - 1];
+                d2[j] = d2[j - 1];
+                --j;
+            }
+            cols[j] = col;
+            d2[j] = value;
+        }
+        return;
+    }
+    auto& keys = scratch.keys;
+    keys.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+        keys[i] = (std::uint64_t(std::uint32_t(cols[i])) << 32) | std::uint64_t(i);
+    if (radix)
+        radix_sort(keys, scratch.swap, passes);
+    else
+        std::sort(keys.begin(), keys.end());
+    for (std::size_t i = 0; i < count; ++i) cols[i] = std::int32_t(keys[i] >> 32);
+    if (!d2) return;
+    auto& values = scratch.values;
+    values.resize(count);
+    for (std::size_t i = 0; i < count; ++i) values[i] = d2[keys[i] & 0xffffffffU];
+    std::memcpy(d2, values.data(), count * sizeof(double));
+}
+
+inline void sort_row_by_distance(std::int32_t* cols, double* d2, std::size_t count, double R2,
+                                 SortScratch& scratch) {
+    const auto less = [](const SortScratch::Item& a, const SortScratch::Item& b) {
+        return a.distance < b.distance || (a.distance == b.distance && a.col < b.col);
+    };
     auto& items = scratch.items;
     items.resize(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const double distance = std::sqrt(std::min(d2[i], R2));
-        items[i] = {double_bits(distance), cols[i], d2[i]};
+    const auto distance = [&](std::size_t i) { return std::sqrt(std::min(d2[i], R2)); };
+    double top = 0.0;
+    if (count >= 64)
+        for (std::size_t i = 0; i < count; ++i) top = std::max(top, distance(i));
+    if (top > 0.0) {
+        // Bucket by a 16-bit image of the distance. The image never decreases
+        // with the distance and is equal for equal distances, so only runs of
+        // one image are left to order.
+        const double scale = 65535.0 / top;
+        auto& keys = scratch.keys;
+        keys.resize(count);
+        for (std::size_t i = 0; i < count; ++i)
+            keys[i] = (std::uint64_t(std::min(65535.0, distance(i) * scale)) << 32) | std::uint64_t(i);
+        radix_sort(keys, scratch.swap, 2);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t j = keys[i] & 0xffffffffU;
+            items[i] = {double_bits(distance(j)), cols[j], d2[j]};
+        }
+        for (std::size_t i = 0, j; i < count; i = j) {
+            for (j = i + 1; j < count && (keys[j] >> 32) == (keys[i] >> 32); ++j) {}
+            if (j - i > 1) std::sort(items.begin() + i, items.begin() + j, less);
+        }
+    } else {
+        for (std::size_t i = 0; i < count; ++i) items[i] = {double_bits(distance(i)), cols[i], d2[i]};
+        std::sort(items.begin(), items.end(), less);
     }
-    std::sort(items.begin(), items.end(), [](const SortScratch::Item& a, const SortScratch::Item& b) {
-        return a.distance < b.distance || (a.distance == b.distance && a.col < b.col);
-    });
     for (std::size_t i = 0; i < count; ++i) {
         cols[i] = items[i].col;
         d2[i] = items[i].d2;
     }
+}
+
+inline void sort_row(std::int32_t* cols, double* d2, std::size_t count, bool by_distance, double R2,
+                     std::size_t n_train, SortScratch& scratch, bool unique_columns = false) {
+    if (count <= 1) return;
+    if (by_distance)
+        sort_row_by_distance(cols, d2, count, R2, scratch);
+    else
+        sort_row_by_column(cols, d2, count, n_train, scratch, unique_columns);
 }
 
 // Collects one row's members into a task buffer (or only counts them).
@@ -887,6 +976,111 @@ inline void screen_d2_x2(const float* q, const float* x0, const float* x1, Py_ss
     s1 = r1;
 }
 
+#if defined(__aarch64__)
+// Float32 screening values of four consecutive rows against one query. Any
+// summation order satisfies the screen's error bound. D == 0 needs d >= 4. A
+// width that is not a multiple of four ends with an overlapping load whose
+// already counted lanes are cleared.
+template <int D>
+struct ScreenQuad {
+    const float* q;
+    Py_ssize_t d;
+    float32x4_t lead[D >= 1 && D <= 4 ? D : 1];
+    uint32x4_t tail;
+
+    ScreenQuad(const float* query, Py_ssize_t runtime_d) : q(query), d(D > 0 ? D : runtime_d) {
+        if constexpr (D >= 1 && D <= 4) {
+            for (int k = 0; k < D; ++k) lead[k] = vdupq_n_f32(q[k]);
+        } else {
+            static const std::uint32_t words[8] = {0, 0, 0, 0, ~0u, ~0u, ~0u, ~0u};
+            tail = vld1q_u32(words + (d & 3));
+        }
+    }
+
+    static inline float32x4_t add(float32x4_t sum, float32x4_t a, const float* x) {
+        const float32x4_t t = vsubq_f32(a, vld1q_f32(x));
+        return vfmaq_f32(sum, t, t);
+    }
+    inline float32x4_t add_tail(float32x4_t sum, float32x4_t a, const float* x) const {
+        const float32x4_t t = vreinterpretq_f32_u32(
+            vandq_u32(vreinterpretq_u32_f32(vsubq_f32(a, vld1q_f32(x))), tail));
+        return vfmaq_f32(sum, t, t);
+    }
+    // Partial sums of one row; the compiler unrolls the fixed width.
+    inline float32x4_t lanes(const float* x) const {
+        float32x4_t t = vsubq_f32(vld1q_f32(q), vld1q_f32(x));
+        float32x4_t sum = vmulq_f32(t, t);
+        Py_ssize_t k = 4;
+        for (; k + 4 <= D; k += 4) sum = add(sum, vld1q_f32(q + k), x + k);
+        if (k < D) sum = add_tail(sum, vld1q_f32(q + D - 4), x + D - 4);
+        return sum;
+    }
+
+    inline float32x4_t operator()(const float* x) const {
+        if constexpr (D == 1) {
+            const float32x4_t t = vsubq_f32(lead[0], vld1q_f32(x));
+            return vmulq_f32(t, t);
+        } else if constexpr (D == 2) {
+            const float32x4x2_t v = vld2q_f32(x);
+            const float32x4_t t0 = vsubq_f32(lead[0], v.val[0]), t1 = vsubq_f32(lead[1], v.val[1]);
+            return vfmaq_f32(vmulq_f32(t0, t0), t1, t1);
+        } else if constexpr (D == 3) {
+            const float32x4x3_t v = vld3q_f32(x);
+            const float32x4_t t0 = vsubq_f32(lead[0], v.val[0]), t1 = vsubq_f32(lead[1], v.val[1]);
+            const float32x4_t t2 = vsubq_f32(lead[2], v.val[2]);
+            return vfmaq_f32(vfmaq_f32(vmulq_f32(t0, t0), t1, t1), t2, t2);
+        } else if constexpr (D == 4) {
+            const float32x4x4_t v = vld4q_f32(x);
+            const float32x4_t t0 = vsubq_f32(lead[0], v.val[0]), t1 = vsubq_f32(lead[1], v.val[1]);
+            const float32x4_t t2 = vsubq_f32(lead[2], v.val[2]), t3 = vsubq_f32(lead[3], v.val[3]);
+            return vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(t0, t0), t1, t1), t2, t2), t3, t3);
+        } else if constexpr (D > 4) {
+            return vpaddq_f32(vpaddq_f32(lanes(x), lanes(x + D)),
+                              vpaddq_f32(lanes(x + 2 * D), lanes(x + 3 * D)));
+        } else {
+            const float *x0 = x, *x1 = x + d, *x2 = x1 + d, *x3 = x2 + d;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+            Py_ssize_t k = 0;
+            if (d >= 8) {
+                float32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+                for (; k + 8 <= d; k += 8) {
+                    const float32x4_t v = vld1q_f32(q + k), w = vld1q_f32(q + k + 4);
+                    a0 = add(a0, v, x0 + k);
+                    b0 = add(b0, w, x0 + k + 4);
+                    a1 = add(a1, v, x1 + k);
+                    b1 = add(b1, w, x1 + k + 4);
+                    a2 = add(a2, v, x2 + k);
+                    b2 = add(b2, w, x2 + k + 4);
+                    a3 = add(a3, v, x3 + k);
+                    b3 = add(b3, w, x3 + k + 4);
+                }
+                a0 = vaddq_f32(a0, b0);
+                a1 = vaddq_f32(a1, b1);
+                a2 = vaddq_f32(a2, b2);
+                a3 = vaddq_f32(a3, b3);
+            }
+            if (k + 4 <= d) {
+                const float32x4_t v = vld1q_f32(q + k);
+                a0 = add(a0, v, x0 + k);
+                a1 = add(a1, v, x1 + k);
+                a2 = add(a2, v, x2 + k);
+                a3 = add(a3, v, x3 + k);
+                k += 4;
+            }
+            if (k < d) {
+                k = d - 4;
+                const float32x4_t v = vld1q_f32(q + k);
+                a0 = add_tail(a0, v, x0 + k);
+                a1 = add_tail(a1, v, x1 + k);
+                a2 = add_tail(a2, v, x2 + k);
+                a3 = add_tail(a3, v, x3 + k);
+            }
+            return vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+        }
+    }
+};
+#endif
+
 inline float screen_d2(const float* q, const float* x, Py_ssize_t d) {
     float s0, s1;
     screen_d2_x2(q, x, x, d, s0, s1);
@@ -915,70 +1109,53 @@ inline void scan_screened(const double* q, const float* qf, const float* points,
     Py_ssize_t p = begin;
     const float cut = screen.out;
 #if defined(__aarch64__)
-    if constexpr (D >= 1 && D <= 4) {
-        const float32x4_t limit = vdupq_n_f32(cut);
-        float32x4_t qv[4];
-        for (int k = 0; k < D; ++k) qv[k] = vdupq_n_f32(qf[k]);
-        for (; p + 4 <= end; p += 4) {
-            const float* base = points + p * D;
-            float32x4_t s;
-            if constexpr (D == 1) {
-                const float32x4_t t = vsubq_f32(qv[0], vld1q_f32(base));
-                s = vmulq_f32(t, t);
-            } else if constexpr (D == 2) {
-                const float32x4x2_t v = vld2q_f32(base);
-                const float32x4_t t0 = vsubq_f32(qv[0], v.val[0]);
-                const float32x4_t t1 = vsubq_f32(qv[1], v.val[1]);
-                s = vfmaq_f32(vmulq_f32(t0, t0), t1, t1);
-            } else if constexpr (D == 3) {
-                const float32x4x3_t v = vld3q_f32(base);
-                const float32x4_t t0 = vsubq_f32(qv[0], v.val[0]);
-                const float32x4_t t1 = vsubq_f32(qv[1], v.val[1]);
-                const float32x4_t t2 = vsubq_f32(qv[2], v.val[2]);
-                s = vfmaq_f32(vfmaq_f32(vmulq_f32(t0, t0), t1, t1), t2, t2);
-            } else {
-                const float32x4x4_t v = vld4q_f32(base);
-                const float32x4_t t0 = vsubq_f32(qv[0], v.val[0]);
-                const float32x4_t t1 = vsubq_f32(qv[1], v.val[1]);
-                const float32x4_t t2 = vsubq_f32(qv[2], v.val[2]);
-                const float32x4_t t3 = vsubq_f32(qv[3], v.val[3]);
-                s = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(t0, t0), t1, t1), t2, t2), t3, t3);
+    // With wide vectors and a selective radius, the first cache line often
+    // certifies a miss. Probe eight rows before paying for a separate prefix
+    // screen. Only each row's own bound can reject it.
+    if constexpr (D == 0) {
+        constexpr Py_ssize_t prefix = 16;
+        if (!perm && d >= 64 && end - begin >= 128) {
+            int rejected = 0;
+            for (int j = 0; j < 8; ++j) {
+                const auto row = begin + j * ((end - begin) / 8);
+                rejected += screen_d2(qf, points + row * d, prefix) > cut;
             }
-            if (vmaxvq_u32(vcleq_f32(s, limit)) == 0) continue;
-            float lanes[4];
-            vst1q_f32(lanes, s);
-            for (int j = 0; j < 4; ++j)
-                if (lanes[j] <= cut) handle(p + j, lanes[j]);
-        }
-    } else {
-        // With wide vectors and a selective radius, the first cache line
-        // often certifies a miss. Probe eight rows before paying for a
-        // separate prefix screen. Only each row's own bound can reject it.
-        if constexpr (D == 0) {
-            constexpr Py_ssize_t prefix = 16;
-            if (!perm && d >= 64 && end - begin >= 128) {
-                int rejected = 0;
-                for (int j = 0; j < 8; ++j) {
-                    const auto row = begin + j * ((end - begin) / 8);
-                    rejected += screen_d2(qf, points + row * d, prefix) > cut;
-                }
-                if (rejected >= 7) {
-                    for (; p + 2 <= end; p += 2) {
-                        const float* x = points + p * d;
-                        float a, b;
-                        screen_d2_x2(qf, x, x + d, prefix, a, b);
-                        if (a <= cut) handle(p, screen_d2(qf, x, d));
-                        if (b <= cut) handle(p + 1, screen_d2(qf, x + d, d));
-                    }
+            if (rejected >= 7) {
+                for (; p + 2 <= end; p += 2) {
+                    const float* x = points + p * d;
+                    float a, b;
+                    screen_d2_x2(qf, x, x + d, prefix, a, b);
+                    if (a <= cut) handle(p, screen_d2(qf, x, d));
+                    if (b <= cut) handle(p + 1, screen_d2(qf, x + d, d));
                 }
             }
         }
-        for (; p + 2 <= end; p += 2) {
-            float s0, s1;
-            screen_d2_x2(qf, points + p * d, points + (p + 1) * d, d, s0, s1);
-            if (s0 <= cut) handle(p, s0);
-            if (s1 <= cut) handle(p + 1, s1);
+    }
+    // Screen up to 64 rows into a bitmap, then visit its hits: a hit no longer
+    // costs a mispredicted branch inside the distance loop.
+    const ScreenQuad<D> quad(qf, d);
+    const float32x4_t limit = vdupq_n_f32(cut);
+    static const std::uint32_t weights[4] = {1, 2, 4, 8};
+    const uint32x4_t weight = vld1q_u32(weights);
+    float values[64];
+    while (end - p >= 4) {
+        const Py_ssize_t left = end - p;
+        const Py_ssize_t rows = left <= 64 ? left : left < 68 ? 60 : 64;  // leaves 0 or >= 4
+        const float* x = points + p * quad.d;
+        std::uint64_t hits = 0;
+        const auto group = [&](Py_ssize_t j) {
+            const float32x4_t s = quad(x + j * quad.d);
+            vst1q_f32(values + j, s);
+            hits |= std::uint64_t(vaddvq_u32(vandq_u32(vcleq_f32(s, limit), weight))) << j;
+        };
+        Py_ssize_t j = 0;
+        for (; j + 4 <= rows; j += 4) group(j);
+        if (j < rows) group(rows - 4);  // overlaps the previous group; same values and bits
+        for (; hits; hits &= hits - 1) {
+            const int j = __builtin_ctzll(hits);
+            handle(p + j, values[j]);
         }
+        p += rows;
     }
 #endif
     for (; p < end; ++p) {
@@ -1006,7 +1183,7 @@ template <class RowFn>
 std::unique_ptr<Result> run_rows(Py_ssize_t n_query, Py_ssize_t n_train, const Thr& thr,
                                  int mode, const std::vector<std::int64_t>& order,
                                  const std::vector<std::int64_t>& bounds, int threads,
-                                 double estimated_ns, RowFn&& fn, std::size_t unique_columns = 0,
+                                 double estimated_ns, RowFn&& fn, bool unique_columns = false,
                                  bool ordered_integers = false) {
     auto result = std::make_unique<Result>();
     result->n_query = n_query;
@@ -1023,6 +1200,8 @@ std::unique_ptr<Result> run_rows(Py_ssize_t n_query, Py_ssize_t n_train, const T
     result->row_cnt.resize(std::size_t(n_query));
     const bool fail = (mode & FAIL_TEST) != 0;
     Result* raw = result.get();
+    // The estimate leaves out the unknown number of members: a search worth a second thread gets them all.
+    if (estimated_ns >= SERIAL_NS) estimated_ns = std::max(estimated_ns, LONG_WORKER_NS * threads);
     parallel_for(n_tasks, threads, estimated_ns, [&](std::size_t task) {
         if (fail && task + 1 == n_tasks) throw std::runtime_error("injected failure in a native radius task");
         TaskOut& out = raw->tasks[task];
@@ -1038,7 +1217,7 @@ std::unique_ptr<Result> run_rows(Py_ssize_t n_query, Py_ssize_t n_train, const T
             const std::size_t begin = out.cols.size();
             sink.count = 0;
             fn(row, sink, scratch);
-            if (!count_only) {
+            if (!count_only && !(mode & UNORDERED)) {
                 const std::size_t count = out.cols.size() - begin;
                 if (ordered_integers && by_distance && count >= 64 && thr.R2 < 4096
                     && thr.R2 < double(count)) {
@@ -1046,7 +1225,8 @@ std::unique_ptr<Result> run_rows(Py_ssize_t n_query, Py_ssize_t n_train, const T
                                      std::size_t(thr.R2) + 1, scratch);
                 } else if (!ordered_integers || by_distance) {
                     sort_row(out.cols.data() + begin, keep_d2 ? out.d2.data() + begin : nullptr,
-                             count, by_distance, thr.R2, scratch, unique_columns);
+                             count, by_distance, thr.R2, std::size_t(n_train), scratch,
+                             unique_columns);
                 }
             }
             raw->row_task[row] = std::int32_t(task);
@@ -1066,6 +1246,25 @@ std::unique_ptr<Result> run_rows(Py_ssize_t n_query, Py_ssize_t n_train, const T
     return result;
 }
 
+// Run Op<D> for the widths with their own kernel, else the generic Op<0>.
+template <template <int> class Op, class... Args>
+auto dispatch_dimension(Py_ssize_t d, Args&&... args) {
+    switch (d) {
+        case 1: return Op<1>::run(std::forward<Args>(args)...);
+        case 2: return Op<2>::run(std::forward<Args>(args)...);
+        case 3: return Op<3>::run(std::forward<Args>(args)...);
+        case 4: return Op<4>::run(std::forward<Args>(args)...);
+        case 5: return Op<5>::run(std::forward<Args>(args)...);
+        case 6: return Op<6>::run(std::forward<Args>(args)...);
+        case 7: return Op<7>::run(std::forward<Args>(args)...);
+        case 8: return Op<8>::run(std::forward<Args>(args)...);
+        case 10: return Op<10>::run(std::forward<Args>(args)...);
+        case 12: return Op<12>::run(std::forward<Args>(args)...);
+        case 16: return Op<16>::run(std::forward<Args>(args)...);
+        default: return Op<0>::run(std::forward<Args>(args)...);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // entry points implemented in _radius_tree.cpp
 // ---------------------------------------------------------------------------
@@ -1074,7 +1273,6 @@ PyObject* py_build_tree(PyObject*, PyObject* args);
 PyObject* py_tree_info(PyObject*, PyObject* args);
 PyObject* py_tree_export(PyObject*, PyObject* args);
 PyObject* py_tree_query(PyObject*, PyObject* args);
-PyObject* py_tree_fill(PyObject*, PyObject* args);
 PyObject* py_tree_pilot(PyObject*, PyObject* args);
 
 }  // namespace mlx_radius

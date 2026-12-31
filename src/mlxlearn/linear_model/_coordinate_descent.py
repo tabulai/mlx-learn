@@ -10,22 +10,25 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import ElasticNet as _StockElasticNet
 from sklearn.linear_model import Lasso as _StockLasso
 
-from .._common.base import BackendMixin, mlx_guard
+from .._common.base import mlx_guard
 from .._common.config import get_config, get_tuning
-from .._common.validation import require_dense, validate_data
+from .._common.preparation import record_array_features, record_columns
+from .._common.threads import check_process
+from .._common.validation import matrix_shape, plain_values, require_dense, validate_data
 from .._kernels.ridge_host import (
     checked_dense_arrays,
     coordinate_gram_available,
     dense_array_layout,
+    row_major,
 )
-from .._solvers.ols import _check_process
 from ..exceptions import UnsupportedParameterError
-from ._linear import _checked_small_arrays, _safe_shape, _sample_weight_as_stock, _targets_as_stock
+from ._prediction import LinearPredictor
+from ._regression import _checked_small_arrays, _sample_weight_as_stock, _targets_as_stock
 
 __all__ = ["ElasticNet", "Lasso"]
 
 
-class _CoordinateRegression(BackendMixin):
+class _CoordinateRegression(LinearPredictor):
     _mlxlearn_supports_multi_output = True
 
     def _check_capability(self, X, check_input):
@@ -44,19 +47,31 @@ class _CoordinateRegression(BackendMixin):
                     parameter=name, value=value,
                 )
 
+    def _plain_parameters(self):
+        """Whether the settings read before routing are plain Python values in range."""
+        return (type(self.alpha) is float and self.alpha >= 0 and type(self.l1_ratio) in (int, float)
+                and 0 <= self.l1_ratio <= 1 and type(self.tol) is float and self.tol >= 0
+                and type(self.max_iter) is int and self.max_iter > 0
+                and type(self.selection) is str and self.selection == "cyclic"
+                and type(self.precompute) is bool and type(self.copy_X) is bool)
+
     def fit(self, X, y, sample_weight=None, check_input=True):
         """Fit each target with the requested L1 or elastic-net penalty."""
         name = type(self).__name__
-        _check_process(name)
+        check_process(name)
         self._clear_backend()
         self.__dict__.pop("coordinate_method_", None)
-        self._validate_params()
-        shape = _safe_shape(X)
+        # Stock's own fit validates again, so a plain valid configuration that
+        # may still be handed to it is checked only once, by whichever fit runs.
+        checked = not (self._mlxlearn_allow_fallback and self._plain_parameters())
+        if checked:
+            self._validate_params()
+        shape = matrix_shape(X)
         config = get_config()
         tuning = get_tuning()
         small = (shape is None or shape[0]*shape[1] < 131_072 or shape[1] < 16)
-        plain_layout = sample_weight is None and dense_array_layout(X, y)
-        native_first_fit = (plain_layout and y.size == X.shape[0] and X.shape[1] % 8 == 0
+        native_first_fit = (sample_weight is None and dense_array_layout(X, y)
+                            and y.size == X.shape[0] and X.shape[1] % 8 == 0
                             and isinstance(self.precompute, (bool, np.bool_)) and not self.precompute
                             and self.l1_ratio > 0 and self.max_iter is not None and self.max_iter >= 20
                             and self.tol >= 1e-5 and y.flags.c_contiguous and y.flags.aligned
@@ -77,12 +92,23 @@ class _CoordinateRegression(BackendMixin):
             super().fit(X, y, sample_weight=sample_weight, check_input=check_input)
             self._set_backend("sklearn")
             return self
+        if not checked:
+            self._validate_params()
+
+        source, values, y = X, plain_values(X), plain_values(y)
+        # The Gram kernels read rows, on the host or on the GPU. The sweeps take either order.
+        if backend == "mlx" or (
+            shape is not None and shape[0]*shape[1] >= 131_072 and shape[0] >= 8*shape[1]
+            and (shape[1] <= 320 or shape[0] >= 32_768 or getattr(y, "ndim", 1) > 1)
+        ):
+            values = row_major(values)
+        X = values
 
         use_metal = backend == "mlx" or (config.device == "auto" and not tuning.force_backend)
         dense_metal = False
         x_center = None
         first_fit = None
-        if plain_layout:
+        if sample_weight is None and dense_array_layout(X, y, either_order=True):
             n, d = X.shape
             # Accelerate's parallel SYRK is faster in this float32 range
             # than opening Metal. Wider dense fits can use the Metal solver.
@@ -104,12 +130,15 @@ class _CoordinateRegression(BackendMixin):
                     if first_fit is None:
                         dense_metal = prepare_fit()
             if self.fit_intercept and np.isfinite(y).all():
-                from .._solvers.ridge import checked_center
+                from .._solvers._centering import checked_center
 
                 x_center = checked_center(X)
-        plain = x_center is not None or _checked_small_arrays(X, y) or checked_dense_arrays(X, y)
-        X, y = validate_data(self, X, y, dtype=[np.float64, np.float32], y_numeric=True,
-                             multi_output=True, skip_check_array=plain)
+        if x_center is not None or _checked_small_arrays(X, y) or checked_dense_arrays(X, y):
+            record_array_features(self, X)
+        else:
+            X, y = validate_data(self, X, y, dtype=[np.float64, np.float32], y_numeric=True,
+                                 multi_output=True)
+        record_columns(self, source, values)
         target = y if y.dtype == X.dtype else _targets_as_stock(y, X.dtype)
         weights = None
         if sample_weight is not None and not isinstance(sample_weight, numbers.Number):
@@ -152,13 +181,6 @@ class _CoordinateRegression(BackendMixin):
                     ConvergenceWarning, stacklevel=2,
                 )
         return self
-
-    def predict(self, X):
-        """Predict using the fitted coefficients."""
-        _check_process(type(self).__name__)
-        if getattr(self, "_execution_backend_", None) is not None:
-            self._note_inference("predict", shape=_safe_shape(X))
-        return super().predict(X)
 
 
 class ElasticNet(_CoordinateRegression, _StockElasticNet):

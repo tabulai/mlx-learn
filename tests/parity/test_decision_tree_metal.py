@@ -126,7 +126,7 @@ def test_metal_validation_rounding_and_pickle():
     pred = model.predict(q)
     np.testing.assert_array_equal(pred, ["left", "右", "右"])
     restored = pickle.loads(pickle.dumps(model))
-    assert "_metal_plan" not in vars(restored)
+    assert model.tree_._metal_plan is not None and restored.tree_._metal_plan is None
     np.testing.assert_array_equal(restored.predict(q), pred)
     q[-1, 1] = np.nan
     with pytest.raises(ValueError, match="NaN"):
@@ -372,3 +372,16 @@ def test_raw_fork_rejects_inherited_metal_startup():
         assert metal.fit(*args) is not None
     """)
     subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
+def test_labels_follow_the_present_classes():
+    X = np.random.default_rng(3).normal(size=(500, 6)).astype(np.float32)
+    model = fit_on("gpu", X, (X[:, 0] > 0).astype(int) + (X[:, 1] > 0))
+    codes, expected = model.predict(X), model.predict_proba(X)
+    for names in (np.array(["low", "middle", "high"]), np.array([0.5, 1.5, 2.5]), np.arange(3)):
+        model.classes_ = names
+        np.testing.assert_array_equal(model.predict(X), names[codes])
+    assert get_last_backend_event().extra["solver"] == "metal-traversal"
+    model.classes_ = ["low", "middle", "high"]  # no array: only the labels need one
+    np.testing.assert_array_equal(model.predict_proba(X), expected)
+    assert get_last_backend_event().extra["solver"] == "metal-traversal"

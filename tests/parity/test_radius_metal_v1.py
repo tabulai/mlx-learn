@@ -535,8 +535,9 @@ def test_concurrent_threads_give_identical_results():
 
 
 def test_threads_are_serialised_before_mlx_032():
-    # Below MLX 0.32 concurrent GPU evaluation can abort the process; the
-    # module lock serialises whole calls. Run in a subprocess with a watchdog.
+    # Below MLX 0.32 concurrent GPU evaluation can abort the process, so whole
+    # calls take turns (tests/unit/test_device_scope.py). Run in a subprocess
+    # with a watchdog.
     program = textwrap.dedent("""
         import faulthandler, threading
         import numpy as np, mlx.core as mx
@@ -544,8 +545,6 @@ def test_threads_are_serialised_before_mlx_032():
         from mlxlearn._kernels import radius_metal_v1 as metal
         from mlxlearn._kernels.radius_contract import thresholds
         from mlxlearn_device import DeviceNeighborIndex
-        version = tuple(int(p) for p in mx.__version__.split(".")[:2])
-        assert metal._serialize_gpu() == (version < (0, 32))
         rng = np.random.default_rng(13)
         X = rng.normal(size=(6000, 32)).astype(np.float32)
         Q = rng.normal(size=(700, 32)).astype(np.float32)

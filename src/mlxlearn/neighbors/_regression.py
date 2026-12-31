@@ -6,6 +6,7 @@ import numpy as np
 from sklearn.base import BaseEstimator, RegressorMixin
 
 from .._common.validation import check_is_fitted
+from ..exceptions import CapabilityError
 from ._base import MLXNeighborsMixin, compute_weights
 
 __all__ = ["KNeighborsRegressor"]
@@ -72,13 +73,26 @@ class KNeighborsRegressor(MLXNeighborsMixin, RegressorMixin, BaseEstimator):
         -------
         self : KNeighborsRegressor
         """
+        y_in = y
+        column = False
+        if self._mlxlearn_allow_fallback:
+            # Patched twins advertise multi-output targets like scikit-learn's
+            # regressor, which keeps a single-column target two-dimensional.
+            # (Layer 1 is single-output: such a y warns and is raveled.)
+            values = np.asarray(y)
+            column = values.ndim == 2 and values.shape[1] == 1
+            if column:
+                y = values[:, 0]
         if self._fit_neighbors(X, y, target="regression") == "sklearn":
-            return self._fit_sklearn(X, y)
+            return self._fit_sklearn(X, y_in)
 
         # Keep the sklearn target contract, including values outside float32's
         # range and cancellation-sensitive float64 targets. The device search
         # stays shared; only this final small gather/reduction remains on host.
         self._y = np.array(self._y_checked_, dtype=np.float64, copy=True)
+        self._y_2d_ = bool(column)
+        self._y_out_dtype_ = (np.float32 if self._mlxlearn_allow_fallback
+                              and self._y_checked_.dtype == np.float32 else np.float64)
         del self._y_checked_
         return self
 
@@ -100,10 +114,19 @@ class KNeighborsRegressor(MLXNeighborsMixin, RegressorMixin, BaseEstimator):
             self._set_query_backend("sklearn")
             return self._sklearn_delegate().predict(X)
 
+        try:
+            self._check_weights()
+        except CapabilityError as error:
+            twin, X = self._stock_for_query("predict", X, error)
+            return twin.predict(X)
         dist, idx = self._query_indices(X, need_distance=self.weights == "distance")
         neighbors = self._y[idx]
 
         weights = compute_weights(dist, self.weights)
         if weights is None:
-            return np.mean(neighbors, axis=1)
-        return np.sum(neighbors * weights, axis=1) / np.sum(weights, axis=1)
+            if self.__dict__.get("_y_out_dtype_") is np.float32:
+                neighbors = neighbors.astype(np.float32)  # as scikit-learn averages them
+            y_pred = np.mean(neighbors, axis=1)
+        else:
+            y_pred = np.sum(neighbors * weights, axis=1) / np.sum(weights, axis=1)
+        return y_pred.reshape(-1, 1) if self.__dict__.get("_y_2d_", False) else y_pred

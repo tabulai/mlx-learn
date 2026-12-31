@@ -293,7 +293,7 @@ def test_task_exceptions_propagate_as_python_errors(rng):
 
 def test_native_calls_release_the_gil(rng):
     X = rng.normal(size=(60_000, 16)).astype(np.float32)
-    Q = rng.normal(size=(400, 16)).astype(np.float32)
+    Q = rng.normal(size=(1600, 16)).astype(np.float32)
     thr = thresholds(16, 4.0)
     ticks = 0
     done = threading.Event()
@@ -474,3 +474,67 @@ def test_finish_mask_accepts_misaligned_host_buffers():
     np.testing.assert_array_equal(csr.indptr, [0, 4, 8])
     np.testing.assert_array_equal(csr.indices, [0, 1, 2, 3, 31, 32, 33, 34])
     np.testing.assert_array_equal(csr.distances, [0, 1, 2, 3, 3, 2, 1, 0])
+
+
+@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("n", [250, 3000, 20_000, 70_000])  # one to three radix passes
+def test_rows_of_every_size_are_ordered(n, ties, rng):
+    X = (rng.integers(0, 60, (n, 2)) if ties else rng.random((n, 2)) * 60).astype(np.float32)
+    Q = X[rng.integers(0, n, 12)] + np.float32(0 if ties else 0.01)
+    tree = rc.build_tree(X)
+    exact = ((Q[:, None].astype(np.float64) - X[None]) ** 2).sum(-1)
+    sizes = set()
+    for radius in (0.3, 1.2, 2.2, 4.2, 9.2, 17.2, 30.2, 90.2):
+        thr = thresholds(2, radius * radius)
+        by_index = rc.tree_query(tree, X, Q, thr).to_csr(need_distance=True)
+        by_distance = rc.tree_query(tree, X, Q, thr, sort=True).to_csr(need_distance=True)
+        for row, d2 in enumerate(exact):
+            members = np.flatnonzero(d2 <= radius * radius)
+            lo, hi = by_index.indptr[row:row + 2]
+            np.testing.assert_array_equal(by_index.indices[lo:hi], members)
+            np.testing.assert_array_equal(by_index.distances[lo:hi], np.sqrt(d2[members]))
+            members = members[np.lexsort((members, d2[members]))]
+            np.testing.assert_array_equal(by_distance.indices[lo:hi], members)
+            np.testing.assert_array_equal(by_distance.distances[lo:hi], np.sqrt(d2[members]))
+            sizes.add(len(members))
+    assert max(sizes) == n
+
+
+@pytest.mark.parametrize("d", [1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 18, 19, 20, 35, 64, 67])
+def test_scans_of_every_length_find_every_neighbor(d, rng):
+    Q = rng.integers(-3, 4, (4, d)).astype(np.float32)
+    rows = rng.integers(-3, 4, (260, d)).astype(np.float32)
+    for n in (1, 2, 3, 4, 5, 7, 8, 59, 60, 61, 63, 64, 65, 66, 67, 68, 69, 127, 128, 129, 132, 260):
+        X = rows[-n:]
+        d2 = ((Q[:, None] - X[None]) ** 2).sum(-1)
+        for cut in (np.sort(d2, axis=None)[[0, d2.size // 2, -1]] + 0.5):
+            got = rc.brute_query(X, Q, thresholds(d, float(cut))).to_csr(need_distance=True)
+            query, col = np.nonzero(d2 <= cut)
+            np.testing.assert_array_equal(got.row_ids(), query)
+            np.testing.assert_array_equal(got.indices, col)
+            np.testing.assert_array_equal(got.distances, np.sqrt(d2[query, col].astype(np.float64)))
+
+
+def test_unordered_rows_hold_the_same_neighbors(rng):
+    X = rng.random((5000, 3)).astype(np.float32)
+    tree, thr = rc.build_tree(X), thresholds(3, 0.01)
+    options = {"need_distance": False, "exclude_self": True}
+    parts = [rc.tree_query(tree, X, X, thr, ordered=flag, **options) for flag in (True, False)]
+    labels = rng.integers(0, 4, len(X))
+    for a, b in zip(*(part.votes(labels, 4, False) for part in parts), strict=True):
+        np.testing.assert_array_equal(a, b)
+    a, b = (part.to_csr(need_distance=False) for part in parts)
+    np.testing.assert_array_equal(a.indptr, b.indptr)
+    order = np.lexsort((b.indices, b.row_ids()))
+    np.testing.assert_array_equal(a.indices, b.indices[order])
+
+
+def test_row_views_share_the_result_buffer():
+    values = np.arange(10.0)
+    views = rc.row_views(np.array([0, 0, 3, 10]), values)
+    assert views.dtype == object and [len(view) for view in views] == [0, 3, 7]
+    assert all(view.base is values and view.flags.writeable for view in views)
+    np.testing.assert_array_equal(np.concatenate(views), values)
+    for bounds in ([0, 3, 2, 10], [-1, 3, 4, 10], [0, 3, 4, 11]):
+        with pytest.raises(ValueError):
+            rc.row_views(np.array(bounds), values)

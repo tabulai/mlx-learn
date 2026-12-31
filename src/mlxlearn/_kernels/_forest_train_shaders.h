@@ -385,6 +385,15 @@ static inline bool exact_better_3tier(
     return (na < nb) || (tie_prefer_lower_lw && na == nb && lw_a < lw_b);
 }
 
+// Lanes are in ascending left weight. Among the tied lanes, return the one
+// whose rounded float64 score is best, and the lowest lane if that ties too.
+static inline uint best_tied_lane(bool tied, uint lsq, uint lw, uint rsq, uint rw) {
+    const ulong bits = tied ? exact_neg_score_f64_bits(lsq, lw, rsq, rw) : ~0ul;
+    const uint hi = uint(bits >> 32u), hi_min = simd_min(hi);
+    const uint lo = (hi == hi_min) ? uint(bits) : ~0u, lo_min = simd_min(lo);
+    return ctz(uint(simd_vote::vote_t(simd_ballot(tied && hi == hi_min && lo == lo_min))));
+}
+
 static inline uint find_next_bin_mask(threadgroup const uint* ne_mask, uint b) {
     const uint g = b >> 5u, bit = b & 31u;
     const uint m = (bit < 31u) ? (ne_mask[g] & (~0u << (bit + 1u))) : 0u;
@@ -790,6 +799,10 @@ kernel void persistent_handoff(
                                         const bool is_tied = in_t && (rat_cmp_safe(lsq, lw, rsq, total_w - lw,
                                                                                    wlsq, wlw, wrsq, total_w - wlw) == 0);
                                         tie_m = uint(simd_vote::vote_t(simd_ballot(is_tied)));
+                                        if (popcount(tie_m) > 16u) {
+                                            wl = best_tied_lane(is_tied, lsq, lw, rsq, total_w - lw);
+                                            tie_m = 0u;
+                                        }
                                         if (popcount(tie_m) <= 1u) tie_m = 0u;
                                         else if (is_tied) {
                                             const uint idx = popcount(tie_m & ((1u << simd_lane) - 1u));
@@ -1460,7 +1473,9 @@ kernel void persistent_handoff(
                     const uint wlw = simd_shuffle(lw, wl);
                     const bool is_tied = in_t && (simd_lane != wl) &&
                         (rat_cmp_safe(lsq, lw, rsq, total_w - lw, wlsq, wlw, wrsq, total_w - wlw) == 0);
-                    if (is_tied) {
+                    if (popcount(uint(simd_vote::vote_t(simd_ballot(is_tied)))) > 2u) {
+                        wl = best_tied_lane(is_tied || simd_lane == wl, lsq, lw, rsq, total_w - lw);
+                    } else if (is_tied) {
                         const uint idx = atomic_fetch_add_explicit(
                             reinterpret_cast<threadgroup atomic_uint*>(&tie_cnt), 1u, memory_order_relaxed);
                         if (idx < 16u) {

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from mlxlearn_device._mlx_release import compiled, metal_kernel
+
 from .native_geometry import CLUSTER_MAX_FEATURES, NARROW_MAX_FEATURES, speculative_geometry
 
 # Imported only when native_logistic.step first needs the kernel. That module
@@ -33,10 +35,10 @@ from .native_logistic import _REDUCE
 
 __all__ = ["forward_gradient"]
 
-_speculative = mx.fast.metal_kernel(
+_speculative = metal_kernel(
     name="mlxlearn_native_lbfgs_speculative",
     header=_REDUCE,
-    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom"],
+    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom", "N", "B"],
     output_names=["dr", "partial", "gradient_parts"],
     source=r"""
 
@@ -151,10 +153,10 @@ _NARROW_QUAD = r"""
   else x=float4(X[o],j+1<D?X[o+1]:0.0f,j+2<D?X[o+2]:0.0f,0.0f);
 """
 
-_cluster = mx.fast.metal_kernel(
+_cluster = metal_kernel(
     name="mlxlearn_native_lbfgs_cluster",
     header=_REDUCE,
-    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom"],
+    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom", "N", "B"],
     output_names=["dr", "partial", "gradient_parts"],
     source=r"""
 // Rows of at most 32 features: lane 8*r+q holds quad q of row r of its SIMD
@@ -186,10 +188,10 @@ if(r==0){uint j=4*k;sg_g[sg*DPAD+j]=acc.x;sg_g[sg*DPAD+j+1]=acc.y;sg_g[sg*DPAD+j
 """ + _NARROW_EPILOGUE,
 )
 
-_rows = mx.fast.metal_kernel(
+_rows = metal_kernel(
     name="mlxlearn_native_lbfgs_rows",
     header=_REDUCE,
-    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom"],
+    input_names=["X", "direction", "raw", "y", "sw", "stats", "denom", "N", "B"],
     output_names=["dr", "partial", "gradient_parts"],
     source=r"""
 // Rows of 33 to 128 features: every lane holds one quad of each of its SIMD
@@ -222,7 +224,7 @@ for(uint b=0;b<ROWS;b+=RB){
 )
 
 
-@mx.compile
+@compiled
 def forward_gradient(X, direction, raw, y, sw, stats, denom, candidates):
     """Return projections, candidate loss changes, and the first sample gradient.
 
@@ -238,10 +240,8 @@ def forward_gradient(X, direction, raw, y, sw, stats, denom, candidates):
         raise ValueError("direction must hold one entry per feature plus at most an intercept")
     groups, feature_groups, rows, blocks = speculative_geometry(n, d)
     template = [
-        ("N", n),
         ("D", d),
         ("P", p),
-        ("B", blocks),
         ("GROUPS", groups),
         ("ROWS", rows),
         ("CAND", candidates),
@@ -254,7 +254,8 @@ def forward_gradient(X, direction, raw, y, sw, stats, denom, candidates):
         kernel = _speculative
         template.append(("FEATURE_GROUPS", feature_groups))
     dr, partial, gradient_parts = kernel(
-        inputs=[X, direction, raw, y, sw, stats, denom],
+        inputs=[X, direction, raw, y, sw, stats, denom,
+                mx.array(n, dtype=mx.uint32), mx.array(blocks, dtype=mx.uint32)],
         template=template,
         grid=(blocks * groups * 32, 1, 1),
         threadgroup=(groups * 32, 1, 1),

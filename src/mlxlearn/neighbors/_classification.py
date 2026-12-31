@@ -8,6 +8,7 @@ from sklearn.base import BaseEstimator, ClassifierMixin
 from .._common.base import mlx_guard
 from .._common.device import use_device
 from .._common.validation import check_is_fitted
+from ..exceptions import CapabilityError
 from ._base import MLXNeighborsMixin, compute_weights
 
 __all__ = ["KNeighborsClassifier"]
@@ -94,12 +95,9 @@ class KNeighborsClassifier(MLXNeighborsMixin, ClassifierMixin, BaseEstimator):
         if self._fit_neighbors(X, y, target="classification") == "sklearn":
             return self._fit_sklearn(X, y)
 
-        y = self._y_checked_
-        self.classes_, encoded = np.unique(y, return_inverse=True)
-        self._y = encoded.astype(np.intp, copy=False)
-        del self._y_checked_
+        self.classes_, self._y = self.__dict__.pop("_y_checked_")
         self.outputs_2d_ = False
-        if self.execution_policy_ != "auto" or self.execution_backend_ == "mlx":
+        if self.execution_backend_ == "mlx":
             with mlx_guard(type(self).__name__, "fit"):
                 self._ensure_device_targets()
         return self
@@ -117,73 +115,73 @@ class KNeighborsClassifier(MLXNeighborsMixin, ClassifierMixin, BaseEstimator):
         import mlx.core as mx
 
         if getattr(self, "_y_device_", None) is None:
-            backend = "mlx" if self.execution_policy_ == "auto" else self._fitted_backend()
-            with use_device("gpu" if backend == "mlx" else "cpu"):
+            with use_device("gpu"):
                 self._y_device_ = mx.array(self._y, dtype=mx.int32)
                 mx.eval(self._y_device_)
         return self._y_device_
 
-    def _predict_on_device(self, X, *, probabilities):
-        """Search and vote before transferring the public result to NumPy."""
-        if self.weights not in (None, "uniform", "distance"):
-            raise ValueError(
-                "weights not recognized: should be 'uniform' or 'distance', "
-                f"got {self.weights!r}"
-            )
+    def _predict_owned(self, X, *, probabilities):
+        """Search and vote where the policy puts the query, host or GPU."""
         operation = "predict_proba" if probabilities else "predict"
-        backend = self._fitted_backend(operation)
-        prepared = None
-        if self.execution_policy_ == "auto":
-            prepared = self._prepare_neighbor_query(X)
-            Q, k, query_is_train = prepared
-            policy = self._index_._query_policy(Q.shape[0], k, Q)
-            backend = policy[0]
-            if backend == "cpu":
-                with mlx_guard(type(self).__name__, operation):
-                    dist, idx = self._index_.query(
-                        Q, k, return_distance=self.weights == "distance",
-                        exclude_self=query_is_train, _policy=policy,
-                    )
-                    weights = compute_weights(dist, self.weights)
-                    votes = np.zeros((len(idx), len(self.classes_)), dtype=np.float64)
-                    rows = np.arange(len(idx))[:, None]
-                    np.add.at(votes, (rows, self._y[idx]), 1.0 if weights is None else weights)
-                    self._record_neighbor_query(operation, Q.shape)
-                    if probabilities:
-                        return votes / votes.sum(axis=1, keepdims=True)
-                    return self.classes_.take(votes.argmax(axis=1))
-        import mlx.core as mx
+        try:
+            self._check_weights()
+            Q, k, query_is_train = self._prepare_neighbor_query(X)
+        except CapabilityError as error:
+            twin, X = self._stock_for_query(operation, X, error)
+            return twin.predict_proba(X) if probabilities else twin.predict(X)
+        policy = self._index_._query_policy(Q.shape[0], k, Q)
+        with mlx_guard(type(self).__name__, operation):
+            if policy[0] == "mlx":
+                output = self._vote_on_device(Q, k, query_is_train, probabilities)
+            else:
+                output = self._vote(*self._index_.query(
+                    Q, k, return_distance=self.weights == "distance",
+                    exclude_self=query_is_train, _policy=policy,
+                ), probabilities)
+        self._record_neighbor_query(operation, Q.shape)
+        return output if probabilities else self.classes_.take(output)
 
+    def _vote(self, dist, idx, probabilities):
+        """Class probabilities, or the codes of the winners, on the host."""
+        weights = compute_weights(dist, self.weights)
+        n_classes = len(self.classes_)
+        output = np.empty((len(idx), n_classes) if probabilities else len(idx),
+                          np.float64 if probabilities else np.intp)
+        step = max(1, 2**22 // n_classes)
+        for start in range(0, len(idx), step):
+            block = slice(start, start + step)
+            codes = self._y[idx[block]]
+            votes = np.zeros((len(codes), n_classes), dtype=np.float64)
+            np.add.at(votes, (np.arange(len(codes))[:, None], codes),
+                      1.0 if weights is None else weights[block])
+            output[block] = (votes / votes.sum(axis=1, keepdims=True) if probabilities
+                             else votes.argmax(axis=1))
+        return output
+
+    def _vote_on_device(self, Q, k, query_is_train, probabilities):
+        """Search and vote in one GPU graph, without moving the neighbors."""
         from mlxlearn_device._neighbors_votes import class_predictions, class_probabilities
 
-        with mlx_guard(type(self).__name__, operation), use_device(
-            "gpu" if backend == "mlx" else "cpu"
-        ):
-            if prepared is None:
-                dist, idx = self._query_device_indices(
-                    X, need_distance=self.weights == "distance", squared=True
-                )
-            else:
-                dist, idx = self._index_.query_device(
-                    Q, k, return_distance=self.weights == "distance",
-                    exclude_self=query_is_train, _squared=True,
-                )
-                self._record_neighbor_query(operation, Q.shape)
+        weighted = self.weights == "distance"
+        with use_device("gpu"):
+            fresh = []
+            dist, idx = self._index_.query_device(
+                Q, k, return_distance=weighted, exclude_self=query_is_train,
+                _squared=True, _fresh=fresh,
+            )
             aggregate = class_probabilities if probabilities else class_predictions
             result = aggregate(
                 idx, self._ensure_device_targets(), len(self.classes_), distances=dist,
                 squared_distances=True,
             )
-            mx.eval(result)
-            if probabilities:
-                output = np.asarray(result, dtype=np.float64)
-                invalid = not np.isfinite(output).all()
-            else:
-                output = np.asarray(result, dtype=np.intp)
-                invalid = np.any(output < 0)
-            if invalid:
-                raise ValueError("All neighbors of some sample are getting zero weights.")
-            return output if probabilities else self.classes_.take(output)
+            self._index_.device_index.publish(fresh, result, *((dist, idx) if weighted else ()))
+        output = np.array(result, dtype=np.float64 if probabilities else np.intp)
+        if weighted and len(output):
+            idx = np.asarray(idx)
+            rows, squared = self._index_.rows_outside_float32(Q, np.asarray(dist), idx)
+            if len(rows):
+                output[rows] = self._vote(np.sqrt(squared), idx[rows], probabilities)
+        return output
 
     def predict(self, X):
         """Predict class labels.
@@ -203,7 +201,7 @@ class KNeighborsClassifier(MLXNeighborsMixin, ClassifierMixin, BaseEstimator):
             self._set_query_backend("sklearn")
             return self._sklearn_delegate().predict(X)
 
-        return self._predict_on_device(X, probabilities=False)
+        return self._predict_owned(X, probabilities=False)
 
     def predict_proba(self, X):
         """Predict class probabilities.
@@ -223,4 +221,4 @@ class KNeighborsClassifier(MLXNeighborsMixin, ClassifierMixin, BaseEstimator):
             self._set_query_backend("sklearn")
             return self._sklearn_delegate().predict_proba(X)
 
-        return self._predict_on_device(X, probabilities=True)
+        return self._predict_owned(X, probabilities=True)

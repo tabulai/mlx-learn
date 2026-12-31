@@ -5,6 +5,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._mlx_release import compiled, gpu_info
+
 
 def _cpu_order(values, indices, k):
     # argsort is stable: establish the secondary index key before distance.
@@ -65,7 +67,7 @@ _CALIBRATED_GPU_FAMILIES = frozenset({16})
 def _gpu_family():
     """Return the Apple GPU generation, e.g. 16 for ``applegpu_g16s``, or None."""
     try:
-        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        info = gpu_info()
     except Exception:  # pragma: no cover - no Metal device information
         return None
     match = re.match(r"applegpu_g(\d+)", str(info.get("architecture", "")))
@@ -185,7 +187,7 @@ def can_retile_gram(n_query, n_train, features, k, rows, cols):
                for height in {rows, n_query % rows or rows})
 
 
-@mx.compile
+@compiled
 def _gram_lower(query, train, center, train_sq, error_factor, floor):
     centered = query - center
     norms = mx.sum(centered * centered, axis=1)[:, None] + train_sq[None, :]
@@ -195,7 +197,7 @@ def _gram_lower(query, train, center, train_sq, error_factor, floor):
     return mx.where(safe, mx.maximum(gram - error_factor * norms - floor, 0.0), 0.0)
 
 
-@mx.compile
+@compiled
 def _gram_lower_from_products(centered, products, train_sq, error_factor, floor):
     norms = mx.sum(centered * centered, axis=1)[:, None] + train_sq[None, :]
     gram = norms - 2.0 * products
@@ -223,12 +225,16 @@ def gram_lower(query, train, center, train_sq, error_factor, floor, *, exact_pro
     )
 
 
-def gpu_neighbors(index, queries, k, *, rows, cols, exclude_self=False, bounded_workspace=False):
+def gpu_neighbors(index, queries, k, *, rows, cols, exclude_self=False, bounded_workspace=False,
+                  fresh=None):
     """Use Gram values only when an omitted-candidate bound proves safety."""
     from ._binary32 import matmul_may_round_float32
     from ._neighbors_fused import certified_neighbors, precise_select_candidates, select_topk
 
-    index._prepare_gram()
+    # The first query evaluates preparation in the same graph as its search. A
+    # separate eval here needlessly submits and synchronizes GPU work on every
+    # fresh fit. Later queries reuse the arrays the caller publishes.
+    center, centered_train, train_sq = index._gram([] if fresh is None else fresh)
     exact_products = matmul_may_round_float32()
     train = index.X
     n, features = train.shape
@@ -240,6 +246,9 @@ def gpu_neighbors(index, queries, k, *, rows, cols, exclude_self=False, bounded_
     # Unsafe ranges get a zero lower bound and therefore cannot certify.
     error_factor = (2 * features + 16) * 2.0**-23
     floor = features * 1e-30
+    # Array inputs are not inlined in the generated Metal source, so a new
+    # feature count does not compile another screen.
+    limits = mx.array(error_factor, mx.float32), mx.array(floor, mx.float32)
     rows = _gram_block_rows(rows, queries.shape[0])
     out_values, out_indices = [], []
     for start in range(0, queries.shape[0], rows):
@@ -253,8 +262,8 @@ def gpu_neighbors(index, queries, k, *, rows, cols, exclude_self=False, bounded_
             block_cols = min(block_cols, _SORT_WIDTH_LIMIT)
         for offset in range(0, n, block_cols):
             stop = min(offset + block_cols, n)
-            lower = gram_lower(query, index._train[offset:stop], index._center,
-                               index._train_sq[offset:stop], error_factor, floor,
+            lower = gram_lower(query, centered_train[offset:stop], center,
+                               train_sq[offset:stop], *limits,
                                exact_products=exact_products)
             ids = mx.broadcast_to(mx.arange(offset, stop, dtype=mx.int32), lower.shape)
             if exclude_self:

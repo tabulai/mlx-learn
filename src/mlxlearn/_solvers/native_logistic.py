@@ -14,6 +14,8 @@ from dataclasses import replace
 import mlx.core as mx
 import numpy as np
 
+from mlxlearn_device._mlx_release import compiled, metal_kernel
+
 from . import native_command
 from .lbfgs import LBFGSConfig, LBFGSState, ObjectiveGradient
 from .native_geometry import MAX_FUSED_FEATURES
@@ -78,7 +80,7 @@ inline float direction_max(float value, uint t, threadgroup float* shared, uint 
 # evaluations, last accepted loss change, and running objective estimate.
 # The direction stage sets alpha to the initial candidate; acceptance replaces
 # it with the actual accepted step (zero on rejection).
-_direction = mx.fast.metal_kernel(
+_direction = metal_kernel(
     name="mlxlearn_native_lbfgs_direction",
     header=_REDUCE + _DIRECTION_REDUCE,
     input_names=[
@@ -96,6 +98,8 @@ _direction = mx.fast.metal_kernel(
         "min_curvature",
         "alpha_start",
         "center",
+        "P",
+        "D",
     ],
     output_names=["direction", "newhs", "newhy", "newhc", "stats"],
     source=r"""
@@ -104,9 +108,9 @@ _direction = mx.fast.metal_kernel(
 uint t=thread_position_in_threadgroup.x;
 threadgroup float shared[THREADS/32];
 float alphas[M];
-float q[(P+THREADS-1)/THREADS];
+float q[PV];
 float localmax=0.0f, bad=0.0f, gg=0.0f;
-for(uint k=0;k<(P+THREADS-1)/THREADS;++k){
+for(uint k=0;k<PV;++k){
     uint j=t+k*THREADS; float v=j<P?g[j]:0.0f; q[k]=v;
     float original=(P>D && j<D)?fma(center[j],g[D],v):v;
     localmax=max(localmax,abs(original));bad+=(isfinite(v) && isfinite(original))?0.0f:1.0f;
@@ -144,28 +148,28 @@ threadgroup_barrier(mem_flags::mem_device);
 if(active){
     for(uint a=0;a<count;++a){
         uint h=(head+M-1-a)%M;float dot=0;
-        for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+THREADS*k;if(j<P)dot+=newhs[h*P+j]*q[k];}
+        for(uint k=0;k<PV;++k){uint j=t+THREADS*k;if(j<P)dot+=newhs[h*P+j]*q[k];}
         float alpha=direction_sum(dot,t,shared,THREADS)*newhc[2*h];
         alphas[a]=alpha;
-        for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+THREADS*k;if(j<P)q[k]-=alpha*newhy[h*P+j];}
+        for(uint k=0;k<PV;++k){uint j=t+THREADS*k;if(j<P)q[k]-=alpha*newhy[h*P+j];}
     }
     float gamma=count?newhc[2*((head+M-1)%M)+1]:1.0f;
-    for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+THREADS*k;if(j<P)q[k]*=gamma*h0inv[j];}
+    for(uint k=0;k<PV;++k){uint j=t+THREADS*k;if(j<P)q[k]*=gamma*h0inv[j];}
     for(uint a=0;a<count;++a){
         uint h=(head+M-count+a)%M;float dot=0;
-        for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+THREADS*k;if(j<P)dot+=newhy[h*P+j]*q[k];}
+        for(uint k=0;k<PV;++k){uint j=t+THREADS*k;if(j<P)dot+=newhy[h*P+j]*q[k];}
         float beta=direction_sum(dot,t,shared,THREADS)*newhc[2*h];
         float alpha=alphas[count-1-a];
-        for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+THREADS*k;if(j<P)q[k]+=newhs[h*P+j]*(alpha-beta);}
+        for(uint k=0;k<PV;++k){uint j=t+THREADS*k;if(j<P)q[k]+=newhs[h*P+j]*(alpha-beta);}
     }
 }
 float slope=0;
-for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+k*THREADS;if(j<P)slope-=q[k]*g[j];}
+for(uint k=0;k<PV;++k){uint j=t+k*THREADS;if(j<P)slope-=q[k]*g[j];}
 slope=direction_sum(slope,t,shared,THREADS);
 bool reset=active && (!isfinite(slope) || slope>=0);
 if(reset){count=0;head=0;slope=-gg;}
 float penlin=0,penquad=0;
-for(uint k=0;k<(P+THREADS-1)/THREADS;++k){uint j=t+k*THREADS;
+for(uint k=0;k<PV;++k){uint j=t+k*THREADS;
  if(j<P){float d=active?(reset?-g[j]*h0inv[j]:-q[k]):0.0f;direction[j]=d;if(reg[j]>0){penlin+=reg[j]*w[j]*d;penquad+=reg[j]*d*d;}}}
 penlin=direction_sum(penlin,t,shared,THREADS);penquad=direction_sum(penquad,t,shared,THREADS);
 if(t==0){
@@ -176,10 +180,10 @@ if(t==0){
 """,
 )
 
-_accept = mx.fast.metal_kernel(
+_accept = metal_kernel(
     name="mlxlearn_native_lbfgs_accept",
     header=_REDUCE,
-    input_names=["w", "raw", "direction", "dr", "y", "sw", "stats", "diffs", "c1"],
+    input_names=["w", "raw", "direction", "dr", "y", "sw", "stats", "diffs", "c1", "N", "P"],
     output_names=["neww", "newraw", "residual", "newmeta"],
     source=r"""
 uint i=thread_position_in_grid.x;
@@ -199,9 +203,9 @@ if(i<12)newmeta[i]=i==0?stats[0]+float(accepted):(i==1?float(status):(i==4?(acce
 )
 
 
-_backward = mx.fast.metal_kernel(
+_backward = metal_kernel(
     name="mlxlearn_native_lbfgs_backward_bias",
-    input_names=["X", "r", "active"],
+    input_names=["X", "r", "active", "N", "D", "P"],
     output_names=["parts"],
     source=r"""
 // Coalesced feature loads, four row accumulators per feature, then a small
@@ -224,8 +228,7 @@ def bwd(X, r, p, active=None):
         active = mx.array(True)
     return mx.sum(
         _backward(
-            inputs=[X, r, active],
-            template=[("N", n), ("D", d), ("P", p)],
+            inputs=[X, r, active, *(mx.array(v, dtype=mx.uint32) for v in (n, d, p))],
             grid=(((p + 31) // 32) * 128, nb, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(nb, p)],
@@ -235,10 +238,10 @@ def bwd(X, r, p, active=None):
     )
 
 
-_direct_forward = mx.fast.metal_kernel(
+_direct_forward = metal_kernel(
     name="mlxlearn_native_lbfgs_direct_forward",
     header=_REDUCE,
-    input_names=["X", "theta", "y", "sw"],
+    input_names=["X", "theta", "y", "sw", "N", "D", "P"],
     output_names=["loss", "residual"],
     source=r"""
 uint tid=thread_position_in_threadgroup.x,lane=tid%32;
@@ -259,11 +262,12 @@ if(lane==0 && row<N){
 )
 
 
-@mx.compile
-def direct_arrays(theta, X, y, sw, denom, l2, fit_intercept):
+@compiled
+def direct_arrays(theta, X, y, sw, denom, l2, fit_intercept, penalized=True):
     """Evaluate loss and gradient from actual parameters using native kernels.
 
-    ``l2`` is a Python float, making the unpenalized branch static. The caller
+    ``l2`` is a scalar array and ``penalized`` a Python bool, so the unpenalized
+    branch is static while every penalty value shares one compiled graph. The caller
     reduces returned sample losses in blocks and finishes accumulation in host
     float64, exactly as for the generic logistic objective.
     """
@@ -272,15 +276,14 @@ def direct_arrays(theta, X, y, sw, denom, l2, fit_intercept):
     if sw is None:
         sw = mx.ones(n, dtype=X.dtype)
     loss, residual = _direct_forward(
-        inputs=[X, theta, y, sw],
-        template=[("N", n), ("D", d), ("P", p)],
+        inputs=[X, theta, y, sw, *(mx.array(v, dtype=mx.uint32) for v in (n, d, p))],
         grid=(((n + 3) // 4) * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(n,), (n,)],
         output_dtypes=[mx.float32, mx.float32],
     )
     gradient = bwd(X, residual, p) / denom
-    if l2 > 0:
+    if penalized:
         weights = theta[0, :d]
         grad_penalty = l2 * weights
         if fit_intercept:
@@ -309,7 +312,7 @@ def initial(X, y, sw, p, reg, denom):
     return initial_from_parts(parts, reg, denom)
 
 
-@mx.compile
+@compiled
 def initial_from_parts(parts, reg, denom):
     """Normalize initial statistics collected from the actual solver design."""
     out = mx.sum(parts, axis=1) / denom
@@ -321,7 +324,7 @@ def initial_from_parts(parts, reg, denom):
     return out[0], mx.ones_like(out[0]) * scale
 
 
-@mx.compile
+@compiled
 def step(
     X,
     y,
@@ -351,8 +354,9 @@ def step(
     m = hs.shape[0]
     direction_threads = 256 if d >= 2048 else 32
     direction, hs, hy, hc, stats = _direction(
-        inputs=[w, g, oldw, oldg, hs, hy, hc, meta, reg, tol, h0inv, min_curvature, alpha_start, center],
-        template=[("P", p), ("D", d), ("M", m), ("WEIGHTED", int(weighted)),
+        inputs=[w, g, oldw, oldg, hs, hy, hc, meta, reg, tol, h0inv, min_curvature, alpha_start, center,
+                mx.array(p, dtype=mx.uint32), mx.array(d, dtype=mx.uint32)],
+        template=[("PV", (p + direction_threads - 1) // direction_threads), ("M", m), ("WEIGHTED", int(weighted)),
                   ("THREADS", direction_threads)],
         grid=(direction_threads, 1, 1),
         threadgroup=(direction_threads, 1, 1),
@@ -368,8 +372,9 @@ def step(
         X, direction, raw, y, sw, stats, denom, candidates
     )
     neww, newraw, resid, meta = _accept(
-        inputs=[w, raw, direction, dr, y, sw, stats, diffs, c1],
-        template=[("N", n), ("P", p), ("CAND", candidates)],
+        inputs=[w, raw, direction, dr, y, sw, stats, diffs, c1, mx.array(n, dtype=mx.uint32),
+                mx.array(p, dtype=mx.uint32)],
+        template=[("CAND", candidates)],
         grid=(((max(n, p) + 255) // 256) * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(p,), (n,), (n,), (12,)],

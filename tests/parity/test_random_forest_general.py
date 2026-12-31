@@ -21,7 +21,9 @@ from mlxlearn.exceptions import UnsupportedInputError
 SKLEARN = tuple(int(part) for part in sklearn.__version__.split(".")[:2])
 # scikit-learn 1.7 treated a feature whose non-missing values were all equal as
 # constant even when values were missing, and its final partition skipped one
-# sample; 1.8 fixed both. The forest follows the fixed behavior.
+# sample; 1.8 fixed both. The forest follows the fixed behavior. scikit-learn 1.8.0
+# can still take a column with missing values for a complete one when several
+# columns have them, so its trees can differ then; 1.9 does not.
 needs_fixed_missing = pytest.mark.skipif(
     SKLEARN < (1, 8), reason="scikit-learn 1.7 mishandles missing values in trees"
 )
@@ -645,7 +647,7 @@ def test_dense_fits_of_deep_forests_use_preorder_plans_for_oob_and_queries():
     _assert_forest_matches_sklearn(model, ref, dense[::3])
 
 
-def test_moderate_depth_forests_keep_breadth_first_plans():
+def test_moderate_depth_forests_do_not_use_preorder_plans():
     _, X, y, _ = _mixed_data()
     with config_context(device="cpu"):
         model = RandomForestClassifier(n_estimators=5, random_state=0, criterion="entropy").fit(X, y)
@@ -662,7 +664,7 @@ def test_auto_metal_queries_skip_very_deep_forests(monkeypatch):
         model = RandomForestClassifier(n_estimators=6, random_state=1).fit(X, y)
     ref = SkRandomForestClassifier(n_estimators=6, random_state=1).fit(X, y)
     stats = _forest._cpu_native.forest_path_stats([e.tree_._packed for e in model.estimators_], 1)
-    assert stats["preorder"] and stats["path_depth"] >= _forest._METAL_MAX_PATH_DEPTH, stats
+    assert stats["path_depth"] >= _forest._METAL_MAX_PATH_DEPTH, stats
     # Force the Metal crossover with a ready Metal module that must not be used.
     class ReadyMetal:
         @staticmethod
@@ -678,9 +680,38 @@ def test_auto_metal_queries_skip_very_deep_forests(monkeypatch):
     dense = X.toarray()
     np.testing.assert_allclose(model.predict_proba(dense), ref.predict_proba(dense), atol=1e-12)
     assert get_last_backend_event().backend == "cpu"
+    # With enough rows Metal wins again.
+    deepest = max(e.tree_.max_depth for e in model.estimators_)
+    assert model._plan_cache.metal_rows == 8_000 + 32 * deepest
+    model._plan_cache.metal_rows = len(dense)
+    with pytest.raises(AssertionError, match="Metal"):
+        model.predict_proba(dense)
     # A moderately deep forest still goes to Metal.
     _, X, y, _ = _mixed_data()
     with config_context(device="auto"):
         model = RandomForestClassifier(n_estimators=4, random_state=1, criterion="entropy").fit(X, y)
     with pytest.raises(AssertionError, match="Metal"):
         model.predict_proba(X)
+
+
+def test_threads_never_see_a_half_made_routing_decision(monkeypatch):
+    from mlxlearn.ensemble import _forest
+
+    X = np.arange(3000, dtype=np.float32)[:, None]
+    model = RandomForestClassifier(n_estimators=4, random_state=0).fit(X, np.arange(3000) % 2)
+    monkeypatch.setattr(_forest, "_METAL_MAX_PATH_DEPTH", 1)
+    native, meanwhile = _forest._cpu_native, []
+
+    class Native:
+        def __getattr__(self, name):
+            return getattr(native, name)
+
+        def forest_path_stats(self, *args):
+            if not meanwhile:  # another thread asks while this one computes
+                meanwhile.append(None)
+                meanwhile[0] = model._cpu_queries_faster(100)
+            return native.forest_path_stats(*args)
+
+    monkeypatch.setattr(_forest, "_cpu_native", Native())
+    assert model._cpu_queries_faster(100)
+    assert meanwhile == [True]

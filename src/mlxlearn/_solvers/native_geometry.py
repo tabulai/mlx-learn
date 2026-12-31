@@ -10,7 +10,11 @@ for 512 to 4096 features.
 
 from __future__ import annotations
 
-__all__ = ["CLUSTER_MAX_FEATURES", "NARROW_MAX_FEATURES", "speculative_geometry"]
+__all__ = ["CLUSTER_MAX_FEATURES", "LOOP_INTERFACE", "NARROW_MAX_FEATURES", "speculative_geometry"]
+
+#: Version of the buffers and arguments that the generated Metal sources share with
+#: the ``_metal_loop`` extension. A build of other sources counts as no extension.
+LOOP_INTERFACE = 2
 
 MAX_FUSED_FEATURES = 4096
 LARGE_ROW_COUNT = 16384

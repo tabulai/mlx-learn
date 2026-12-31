@@ -89,7 +89,7 @@ def mocked_host_hybrid(monkeypatch):
             used = min(3, kwargs["max_iter"])
             return _newton.NewtonResult(kwargs["initial"], used, 5, refined,
                                         "duality-gap" if refined else "line-search-failure",
-                                        0.4, 0.0, 1e-6 if refined else 1e-2, 0.0, 4, True)
+                                        0.4, 0.0, 1e-6 if refined else 1e-2, 0.0, 4)
 
         monkeypatch.setattr(native_logistic, "minimize_binary", warm)
         monkeypatch.setattr(_newton, "minimize_newton", newton)
@@ -193,7 +193,7 @@ def test_newton_requires_representable_positive_tolerance(monkeypatch, tol, expe
     def newton(original, centered, center, y, sw, denom, l2, **kwargs):
         calls.append(("newton", kwargs["tol"]))
         return _newton.NewtonResult(kwargs["initial"], 3, 5, True, "duality-gap",
-                                    0.4, 0.0, 1e-6, 0.0, 4, True)
+                                    0.4, 0.0, 1e-6, 0.0, 4)
 
     monkeypatch.setattr(native_logistic, "minimize_binary", warm)
     monkeypatch.setattr(_newton, "minimize_newton", newton)

@@ -8,14 +8,14 @@ constructs its search structures on demand.
 from __future__ import annotations
 
 import math
-import os
 import threading
 from dataclasses import replace
 from functools import cached_property
 
 import numpy as np
 
-from .._common.arrays import INDEX_DTYPE, NUMPY_FLOAT
+from .._common.arrays import NUMPY_FLOAT
+from .._common.threads import radius_threads
 from .radius_contract import thresholds
 from .radius_result import RadiusCSR, all_indices, empty_result, sort_rows
 from .radius_router import (
@@ -28,7 +28,7 @@ from .radius_router import (
     plan_radius,
 )
 
-__all__ = ["RadiusSearch", "StockRoute", "native_engine", "resolve_threads"]
+__all__ = ["RadiusSearch", "StockRoute", "native_engine"]
 
 #: Expected result pairs per cKDTree batch; bounds the Python lists it builds.
 _TREE_BATCH_PAIRS = 1 << 23
@@ -38,18 +38,6 @@ _GEMM_SCREEN_WORK = 1 << 26
 
 _UNSET = object()
 _NATIVE = _UNSET
-_FORKED = False
-
-
-def _mark_forked() -> None:
-    # Grand Central Dispatch is not fork-safe; a forked child runs the native
-    # engines on its calling thread only.
-    global _FORKED
-    _FORKED = True
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_mark_forked)
 
 
 def native_engine():
@@ -73,28 +61,6 @@ class StockRoute(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
-
-
-def resolve_threads(n_jobs) -> int:
-    """Worker threads for host engines.
-
-    ``Tuning.radius_threads`` when positive, else ``n_jobs`` with joblib's
-    semantics (``None`` and ``-1`` mean all cores, ``-2`` all but one, ...).
-    A process forked after the engines started uses one thread.
-    """
-    from .._common.config import get_tuning
-
-    if _FORKED:
-        return 1
-    configured = getattr(get_tuning(), "radius_threads", 0)
-    if configured and configured > 0:
-        return int(configured)
-    cores = os.cpu_count() or 1
-    if n_jobs is None or n_jobs == 0:
-        return cores
-    if n_jobs < 0:
-        return max(1, cores + 1 + int(n_jobs))
-    return int(n_jobs)
 
 
 def _aligned(values) -> np.ndarray:
@@ -194,14 +160,17 @@ def _metal_range_ok(queries, stats, self_query):
 
 
 class RadiusSearch:
-    """Lazy radius state over a :class:`NeighborIndex`'s owned float32 rows."""
+    """Lazy radius state over the float32 rows owned by a :class:`NeighborIndex`."""
 
-    def __init__(self, index):
-        self._index = index
-        self._lock = threading.Lock()
+    def __init__(self, training_data):
+        # Hold the rows, not the index that owns this object: a reference cycle
+        # would keep rows and trees alive until the cyclic garbage collector runs.
+        self._training_data = training_data
+        # Re-entrant: on Python 3.14 an interrupt can leave the main thread holding it.
+        self._lock = threading.RLock()
         self._train = None
         self._stats = None
-        self._trees = {}
+        self._tree = None
         self._pilot_tree = None
         self._brute = None
         self._lookup = None
@@ -209,67 +178,54 @@ class RadiusSearch:
 
     # ------------------------------------------------------------------ caches
 
+    def _once(self, name, build):
+        """The attribute ``name``, built by the first thread that needs it."""
+        value = getattr(self, name)
+        if value is None:
+            with self._lock:
+                value = getattr(self, name)
+                if value is None:
+                    value = build()
+                    setattr(self, name, value)
+        return value
+
     @property
     def train(self) -> np.ndarray:
         """Host float32 view of the owned training rows (zero-copy from MLX)."""
-        train = self._train
-        if train is None:
-            with self._lock:
-                if self._train is None:
-                    self._train = _aligned(self._index.training_data)
-                train = self._train
-        return train
+        return self._once("_train", lambda: _aligned(self._training_data))
 
     @property
     def stats(self) -> _TrainStats:
-        stats = self._stats
-        if stats is None:
-            train = self.train
-            with self._lock:
-                if self._stats is None:
-                    self._stats = _TrainStats(train)
-                stats = self._stats
-        return stats
+        return self._once("_stats", lambda: _TrainStats(self.train))
 
     def _ensure_lookup(self):
-        if self._lookup is None:
+        def build():
             from .radius_lookup import RowLookup
 
-            train = self.train
-            with self._lock:
-                if self._lookup is None:
-                    self._lookup = RowLookup(train)
-        return self._lookup
+            return RowLookup(self.train)
 
-    def _ensure_tree(self, threads=None, leaf_size=0):
-        tree = self._trees.get(leaf_size)
-        if tree is None:
+        return self._once("_lookup", build)
+
+    def _ensure_tree(self, threads=None):
+        def build():
             native = native_engine()
-            train = self.train
-            with self._lock:
-                tree = self._trees.get(leaf_size)
-                if tree is None:
-                    if native is not None:
-                        tree = native.build_tree(train, leaf_size=leaf_size, threads=threads)
-                    else:
-                        from .radius_host import build_tree
+            if native is not None:
+                return native.build_tree(self.train, threads=threads)
+            from .radius_host import build_tree
 
-                        tree = build_tree(train)
-                    self._trees[leaf_size] = tree
-        return tree
+            return build_tree(self.train)
+
+        return self._once("_tree", build)
 
     def _coarse_tree_selective(self, queries, R2, native):
         # Sampled cell visits predict work only. The full tree tests every
         # potentially intersecting box and refines candidates on the owned rows.
-        pilot = self._pilot_tree
-        if pilot is None:
-            train = self.train
-            with self._lock:
-                if self._pilot_tree is None:
-                    # Deterministic sampling also works for interleaved clusters.
-                    sample = np.random.default_rng(0).choice(len(train), 1024, replace=False)
-                    self._pilot_tree = native.build_tree(train[sample], leaf_size=16, threads=1)
-                pilot = self._pilot_tree
+        def build():
+            # Deterministic sampling also works for interleaved clusters.
+            sample = np.random.default_rng(0).choice(len(self.train), 1024, replace=False)
+            return native.build_tree(self.train[sample], leaf_size=16, threads=1)
+
+        pilot = self._once("_pilot_tree", build)
         sample = np.linspace(0, len(queries) - 1, 8, dtype=np.intp)
         visits = native.tree_pilot(pilot, queries[sample], R2, visit_cap=128, threads=1)[:, 1]
         # Reject the route if any probe hit the visit cap. This bounds planning
@@ -277,16 +233,12 @@ class RadiusSearch:
         return visits.max() < 128 and visits.sum() <= 8 * 96
 
     def _ensure_brute(self):
-        brute = self._brute
-        if brute is None:
+        def build():
             from .radius_host import BruteState
 
-            train = self.train
-            with self._lock:
-                if self._brute is None:
-                    self._brute = BruteState(train)
-                brute = self._brute
-        return brute
+            return BruteState(self.train)
+
+        return self._once("_brute", build)
 
     # ----------------------------------------------------------------- routing
 
@@ -308,7 +260,7 @@ class RadiusSearch:
                 and _integer_distance_bound(stats, queries) <= 2.0**24):
             # Wide, multi-billion-term batches use Metal's higher matrix
             # throughput when available. Host-only fits still use the certificate.
-            if fixed == "cpu" or n * nq * d <= 2**30 or not has_gpu():
+            if fixed == "cpu" or n * nq * d <= 2**30 or R2 > 2.0**100 or not has_gpu():
                 return RoutePlan("integer-gram", "exact float32 integer dot products")
         small = n * nq * d <= SMALL_WORK or math.isinf(R2) or nq == 0
         # In higher dimensions a coarse tree is worthwhile only when the data
@@ -319,20 +271,20 @@ class RadiusSearch:
                 and fixed != "mlx" and forced in ("", "auto")):
             native = native_engine()
             if native is not None and self._coarse_tree_selective(queries, R2, native):
-                return RoutePlan("tree", "selective coarse cells", leaf_size=128)
-        gpu = False
+                return RoutePlan("tree", "selective coarse cells")
+        gpu = metal_ok = False
         if fixed != "cpu" and (forced == "metal" or fixed == "mlx"
                                or (not small and forced in ("", "auto")
                                    and (algorithm == "brute" or d > 8))):
-            gpu = bool(has_gpu())
-        metal_ok = False
-        if gpu:
             # The certified Gram screen is exact on all finite data (its floor
             # covers underflow and unsafe entries are admitted); it is only
             # useless when centred norms or the radius approach float32's limit.
             metal_ok = ((2 * d + 16) * 2.0**-23 < 0.125 and d <= METAL_MAX_FEATURES
                         and (math.isinf(R2) or R2 <= 2.0**100)
                         and _metal_range_ok(queries, stats, exclude_self))
+            # Only an explicit request needs a device check for ineligible data.
+            if metal_ok or forced == "metal" or fixed == "mlx":
+                gpu = bool(has_gpu())
         if fixed == "mlx" and forced in ("", "auto") and gpu and metal_ok and nq:
             # An explicit GPU fit keeps every certifiable query on Metal, like
             # k-neighbor search.
@@ -382,7 +334,7 @@ class RadiusSearch:
                         algorithm: str = "auto", n_jobs=None, patched: bool = False,
                         fixed: str | None = None, forced: str = "auto",
                         has_gpu=lambda: True, device_index=None,
-                        raw: bool = False) -> tuple[list, RoutePlan]:
+                        raw: bool = False, ordered: bool = True) -> tuple[list, RoutePlan]:
         """Return ``(batches, plan)``, or raise :class:`StockRoute` for a patched stock plan.
 
         Batches are :class:`RadiusCSR`; with ``raw=True`` native engines may
@@ -407,7 +359,7 @@ class RadiusSearch:
         if math.isinf(R2) and not need_distance and not raw and forced in ("", "auto"):
             return [all_indices(n_train=self.train.shape[0], n_query=nq,
                                 q_offset=q_offset, exclude_self=exclude_self)], plan
-        threads = resolve_threads(n_jobs)
+        threads = radius_threads(n_jobs)
         stats = self.stats
         integer_exact = plan.route == "integer-gram" or (
             0 < R2 < math.inf and _integer_distance_bound(stats, queries, self_query=exclude_self) < 2.0**53)
@@ -422,7 +374,8 @@ class RadiusSearch:
         elif plan.route == "tree":
             parts = self._tree_parts(train, queries, thr, plan, q_offset=q_offset,
                                      exclude_self=exclude_self, need_distance=need_distance,
-                                     sort_results=sort_results, threads=threads)
+                                     sort_results=sort_results, threads=threads,
+                                     ordered=ordered or not raw)
         elif plan.route == "metal":
             index = device_index() if callable(device_index) else device_index
             parts = self._metal_parts(index, train, queries, thr, plan, q_offset=q_offset,
@@ -453,15 +406,15 @@ class RadiusSearch:
         return out, plan
 
     def _tree_parts(self, train, queries, thr, plan, *, q_offset, exclude_self,
-                    need_distance, sort_results, threads):
+                    need_distance, sort_results, threads, ordered=True):
         native = native_engine()
-        tree = self._ensure_tree(threads, plan.leaf_size)
+        tree = self._ensure_tree(threads)
         nq = len(queries)
         if native is not None:
             # The native result holds at most ~32 B per pair; one call.
             return [native.tree_query(tree, train, queries, thr, exclude_self=exclude_self,
                                       q_offset=q_offset, need_distance=need_distance,
-                                      sort=sort_results, threads=threads)]
+                                      sort=sort_results, threads=threads, ordered=ordered)]
         from .radius_host import tree_query
 
         per_query = max(1.0, plan.cap_hint or 1.0)
@@ -486,9 +439,3 @@ class RadiusSearch:
                                 need_distance=need_distance, sort=sort_results,
                                 threads=threads)
         return result if isinstance(result, list) else [result]
-
-
-def lengths_of(parts: list[RadiusCSR]) -> np.ndarray:
-    if not parts:
-        return np.empty(0, dtype=INDEX_DTYPE)
-    return np.concatenate([part.lengths() for part in parts])

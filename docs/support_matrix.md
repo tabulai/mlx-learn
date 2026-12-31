@@ -60,7 +60,7 @@ The latest release benchmarks use MLX 0.32.4.
 
 | Estimator | Since | Accelerated path | Falls back for |
 |---|---|---|---|
-| `neighbors.NearestNeighbors` | 0.1.0 | exact brute-force Euclidean | non-Euclidean metrics, `kd_tree`/`ball_tree`, `metric_params`, sparse |
+| `neighbors.NearestNeighbors` | 0.1.0 | exact brute-force Euclidean | non-Euclidean metrics, `kd_tree`/`ball_tree`, `metric_params`, sparse training data or queries |
 | `neighbors.KNeighborsClassifier` | 0.1.0 | as above | as above, plus callable `weights`, multi-output `y` |
 | `neighbors.KNeighborsRegressor` | 0.1.0 | as above | as above |
 | `neighbors.RadiusNeighborsClassifier` | 0.1.7 | exact Euclidean radius search, class votes, uniform or distance weights | unsupported neighbor metrics and inputs, callable weights, multi-output targets |
@@ -69,8 +69,11 @@ The latest release benchmarks use MLX 0.32.4.
 | `linear_model.LinearRegression` | 0.1.7 | dense OLS with rank certification, multi-output, weights, and Metal for eligible quantized data | `positive=True`, sparse inputs, and automatic patched fits outside the [measured size and dtype ranges](linear-regression-2026-11-22.md#routing) |
 | `linear_model.Ridge` | 0.1.9 | dense unconstrained fits, single or per-target penalties, sample weights, Metal and host solvers | sparse inputs, `positive=True`, and explicit solvers other than `cholesky` |
 | `linear_model.Lasso`, `linear_model.ElasticNet` | 0.1.9 | dense cyclic fits on CPU and Metal, sample weights, multi-output, positivity and warm starts | sparse inputs, zero penalty, random selection, user-supplied Gram matrices, bypassed input checks, and patched fits with `copy_X=False` |
-| `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse |
+| `svm.SVC` | 0.1.0 | exact SMO, linear/poly/rbf/sigmoid | `kernel="precomputed"`, callable kernels, `probability=True`, sparse, kernel values beyond the float32 range |
 | `decomposition.PCA` | 0.1.2 | dense covariance and randomized PCA, CPU/GPU projection | sparse input, values outside float32 range |
+| `cluster.KMeans` | 0.1.3 | Lloyd clustering on Metal, k-means++ seeding on Metal; needs a GPU | nothing: not patched. `sample_weight` and sparse inputs raise |
+| `cluster.EMeans` | 0.1.3 | paper and Faiss e-means recipes on Metal; needs a GPU | no scikit-learn counterpart; sparse inputs raise |
+| `cluster.OMeans` | 0.1.5 | e-means with a two-level centroid search on Metal; needs a GPU | no scikit-learn counterpart; sparse inputs raise |
 | `ensemble.RandomForestClassifier` | 0.1.11 | exact CART forests: Gini, entropy and log loss; missing values; sparse input; multi-output targets; Metal training for dense, finite, single-output Gini fits | `max_leaf_nodes`, `monotonic_cst` |
 | `ensemble.ExtraTreesClassifier` | 0.1.11 | randomized splits on CPU and Metal, same criteria and inputs as random forests on CPU | `max_leaf_nodes`, `monotonic_cst` |
 | `tree.DecisionTreeRegressor` | 0.1.12 | native CPU trees with `squared_error`, dense inputs with NaN, finite sparse inputs, and multi-output targets | other criteria, `max_leaf_nodes`, `monotonic_cst` |
@@ -88,6 +91,10 @@ negative radii, values beyond float32, callable weights). Automatic routing can 
 select stock when it predicts a faster search and certifies exact membership. Layer 1
 densifies sparse queries and rejects values outside float32 range and non-scalar,
 negative or NaN radii.
+
+Patched k-neighbor queries go to the same scikit-learn twin when they are sparse, hold
+values beyond float32, or follow a `set_params` call that made `weights` a callable. The
+direct k-neighbor classes raise for all three.
 
 Direct KNN classes use public sklearn estimator mixins without inheriting stock
 `sklearn.neighbors` classes. They preserve the estimator API, but an `isinstance`
@@ -119,7 +126,7 @@ Choose a device with `mlxlearn.config_context(device=...)` at fit time.
 
 | Device | Training | Prediction |
 |---|---|---|
-| `"cpu"` | Presorted native splitter for uniform weights. Nonuniform nonnegative sample or class weights and installations without the native extension use the NumPy splitter. | Fused CPU traversal when available. |
+| `"cpu"` | Presorted native splitter for uniform weights. Nonuniform nonnegative sample or class weights use the native forest splitter. Installations without the native extensions use the NumPy splitter. | Fused CPU traversal when available. |
 | `"gpu"` | Uniform positive weights, up to 16 classes. Metal builds exact histograms for eligible integer features. The general solver uses a blocked CPU radix presort. It batches independent nodes, overlaps Metal partitioning and split screening with CPU work on larger branches, and certifies competitive splits in double precision. A terminal root needs no split search. | Metal validates the coordinates, traverses the tree and emits fixed-width labels or leaf indices. |
 | `"auto"` | Selects the general Metal splitter for sufficiently large continuous fits with uniform weights. It also tries exact Metal histograms for binary trees with a depth limit of 16 or less, at least 65,536 rows, at least 2,097,152 coordinates, and integer values in 0–15. Other fits use CPU. | CPU traversal. |
 
@@ -209,10 +216,11 @@ Sparse inputs must be finite. CSR queries read each row's nonzero entries
 without densifying it, on a preorder copy of the forest that stores each node's
 busier child (the one that held more training samples) right after it. A row
 that keeps taking that child walks memory in order, and the core can run ahead
-of the comparisons. Dense queries use the same preorder plan when the trees are
-deep and their splits mostly send rows the same way, and otherwise a
-breadth-first plan on CPU or Metal. Forests whose training paths average 40 or
-more splits answer dense queries on the CPU, which beat Metal there.
+of the comparisons. Dense queries use the same preorder plan when the paths are
+long, of very uneven length, and mostly take the same direction. Otherwise many
+rows go down each tree together, on CPU or Metal. Forests whose training paths
+average 40 or more splits answer dense queries of up to 8,000 rows, plus 32 for
+each level of the deepest tree, on the CPU, which beat Metal there.
 Multi-output forests return one probability array per output.
 Out-of-bag scores for multi-output targets need binary outputs, as in
 scikit-learn.
@@ -282,8 +290,9 @@ Keeping that order does not require scikit-learn's work at every node:
   scikit-learn's swaps that move them to the end are replayed. Every split
   partitions the lists of all features, while they save the sorts of only the
   `max_features` drawn ones, so the lists are kept only when there are at most
-  3 features per drawn feature (6 when the order does not matter, below);
-  otherwise each node sorts as scikit-learn does.
+  6 features per drawn feature (3 when the order matters and more than a quarter
+  of the features have at most 256 distinct values); otherwise each node sorts as
+  scikit-learn does.
 - **scikit-learn's sort, faster.** The replay of scikit-learn's introsort
   (median-of-three pivots, three-way partitions, heapsort past the depth
   budget, and insertion sort for short runs in 1.9) leaves exactly the same
@@ -331,8 +340,8 @@ Fits then use order-free searches across both dense and sparse inputs:
   without replaying scikit-learn's per-feature partition;
 - sparse inputs build per-node active CSR feature lists and use sparse nonzero
   histogram subtraction on low-cardinality features;
-- single-tree (or few-tree) fits parallelize across top-level frontier subtrees
-  across all CPU workers.
+- a fit of a single tree is divided among all CPU workers by its top-level
+  subtrees; forests grow one tree per worker.
 
 The trees then match scikit-learn's statistically rather than bit for bit.
 Where two candidate splits score the same to within rounding, either may win,
@@ -342,9 +351,12 @@ seed. Every split is still the best of its candidates up to rounding (all
 thresholds for random forests, the drawn ones for extra trees), every node
 value is the weighted mean of its rows, and held-out R² matches scikit-learn's
 within its own seed-to-seed spread across dense, integer-target, sparse,
-missing, multi-output, and weighted inputs. Fits stay deterministic. For
-bit-for-bit parity with scikit-learn (including integer targets and sparse
-inputs), keep the default `exact_parity=True`.
+missing, multi-output, and weighted inputs. A forest's trees depend only on
+its `random_state`. A fit of a single tree also depends on the number of
+threads (`n_jobs`, or the core count): its frontier grows with them, and every
+subtree gets its own random draws. For bit-for-bit parity with scikit-learn
+(including integer targets and sparse inputs), keep the default
+`exact_parity=True`.
 
 The setting is read when a fit starts, and like every mlx-learn setting it
 belongs to the current thread: fits that joblib runs in other threads or
@@ -360,7 +372,7 @@ forests, so the setting applies to the classes imported from
 then divided by the number of trees. This equals scikit-learn's result bit for
 bit when scikit-learn uses one job; with more jobs scikit-learn adds the trees
 in whatever order its threads finish. Queries run on the CPU for every device
-setting, with the same breadth-first and preorder plans as the classifiers.
+setting, with the same two kinds of plans as for the classifiers.
 Out-of-bag predictions, `apply`, `decision_path`, `feature_importances_` and
 `estimators_samples_` are supported. So is `sklearn.inspection.partial_dependence`,
 including its recursion method, which scikit-learn offers for the random forest
@@ -369,9 +381,11 @@ and for single trees but not for extra-trees forests. Member trees are
 forest's packed storage. Training needs the native CPU extension; a fitted
 forest still predicts without it.
 
-Two differences from scikit-learn remain, both shared with the classifiers.
+Three differences from scikit-learn remain, all shared with the classifiers.
 Sample weights that sum to zero raise `ValueError`, where scikit-learn before
-1.9 fits a degenerate forest. With more than one job, scikit-learn's own
+1.9 fits a degenerate forest. `feature_importances_` is zero where no split of
+any tree lowers the impurity; scikit-learn divides by zero there and returns
+NaN. With more than one job, scikit-learn's own
 `predict` can differ from its one-job result in the last bits; mlx-learn
 always returns the one-job result.
 
@@ -380,8 +394,22 @@ always returns the one-job result.
 | | |
 |---|---|
 | `SVR`, `NuSVR`, `NuSVC` | Deferred. They will ship when they implement their true objectives. The ancestor patched `SVR` with a ridge surrogate, so `sklearn.svm.SVR` solved a different optimization problem than its name promises. |
-| `KMeans`, `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
+| `DBSCAN`, `TSNE` | Planned for 0.2.x, after `0.1.0a1` feedback. |
 | `EmpiricalCovariance`, `DummyRegressor`, `LocalOutlierFactor` | Out of scope — the ancestor registered these as pass-throughs that added no acceleration. |
+
+## Threads and processes
+
+Estimators can be fitted and queried from several threads at once. MLX's default device is
+one setting for the whole process, so CPU and GPU sections take turns, while sections for
+the same device overlap (GPU sections take turns too before MLX 0.32). The device that was
+the default before is restored afterwards.
+
+A process forked from one that has used MLX or multithreaded Accelerate cannot use the GPU,
+and macOS ends it if it tries. Python starts processes with `spawn` on macOS by default, and
+joblib does not fork either, so this concerns explicit `fork` use only. In such a child,
+trees, forests, `SVC`, `PCA` and neighbor models of CPU size work. The clustering classes,
+the linear models and neighbor models that live on the GPU raise `DeviceError`, which names
+the `spawn` start method.
 
 ## Array boundary
 
